@@ -597,6 +597,14 @@ class GenericAgent:
                 await sync_agent_sops(self.agent_id)
             except Exception as exc:  # noqa: BLE001 - database-backed selection is optional during startup
                 logger.debug("[sop] binding sync unavailable agent=%s: %s", self.agent_id, exc)
+            # Skill 库物化（SOP→Skill 接桥）：把绑定的 Skill 包 SKILL.md 写进
+            # memory/skill/，与 memory/sop/ 并行进 L1 路由表。存量 Agent 首跑会
+            # 自动补绑全部内置（见 skill_runtime.sync_agent_skills）。
+            try:
+                from agent_service_v2.skill_runtime import sync_agent_skills
+                await sync_agent_skills(self.agent_id)
+            except Exception as exc:  # noqa: BLE001 - Skill 物化失败不阻断 run
+                logger.debug("[skill] materialization unavailable agent=%s: %s", self.agent_id, exc)
             index = read_l1(self.agent_id).strip()
             prefix = META_MEMORY_SUMMARY
             # 宿主运行时事实：code_run 的 shell 类型要按宿主 OS 选解释器（/bin/sh vs cmd），
@@ -1205,7 +1213,7 @@ class GenericAgent:
             peek 一定命中。
             """
             try:
-                from agent import conversation_state
+                from agent_service_v2 import conversation_state
                 st = conversation_state.peek(conv_id) if conv_id else None
                 return bool(st.auto_approve) if st is not None else False
             except Exception:  # noqa: BLE001 — 读不到会话状态按交互处理，安全侧
@@ -1519,7 +1527,7 @@ class GenericAgent:
             # 双投：父对话流（agent/<conv>，客户端零感知）+ 子 agent 频道
             # （subagent/<child_id>，单独订阅子流）。WS 订阅者是同一序列的两种视图。
             try:
-                from agent import realtime as _rt
+                from agent_service_v2 import realtime as _rt
 
                 await _rt.publish("subagent", handle_id, out)
             except Exception:  # noqa: BLE001
@@ -1542,7 +1550,7 @@ class GenericAgent:
             except Exception:  # noqa: BLE001
                 logger.debug("[subagent] failed to forward start event", exc_info=True)
         try:
-            from agent import realtime as _rt
+            from agent_service_v2 import realtime as _rt
 
             await _rt.publish("subagent", handle_id, {
                 "type": "subagent_start",
@@ -1557,7 +1565,7 @@ class GenericAgent:
         try:
             # 登记：WS kill 动作按 child_id 定位子任务；parent_conv 供 authorize 按
             # 父会话归属校验客户端只读订阅。
-            from agent import realtime as _rt
+            from agent_service_v2 import realtime as _rt
 
             _rt.register_subagent(handle_id, asyncio.current_task(), self._conversation_id or "")
             # role 人格经 run_task(system_prompt=) 注入；未指定 role（persona 空）时
@@ -1573,7 +1581,7 @@ class GenericAgent:
                 else:
                     outputs = await child.run_task(task)
         finally:
-            from agent import realtime as _rt
+            from agent_service_v2 import realtime as _rt
 
             _rt.unregister_subagent(handle_id)
             summary = ""

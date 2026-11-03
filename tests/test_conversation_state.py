@@ -22,8 +22,8 @@ import time
 
 import pytest
 
-from agent import conversation_state as cs
-from agent import run_state as rs
+from agent_service_v2 import conversation_state as cs
+from agent_service_v2 import run_state as rs
 
 
 @pytest.fixture(autouse=True)
@@ -35,7 +35,7 @@ def _clean_state():
 
 def _patch_store(monkeypatch, store_updates: list[dict], conv_rows: dict | None = None):
     """替身 store：记录 update；get_conversation 返回 conv_rows 里的行（默认带 id）。"""
-    from agent import conversation_store
+    from agent_service_v2 import conversation_store
 
     async def _update_conversation(conv_id, **fields):
         store_updates.append({"conv_id": conv_id, **fields})
@@ -51,7 +51,7 @@ def _patch_store(monkeypatch, store_updates: list[dict], conv_rows: dict | None 
 
 
 def _patch_hub(monkeypatch, published: list[dict]):
-    from agent import conversation_hub
+    from agent_service_v2 import conversation_hub
 
     async def _publish(conv_id, event):
         published.append({"conv_id": conv_id, **event})

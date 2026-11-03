@@ -9,24 +9,32 @@ One public entry point, :func:`start_and_run`:
    ``args``; ``account_list`` → the credential account list matching a URL —
    metadata only, never passwords; ``multiple=true`` fans the whole graph out
    into one run per account),
-3. create a ``workflow_runs`` row,
-4. spawn a background task that runs the graph (LangGraph), persisting each
-   node's result (+ the variable snapshot) as it finishes, then marking the run
-   terminal.
+3. **enqueue** a ``workflow_runs`` row (``status='queued'``) carrying the whole
+   execution context in its ``dispatch`` column,
+4. a worker (:func:`run_worker_loop` — embedded in the main process, or a
+   standalone ``python -m agent.workflow_worker``) claims it
+   (``FOR UPDATE SKIP LOCKED``), marks it running, runs the graph (LangGraph),
+   persisting each node's result (+ the variable snapshot) as it finishes, then
+   marks the run terminal.
 
 There is a single engine now — the LangGraph runtime. The retired in-house DAG
 engine and its ``foreach`` node are gone; data iteration is the outer fan-out
 (one run per account / input element), which is why this layer, not the graph,
 owns "run the whole graph N times".
 
-Runs are fire-and-forget — callers poll ``GET /workflows/{def_id}/runs/{run_id}``
-for progress. Strong references are kept in :data:`_TASKS` so asyncio does not
-collect the task mid-flight.
+**Why a queue instead of one asyncio task per run.** A task-per-run design ties
+every run's lifetime to the enqueuing process: a restart orphans it, and there
+is no concurrency ceiling or crash recovery. The queue makes runs durable rows,
+gives a single concurrency gate per worker, lets any process take over after a
+crash (heartbeat reaper), and decouples "who asked" from "who runs".
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import os
+import socket
+from contextlib import suppress
 from typing import Any, Optional
 
 from loguru import logger
@@ -522,6 +530,39 @@ async def start_and_run_multi(
     )]
 
 
+def requires_main_runtime(definition: dict) -> bool:
+    """这个 def 是否只能由主进程（内嵌 worker，runtime_target='main'）执行。
+
+    判定依据（worker 进程补不了的运行时单例）：
+
+    - ``run_session``：GenericAgent → GatewayLLMBridge → ``import main`` →
+      ``dispatch_entry`` 读 ``ModelClientPool.get_model_routes``——该内存路由只在
+      主进程 lifespan 的 add_accounts/initialize 填充，独立 worker 里即使 import
+      main 成功也是空池 → 404 模型不存在。**补不齐，只能路由回主进程。**
+    - ``run_mcp``：MCP registry（mcp_runtime/registry._plugins 内存单例）。worker
+      bootstrap 补 restore_active_plugins 能恢复非浏览器服务，但 cdp-bridge 类
+      浏览器插件的 Chrome 扩展 WS 连接挂在主进程上——保守起见整节点路由 main。
+    - ``web`` 浏览器分支：与 run_mcp 同根因（_browser_entry 走 MCP registry +
+      扩展连接）。纯 read_page 无 tab 走 aiohttp 直连（workflow_exec._http_scan），
+      不需要 MCP，不打 target。
+    """
+    for node in (definition.get("nodes") or []):
+        if not isinstance(node, dict):
+            continue
+        node_kind = str(node.get("kind") or node.get("type") or "").strip().lower()
+        if node_kind in ("run_session", "run_mcp"):
+            return True
+        if node_kind == "web":
+            params = node.get("params") if isinstance(node.get("params"), dict) else {}
+            operation = str(params.get("operation") or "read_page").strip().lower()
+            has_tab = bool(str(params.get("tab") or "").strip())
+            # read_page/scan 无 tab = 纯 HTTP 直连（_http_scan），worker 能跑；
+            # 其余操作（或带了 tab）都走浏览器 MCP → 主进程。
+            if not (operation in ("read_page", "scan") and not has_tab):
+                return True
+    return False
+
+
 async def _start_single(
     def_row: dict, definition: dict, args: dict[str, Any], *,
     trigger: str, caller: str | None, cron: str,
@@ -530,20 +571,119 @@ async def _start_single(
     prepare_item: Any = None,
     prepare_as: str = 'item',
 ) -> int:
-    """Create one ``workflow_runs`` row and spawn its background graph task."""
-    run_id = await workflow_store.start_run(def_row["id"], int(def_row["version"]), trigger, args)
-    task = asyncio.create_task(
-        _execute(
-            def_row, definition, run_id, args, trigger=trigger, caller=caller,
-            cron=cron, trigger_id=trigger_id, single_account=single_account,
-            accounts_override=accounts_override,
-            prepare_item=prepare_item, prepare_as=prepare_as,
-        ),
-        name=f"workflow-run-{run_id}",
+    """Enqueue one ``workflow_runs`` row (``status='queued'``) and return its id.
+
+    方案 B：主进程**只入队**，不跑图。真正执行这条 run 的是声明到它的工作进程
+    （``agent.workflow_worker``）或主进程内嵌的调度器。所有执行上下文（caller /
+    trigger_id / 扇出账号 / prepare 元素）写进 ``dispatch`` JSONB——旧实现这些只在
+    内存里传给 asyncio task，跨进程根本拿不到，这里落库才算解耦。
+
+    def 含主进程专属节点（run_session / run_mcp / web 浏览器分支）→ 打
+    ``runtime_target='main'``：独立 worker（无 ModelClientPool / 扩展连接）不声明
+    这类行，由内嵌 worker（target_runtime='main'）消费。
+    """
+    dispatch = {
+        "caller": caller,
+        "trigger": trigger,
+        "cron": cron,
+        "trigger_id": trigger_id,
+        "single_account": single_account,
+        "accounts_override": accounts_override,
+        "prepare_item": prepare_item,
+        "prepare_as": prepare_as,
+    }
+    runtime_target = "main" if requires_main_runtime(definition) else None
+    return await workflow_store.enqueue_run(
+        def_row["id"], int(def_row["version"]), trigger, args, dispatch,
+        runtime_target=runtime_target,
     )
+
+
+def _dispatch_from_run_row(row: dict) -> dict[str, Any]:
+    """把 ``workflow_runs.dispatch`` JSONB 还原成 :func:`_execute` 的调用 kwargs。
+
+    入队时写进去的键一一对应；缺键用与 ``_execute`` 默认值一致的安全缺省，使
+    老数据（dispatch 为空对象）也能跑（caller=None = 管理员身份）。
+    """
+    d = row.get("dispatch") or {}
+    if isinstance(d, str):
+        try:
+            d = json.loads(d)
+        except ValueError:
+            d = {}
+    return {
+        "trigger": str(d.get("trigger") or row.get("trigger") or "manual"),
+        "caller": d.get("caller"),
+        "cron": str(d.get("cron") or ""),
+        "trigger_id": d.get("trigger_id"),
+        "single_account": d.get("single_account") if isinstance(d.get("single_account"), dict) else None,
+        "accounts_override": d.get("accounts_override") if isinstance(d.get("accounts_override"), list) else None,
+        "prepare_item": d.get("prepare_item"),
+        "prepare_as": str(d.get("prepare_as") or "item"),
+    }
+
+
+async def execute_run_from_row(run_row: dict, *, worker_id: str | None = None) -> bool:
+    """执行一条已声明的 run（工作进程 ``claim_next_run`` 后调；也供主进程内嵌调度器用）。
+
+    两条路径，由 ``dispatch.resume_value`` 是否存在区分：
+
+    - **首跑**（无 resume_value）：``_execute`` 从头跑整图（终态/waiting 由它落库）。
+    - **唤醒续跑**（有 resume_value，由 ``enqueue_resume`` 写进 dispatch）：
+      ``resume_workflow_run(has_resume_value=True)`` 从检查点续，用
+      ``Command(resume=…)`` 把载荷喂回 ``interrupt()``。
+
+    ``worker_id`` 非空时先 ``dispatched → running`` 打点、并把 task 挂进 ``_TASKS``
+    （同进程 ``cancel_run`` 据此打断；跨进程取消走 cancel_requested 信号）。返回
+    True=跑了，False=跳过（def 已删除 / 状态已被回收）。
+    """
+    run_id = int(run_row["id"])
+    def_id = int(run_row["def_id"])
+    dispatch = run_row.get("dispatch")
+    if isinstance(dispatch, str):
+        try:
+            dispatch = json.loads(dispatch)
+        except ValueError:
+            dispatch = {}
+    is_resume = isinstance(dispatch, dict) and "resume_value" in dispatch
+
+    def_row = await workflow_store.get_def(def_id)
+    if def_row is None:
+        await workflow_store.finish_run(run_id, "failed", error="workflow definition not found")
+        return False
+    if worker_id is not None:
+        if not await workflow_store.mark_run_running(run_id, worker_id):
+            logger.info("[workflow] run %s no longer claimable (reaped/terminal), skip", run_id)
+            return False
+
+    if is_resume:
+        # 唤醒续跑：从检查点继续，喂回中断值。park/终态由 resume_workflow_run 落。
+        task = asyncio.create_task(
+            resume_workflow_run(
+                def_id, run_id, finish=True,
+                resume_value=dispatch["resume_value"], has_resume_value=True,
+            ),
+            name=f"workflow-resume-claim-{run_id}",
+        )
+    else:
+        definition = _loads(def_row.get("definition"))
+        args = _loads(run_row.get("args")) or {}
+        kwargs = _dispatch_from_run_row(run_row)
+        task = asyncio.create_task(
+            _execute(def_row, definition, run_id, args, **kwargs),
+            name=f"workflow-exec-{run_id}",
+        )
+    # 挂进 _TASKS（与 schedule_resume 同一注册表）：同进程 cancel_run 据此打断；
+    # 跨进程取消走 cancel_requested 信号（心跳轮询），见 workflow_worker。
     _TASKS[run_id] = task
     task.add_done_callback(lambda _t, rid=run_id: _TASKS.pop(rid, None))
-    return run_id
+    try:
+        await task
+    except asyncio.CancelledError:
+        # 取消（cancel_run 打断 / 工作进程停机）：_execute 已把 run 置成 cancelled
+        # 终态，这里吞掉不让它杀死调用方的循环/停机 gather。
+        pass
+    return True
 
 
 async def _execute(
@@ -621,6 +761,17 @@ async def _execute(
             prepare_as=iterate_as,
             recursion_limit=40,
         )
+        if result.get("status") == "waiting":
+            # 唤醒点：图停在 interrupt，检查点已存。落 waiting 态（不终态、不触发
+            # 结束/失败钩子——run 还没结束），等工作循环/扫描器续跑。占的并发槽随
+            # 本 task 返回自然释放——**长等待不占槽**，这正是唤醒相对轮询的价值。
+            wait_spec = result.get("wait_payload")
+            await workflow_store.park_run(
+                run_id, wait_spec if isinstance(wait_spec, dict) else None,
+                reason=str((wait_spec or {}).get("kind") or "wait") if isinstance(wait_spec, dict) else "wait",
+            )
+            logger.info("[workflow] run %s parked (waiting): %s", run_id, wait_spec)
+            return
         await workflow_store.finish_run(run_id, result["status"], error="")
         logger.info("[workflow] run %s finished: %s", run_id, result["status"])
     except asyncio.CancelledError:
@@ -639,20 +790,27 @@ async def _execute(
         result = {"status": "failed", "nodes": {}, "error": str(exc)}
 
     try:
-        await _fire_terminal(def_row, definition, run_id, result, owner_str)
+        await _fire_terminal(def_row, definition, run_id, result, owner_str,
+                             trigger=str(trigger or ""))
     except Exception:  # noqa: BLE001 — terminal side effects must never fail a finished run
         logger.exception("[workflow] terminal hook failed run=%s", run_id)
 
 
-async def resume_workflow_run(def_id: int, run_id: int, *, finish: bool = True) -> dict:
+async def resume_workflow_run(
+    def_id: int, run_id: int, *, finish: bool = True, resume_value: Any = None,
+    has_resume_value: bool = False,
+) -> dict:
     """从 LangGraph checkpoint 续跑一个 run（同 ``thread_id=run_id``）。
 
-    run_id 就是 thread_id，所以续跑复用**原 run**（不断线、不新建行）。``finish``
-    =True（重启恢复用）时把终态写回 ``workflow_runs`` 并触发终态钩子；=False
-    （交互式续跑）时只返回终态 dict。
+    run_id 就是 thread_id，所以续跑复用**原 run**（不断线、不新建行）。
 
-    调用方（:func:`agent.workflow_store.recover_interrupted_runs`）先确认该 run
-    有 checkpoint 才走这里——无 checkpoint 的旧 run 续不上，应从头重跑。
+    ``has_resume_value`` 为真 = **唤醒续跑**：``resume_value`` 用
+    ``Command(resume=…)`` 喂回 ``interrupt()`` 调用点（wait_review 的人审批结果 /
+    wait_condition 的达成信号）。为假 = 普通续跑（重启恢复，无中断值）。
+
+    ``finish``=True 时把结果写回 ``workflow_runs``：终态 → ``finish_run`` + 触发
+    终态钩子；**又停在下一个唤醒点 → ``park_run``**（wait 节点串联时一次唤醒只推进
+    到下一个中断，run 继续 waiting，不触发终态钩子）。
     """
     def_row = await workflow_store.get_def(def_id)
     if def_row is None:
@@ -687,9 +845,22 @@ async def resume_workflow_run(def_id: int, run_id: int, *, finish: bool = True) 
         executors=executors,
         recursion_limit=40,
         on_node_done=_adapted,
+        resume_value=resume_value if has_resume_value else graph_workflow._NO_RESUME,
     )
-    status = graph_workflow._graph_status(terminal)
     nodes = terminal.get("nodes") or {}
+
+    # 又停在唤醒点（wait 节点串联）：续跑不动终态，落回 waiting 等下一次唤醒。
+    if graph_workflow.is_waiting_result(terminal):
+        wait_spec = terminal.get("wait_payload")
+        result = {"status": "waiting", "nodes": nodes, "wait_payload": wait_spec}
+        if finish:
+            await workflow_store.park_run(
+                run_id, wait_spec if isinstance(wait_spec, dict) else None,
+                reason=str((wait_spec or {}).get("kind") or "wait") if isinstance(wait_spec, dict) else "wait",
+            )
+        return result
+
+    status = graph_workflow._graph_status(terminal)
     result = {"status": status, "nodes": nodes}
     if finish:
         try:
@@ -724,6 +895,7 @@ def schedule_resume(def_id: int, run_id: int, *, finish: bool = True) -> bool:
 
 async def _fire_terminal(
     def_row: dict, definition: dict, run_id: int, result: dict, owner_str: str | None,
+    trigger: str = "",
 ) -> None:
     """End notification / failure retry after a run reaches a terminal state.
 
@@ -752,6 +924,43 @@ async def _fire_terminal(
         await _dispatch_notify(owner_str, end["notify_channels"], text, run_id,
                                status, failed_node, failed_error,
                                extra_params=end.get("notify_params") or {})
+
+    # 平台级兜底：**定时触发**的 run 失败必须可见。
+    # def 自己没配 notify（如 duanyan 续票的 end 为空）时，定时空转 / 引擎崩溃
+    # 只能翻 workflow_runs 才知道——duanyan 续票静默失败 6 天、票全过期就是这么发生的
+    # （2026-11-02 复盘）。手动运行用户本来就在 UI 前看着结果，不打扰。
+    # 扇出（一个 trigger 拆多条 run）同时失败时按 def 去重，5 分钟内只发一条。
+    if is_failed and str(trigger or "").startswith("cron"):
+        try:
+            from user_platform.notify_core import emit_notification_background
+
+            name = str(def_row.get("label") or def_row.get("name") or def_row.get("id") or "")
+            emit_notification_background(
+                "workflow.run_failed",
+                params={
+                    "workflow_name": str(def_row.get("name") or ""),
+                    "workflow_label": name,
+                    "run_id": int(run_id),
+                    "trigger": str(trigger),
+                    "failed_node": failed_node,
+                    "error": str(failed_error or "")[:600],
+                    "severity": "error",
+                },
+                owner_type="user" if owner_str else "platform",
+                owner_id=owner_str if owner_str else None,
+                severity="error",
+                kind="workflow",
+                source="workflow_scheduler",
+                title=f"定时工作流「{name}」运行失败",
+                message=(f"run #{run_id}（{trigger}）失败"
+                         f"{f'，节点 {failed_node}' if failed_node else ''}："
+                         f"{str(failed_error or '未知错误')[:300]}"),
+                detail=str(failed_error or "")[:2000],
+                dedupe_key=f"workflow_run_failed:{def_row.get('id')}",
+                dedupe_window_seconds=300,
+            )
+        except Exception:  # noqa: BLE001 — 通知永远不能影响 run 的终态落库
+            logger.warning("[workflow] run_failed 通知发送失败 run=%s", run_id, exc_info=True)
 
     # Agent 重试：失败 + 配了重试 Agent → 把失败上下文交给它自行判断是否重跑。
     if is_failed and failure.get("agent_id"):
@@ -842,17 +1051,437 @@ async def _retry_with_agent(
 
 
 def cancel_run(run_id: int) -> bool:
-    """Cancel an in-flight run. Returns False when the run already finished.
+    """Cancel a run executing **in this process**. Returns False when nothing
+    local is running it.
 
-    Cancels the background task; :func:`_execute` catches the resulting
-    ``asyncio.CancelledError`` (propagated out of ``graph.ainvoke``) and marks
-    the run ``cancelled`` before re-raising.
+    :func:`_execute` catches the resulting ``asyncio.CancelledError`` (propagated
+    out of ``graph.ainvoke``) and marks the run ``cancelled`` before re-raising.
+    Runs executing in another process (or still queued) are untouched here —
+    use :func:`cancel_run_async`, which sets the DB ``cancel_requested`` flag the
+    worker polls on its heartbeat.
     """
     task = _TASKS.get(run_id)
     if task is None or task.done():
         return False
     task.cancel()
     return True
+
+
+async def cancel_run_async(run_id: int) -> bool:
+    """API/工具层用：本地 task 打断（若有）+ DB 取消信号（跨进程/排队中）。
+
+    返回是否**命中**：本地在跑、或该行还处在 queued/dispatched/running 之一。
+    已终态的 run 两头都不命中 → False（前端据此提示「已结束，无需取消」）。
+    """
+    local = cancel_run(run_id)
+    try:
+        remote = await workflow_store.request_cancel(run_id)
+    except Exception:  # noqa: BLE001 — DB 不可用时本地取消仍然生效
+        logger.warning("[workflow] request_cancel(%s) failed", run_id, exc_info=True)
+        remote = False
+    return local or remote
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 调度循环（方案 B 的「工作进程」本体）
+#
+# 内嵌模式（主进程 lifespan 起，默认开，单容器部署零额外进程）与独立进程模式
+# （``python -m agent.workflow_worker``，横向扩容用）跑的是**同一段循环**：
+# 都从 PG 队列 ``claim_next_run``（FOR UPDATE SKIP LOCKED）拿活，本地信号量闸
+# 并发，心跳续命，取消信号打断。谁声明到谁跑——两种模式混部也绝不双跑。
+# ──────────────────────────────────────────────────────────────────────────────
+
+# 并发闸：单工作循环同时在跑的 run 上限（env WORKFLOW_WORKER_CONCURRENCY 可调）。
+WORKER_CONCURRENCY = int(os.environ.get("WORKFLOW_WORKER_CONCURRENCY") or 4)
+# 心跳间隔：在跑的 run 每隔这么久刷一次 last_heartbeat_at（回收阈值见 worker）。
+WORKER_HEARTBEAT_INTERVAL = float(os.environ.get("WORKFLOW_WORKER_HEARTBEAT_INTERVAL") or 30)
+# 心跳停摆多少秒视为僵尸（reaper 据此回收；必须显著大于心跳间隔）。
+WORKER_STALE_SECONDS = int(os.environ.get("WORKFLOW_WORKER_STALE_SECONDS") or 180)
+# 队列轮询间隔（无活可干时的 sleep）。
+WORKER_POLL_INTERVAL = float(os.environ.get("WORKFLOW_WORKER_POLL_INTERVAL") or 0.5)
+
+
+async def _heartbeat_loop(run_id: int, worker_id: str, run_task: asyncio.Task) -> None:
+    """在跑 run 的心跳：定时刷 last_heartbeat_at，轮询跨进程取消信号。
+
+    ``heartbeat_run`` 返回 None = 行已不属于本 worker（被回收/终态）→ 心跳该停；
+    返回 True（cancel_requested）→ 打断 run task，由 ``_execute`` 的
+    CancelledError 分支把 run 收口成 cancelled。
+    """
+    while True:
+        await asyncio.sleep(WORKER_HEARTBEAT_INTERVAL)
+        try:
+            state = await workflow_store.heartbeat_run(run_id, worker_id)
+        except Exception:  # noqa: BLE001 — 一次心跳失败不该杀死 run
+            logger.warning("[workflow-worker] heartbeat failed run=%s", run_id, exc_info=True)
+            continue
+        if state is None:
+            logger.warning("[workflow-worker] run %s lost claim (reaped?), stop heartbeat", run_id)
+            return
+        if state:
+            logger.info("[workflow-worker] cancel requested run=%s, interrupting", run_id)
+            run_task.cancel()
+            return
+
+
+async def _run_claimed(run_row: dict, worker_id: str, slots: asyncio.Semaphore) -> None:
+    """单条已声明 run 的执行壳：起跑打点 + 心跳伴随 + 释放并发槽。"""
+    run_id = int(run_row["id"])
+    try:
+        # 声明后立刻查取消：排队期间被 cancel 的 run 直接终态化，不白跑。
+        if run_row.get("cancel_requested"):
+            await workflow_store.finish_run(run_id, "cancelled", error="cancelled before dispatch")
+            return
+        task = asyncio.create_task(
+            execute_run_from_row(run_row, worker_id=worker_id),
+            name=f"workflow-claimed-{run_id}",
+        )
+        hb = asyncio.create_task(_heartbeat_loop(run_id, worker_id, task),
+                                 name=f"workflow-hb-{run_id}")
+        try:
+            await task
+        finally:
+            hb.cancel()
+            try:
+                await hb
+            except asyncio.CancelledError:
+                pass
+    except Exception:  # noqa: BLE001 — 单条 run 的意外不得杀死调度循环
+        logger.exception("[workflow-worker] claimed run %s crashed", run_id)
+    finally:
+        slots.release()
+
+
+async def run_worker_loop(
+    worker_id: str,
+    *,
+    concurrency: int | None = None,
+    stop_event: asyncio.Event | None = None,
+    target_runtime: Optional[str] = "main",
+) -> None:
+    """工作进程主循环：声明 → 执行，直到 stop_event 置位。
+
+    并发闸用 ``asyncio.Semaphore``：先占槽再声明——声明到却没槽跑会让行卡在
+    dispatched 等被回收，纯浪费；反过来「有槽才拿活」永不超卖。无活可干时
+    轮询 sleep。停机时等所有在跑 run 收尾（不半途抛弃——``_execute`` 的取消
+    分支会把它们写成 cancelled 终态）。
+
+    ``target_runtime``：本循环能吃哪些定向行（透传 ``claim_next_run``）。默认
+    ``'main'`` = 全能力执行进程（主进程内嵌循环——ModelClientPool / MCP registry
+    / 浏览器扩展连接都在它身上），既吃无目标行也吃 ``runtime_target='main'`` 行。
+    独立 worker 传 ``None`` 显式降级：只吃无目标行，绝不声明自己跑不了的
+    run_session / run_mcp / web 浏览器 run（见 :func:`requires_main_runtime`）。
+    """
+    sem = asyncio.Semaphore(max(1, concurrency or WORKER_CONCURRENCY))
+    in_flight: set[asyncio.Task] = set()
+    logger.info("[workflow-worker] loop started worker=%s concurrency=%d",
+                worker_id, max(1, concurrency or WORKER_CONCURRENCY))
+    try:
+        while not (stop_event is not None and stop_event.is_set()):
+            await sem.acquire()
+            if stop_event is not None and stop_event.is_set():
+                sem.release()
+                break
+            try:
+                row = await workflow_store.claim_next_run(worker_id, target_runtime=target_runtime)
+            except Exception:  # noqa: BLE001 — DB 抖动按「无活」处理，下轮重试
+                logger.warning("[workflow-worker] claim failed, retrying", exc_info=True)
+                row = None
+            if row is None:
+                sem.release()
+                # 有界等待：stop_event 置位立刻醒，不等满一个 poll 周期。
+                if stop_event is not None:
+                    with suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(stop_event.wait(), timeout=WORKER_POLL_INTERVAL)
+                else:
+                    await asyncio.sleep(WORKER_POLL_INTERVAL)
+                continue
+            task = asyncio.create_task(_run_claimed(row, worker_id, sem),
+                                       name=f"workflow-slot-{row['id']}")
+            in_flight.add(task)
+            task.add_done_callback(in_flight.discard)
+    finally:
+        if in_flight:
+            logger.info("[workflow-worker] draining %d in-flight run(s)", len(in_flight))
+            await asyncio.gather(*in_flight, return_exceptions=True)
+        logger.info("[workflow-worker] loop stopped worker=%s", worker_id)
+
+
+async def reap_stale_runs_once(
+    *, stale_seconds: int | None = None, target_runtime: Optional[str] = "main",
+) -> int:
+    """周期收割：心跳停摆的 run（worker 崩溃/OOM）交还活着的进程接管。
+
+    候选由 ``reap_stale_runs``（只读扫描）给出；**真正的抢占** 在这里带守卫做
+    （``claim_stale_run``，只动心跳确实过期的行——活跃 worker 的新鲜心跳绝不打扰，
+    这是防「收割者误杀在跑的 run」的关键闸）。接管后：
+
+    - 有 checkpoint → 原地续跑（``schedule_resume``，thread 不断线，节点状态不丢）；
+    - 无 checkpoint → 判 ``interrupted``（执行中崩溃的 run 已经由 claim 接管，
+      终态与独立 ``wf<id>`` 两条路一致）。
+
+    ``target_runtime`` 与 ``claim_next_run`` 同义：默认 ``'main'``（主进程/内嵌
+    reaper 收「无目标或 main」的行）；独立 worker 传 ``None`` 只收无目标行——
+    不把 ``runtime_target='main'`` 的 run 抢回能力不足的进程里续跑。
+    返回处理的行数。best-effort：任何失败只记日志。
+    """
+    from agent_service_v2 import graph_workflow
+
+    try:
+        rows = await workflow_store.reap_stale_runs(
+            stale_seconds or WORKER_STALE_SECONDS, target_runtime=target_runtime)
+    except Exception:  # noqa: BLE001
+        logger.warning("[workflow-worker] stale scan failed", exc_info=True)
+        return 0
+    handled = 0
+    stale = stale_seconds or WORKER_STALE_SECONDS
+    for row in rows:
+        run_id = int(row["id"])
+        # 原子接管：只动心跳确实停摆的行（reap_stale_runs 只读扫描返回的候选，
+        # 真正的抢占在这里带守卫做）。抢不到 = 有活 worker 心跳还新鲜 / 已终态 →
+        # 绝不打扰（这是防「收割者误杀在跑的 run」的关键闸）。收割者自己就是
+        # worker（拿 worker_id），接管后直接续跑或重排。
+        worker_id = f"reaper:{socket.gethostname()}:{os.getpid()}"
+        try:
+            if not await workflow_store.claim_stale_run(
+                    run_id, worker_id, stale_seconds=stale, target_runtime=target_runtime):
+                continue
+        except Exception:  # noqa: BLE001
+            logger.warning("[workflow-worker] reap claim %s failed", run_id, exc_info=True)
+            continue
+        try:
+            if await graph_workflow.has_checkpoint(run_id):
+                # 原地续跑：thread 不断线，节点状态不丢。起本地 task（主进程/
+                # 工作进程自己就是执行进程，软管在盘上，续跑 session 可重建）。
+                def_id = int(row["def_id"])
+                if schedule_resume(def_id, run_id):
+                    handled += 1
+                    continue
+            # 无 checkpoint：判中断（主进程重启语义）。执行中崩溃的 run 已经
+            # 由上面 claim 接管；判中断后它与独立 wf<id> 两条路的终态一致。
+            await workflow_store.finish_run(run_id, "interrupted", error="worker heartbeat lost")
+            handled += 1
+        except Exception:  # noqa: BLE001 — 一条坏行不拖垮整轮收割
+            logger.warning("[workflow-worker] reap run %s failed", run_id, exc_info=True)
+    if rows:
+        logger.info("[workflow-worker] reaped %d stale run(s)", len(rows))
+    return handled
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 唤醒扫描器（waiting run 的条件评估）
+#
+# waiting 的 run 不占并发槽、不归任何 worker。扫描器周期拉出它们，按 ``wait_spec``
+# 里的纯数据条件判定「该唤醒了吗」，达成即 ``enqueue_resume`` 重新入队——工作循环
+# 声明到它就走 Command(resume=…) 续跑。任务转换也可走 ``wake_runs_for_task`` 定向
+# 触发，不必等扫描周期。超时（wait_spec.timeout_s）到的 run 判失败——不能让一条等
+# 不到的 run 永远挂着。
+# ──────────────────────────────────────────────────────────────────────────────
+
+# 唤醒扫描周期（env 可调）。比 reaper 短：唤醒延迟直接影响任务流转的体感。
+WAKER_POLL_INTERVAL = float(os.environ.get("WORKFLOW_WAKER_POLL_INTERVAL") or 5.0)
+
+
+async def _eval_wait_spec(spec: dict) -> dict | None:
+    """判定一个 wait_spec 是否该唤醒。返回 resume 载荷（喂回 interrupt）或 None（未达）。
+
+    条件解析是**纯读**（查任务状态），不产生副作用。超时判定也在这里：到期未达 →
+    返回一个 ``{"__timeout__": True}`` 载荷，调用方据此把 run 判失败而非续跑。
+    ``deadline``（epoch 秒）由建单时的 wait 节点写入，所有条件统一用它判超时。
+    """
+    import time as _time
+
+    if not isinstance(spec, dict):
+        return None
+    kind = str(spec.get("kind") or "")
+    now = _time.time()
+    deadline = float(spec.get("deadline") or 0)
+    timed_out = bool(deadline) and now >= deadline
+
+    if kind == "time":
+        wake_at = float(spec.get("wake_at") or 0)
+        if wake_at and now >= wake_at:
+            return {"kind": "time", "waited": True}
+        if timed_out:
+            return {"__timeout__": True, "kind": "time"}
+        return None
+
+    if kind in ("task_status", "task_review_reach", "task_review_leave"):
+        from user_platform.service_work_task import WorkTaskService
+
+        task_id = str(spec.get("task_id") or "")
+        if not task_id:
+            return {"__timeout__": True, "reason": "wait_spec missing task_id"}
+        svc = WorkTaskService()
+        st = await _task_status_for_spec(svc, spec, task_id)
+        pending = str(spec.get("pending_status") or "in_review").lower()
+
+        if kind == "task_status":
+            target = str(spec.get("target_status") or "").lower()
+            if st == target:
+                return {"kind": "task_status", "task_id": task_id, "status": st}
+            if timed_out:
+                return {"__timeout__": True, "kind": "task_status",
+                        "reason": f"task {task_id} 未在超时内到 {target!r}"}
+            return None
+
+        # task_review_reach：等任务**进入** pending（agent 交出待审）。
+        if kind == "task_review_reach":
+            if st == pending:
+                return {"kind": "task_review_reach", "task_id": task_id, "status": st}
+            if timed_out:
+                return {"__timeout__": True, "kind": "task_review_reach",
+                        "reason": f"task {task_id} 未在超时内进入 {pending!r}"}
+            return None
+
+        # task_review_leave：等任务**离开** pending（人做了动作：批准/打回）。只在
+        # 任务当前非空**且已离开 pending** 时唤醒——空状态（读失败/未建）不当作离开。
+        if kind == "task_review_leave":
+            if st and st != pending:
+                return {"kind": "task_review_leave", "task_id": task_id, "to": st}
+            if timed_out:
+                return {"__timeout__": True, "kind": "task_review_leave",
+                        "reason": f"task {task_id} 在 {pending!r} 停留超时"}
+            return None
+
+    if kind == "all_subtasks_done":
+        from user_platform.service_work_task import WorkTaskService
+
+        parent = str(spec.get("parent_task_id") or "")
+        owner = str(spec.get("__owner__") or "")
+        svc = WorkTaskService()
+        try:
+            listed = await svc.list(user_id=owner, parent_task_id=parent, limit=500) if owner else {"items": []}
+        except Exception:  # noqa: BLE001
+            listed = {"items": []}
+        subs = listed.get("items") or []
+        if subs and all(str(s.get("status") or "").lower() in ("done", "cancelled") for s in subs):
+            return {"kind": "all_subtasks_done", "parent_task_id": parent, "count": len(subs)}
+        if timed_out:
+            return {"__timeout__": True, "kind": "all_subtasks_done"}
+        return None
+
+    # 未知 kind：不唤醒也不超时（等了也无从判定）→ 触超时判失败更诚实。
+    if timed_out:
+        return {"__timeout__": True, "kind": kind or "unknown"}
+    return None
+
+
+async def _task_status_for_spec(svc, spec: dict, task_id: str) -> str:
+    """读 wait_spec 所指任务的当前状态（owner 依次从 spec 显式值/空 owner 试）。"""
+    owner = str(spec.get("__owner__") or "")
+    if not owner:
+        return ""
+    try:
+        task = await svc.get(user_id=owner, task_id=task_id)
+    except Exception:  # noqa: BLE001
+        return ""
+    return str(task.get("status") or "").lower() if task else ""
+
+
+async def _notify_system_timeout_if_system(row: dict) -> None:
+    """系统 def 的 run 因 wait 超时判 failed 时，best-effort 喊一声人。
+
+    30 天护栏超时只说明「这条图不打算再自动等下去了」，任务状态不动（multica
+    语义：图不改任务状态），但没人看着的挂单就此静默消失不合适——对 run args
+    里的 task_id 对应 issue 发一条 collab 活动通知。仅系统 def（is_system 列，
+    判定收口 workflow_store.is_system_def）；任何失败只记日志。"""
+    try:
+        def_row = await workflow_store.get_def(int(row.get("def_id") or 0))
+        if not workflow_store.is_system_def(def_row):
+            return
+        task_id = str(((row.get("args") or {}) or {}).get("task_id") or "")
+        if not task_id:
+            return
+        from user_platform.service_collab import activity_notify
+
+        await activity_notify(
+            task_id=task_id,
+            event_type="collab.status_changed",
+            title="任务超过 30 天无状态推进",
+            message="该任务的工作流等待已超时（30 天护栏），请人工跟进处理。",
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("[workflow-waker] system timeout notify failed", exc_info=True)
+
+
+async def wake_scan_once(*, limit: int = 200) -> int:
+    """扫一轮 waiting run：条件达成的重新入队续跑，超时的判失败。返回处理的条数。
+
+    best-effort：单条失败只记日志，不拖垮整轮。
+    """
+    try:
+        rows = await workflow_store.list_waiting_runs(limit=limit)
+    except Exception:  # noqa: BLE001
+        logger.warning("[workflow-waker] scan failed", exc_info=True)
+        return 0
+    handled = 0
+    for row in rows:
+        run_id = int(row["id"])
+        spec = row.get("wait_spec") or {}
+        # owner 注入：wait_spec 是 interrupt 载荷的镜像，未必带 owner；从 def 归属补。
+        if isinstance(spec, dict) and not spec.get("__owner__"):
+            try:
+                def_row = await workflow_store.get_def(int(row["def_id"]))
+                owner = (def_row or {}).get("user_id")
+                if owner:
+                    spec = {**spec, "__owner__": str(owner)}
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            verdict = await _eval_wait_spec(spec)
+        except Exception:  # noqa: BLE001
+            logger.warning("[workflow-waker] eval run %s failed", run_id, exc_info=True)
+            continue
+        if verdict is None:
+            continue
+        if verdict.get("__timeout__"):
+            await workflow_store.finish_run(
+                run_id, "failed", error=f"wait timeout: {verdict.get('reason') or verdict.get('kind')}")
+            await _notify_system_timeout_if_system(row)
+            handled += 1
+            logger.info("[workflow-waker] run %s wait timed out", run_id)
+            continue
+        if await workflow_store.enqueue_resume(run_id, verdict):
+            handled += 1
+            logger.info("[workflow-waker] run %s woken: %s", run_id, verdict)
+    if rows:
+        logger.debug("[workflow-waker] scanned %d waiting run(s), woke %d", len(rows), handled)
+    return handled
+
+
+async def wake_runs_for_task(task_id: str) -> int:
+    """定向唤醒：某任务状态刚变 → 立刻续跑等它的 waiting run（不等扫描周期）。
+
+    由任务转换路径调用（``service_work_task.transition`` 之后）。best-effort。"""
+    if not task_id:
+        return 0
+    try:
+        rows = await workflow_store.find_waiting_for_task(str(task_id))
+    except Exception:  # noqa: BLE001
+        logger.warning("[workflow-waker] find_waiting_for_task failed", exc_info=True)
+        return 0
+    handled = 0
+    for row in rows:
+        spec = row.get("wait_spec") or {}
+        if isinstance(spec, dict) and not spec.get("__owner__"):
+            try:
+                def_row = await workflow_store.get_def(int(row["def_id"]))
+                owner = (def_row or {}).get("user_id")
+                if owner:
+                    spec = {**spec, "__owner__": str(owner)}
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            verdict = await _eval_wait_spec(spec)
+        except Exception:  # noqa: BLE001
+            continue
+        if verdict and not verdict.get("__timeout__"):
+            if await workflow_store.enqueue_resume(int(row["id"]), verdict):
+                handled += 1
+    if handled:
+        logger.info("[workflow-waker] task %s woke %d run(s)", task_id, handled)
+    return handled
 
 
 async def shutdown() -> None:
@@ -862,5 +1491,7 @@ async def shutdown() -> None:
     _TASKS.clear()
 
 
-__all__ = ["start_and_run", "start_and_run_multi", "cancel_run", "shutdown",
-           "resume_workflow_run", "schedule_resume", "_resolve_inputs"]
+__all__ = ["start_and_run", "start_and_run_multi", "cancel_run", "cancel_run_async",
+           "shutdown", "resume_workflow_run", "schedule_resume", "_resolve_inputs",
+           "execute_run_from_row", "run_worker_loop", "reap_stale_runs_once",
+           "wake_scan_once", "wake_runs_for_task"]

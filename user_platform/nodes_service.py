@@ -12,9 +12,9 @@ Two audiences share one service:
   ``execution`` node may only dispatch sessions to it.
 
 The daemon stays the single authority for live node status/ownership. Local
-``GroupNode`` rows only record which nodes a group may touch; every list call
-re-reads live status from the daemon and joins it onto the local bindings so a
-revoked/offline node is reflected immediately.
+``NodeOwner`` rows record ownership; every list call re-reads live status from
+the daemon and joins it onto the local rows so a revoked/offline node is
+reflected immediately.
 """
 from __future__ import annotations
 
@@ -23,14 +23,14 @@ import base64
 import re
 import time
 import uuid
+from typing import Any
 from pathlib import Path
 
 from loguru import logger
 
 from .node_client import NodeServerUnavailable, RPCError, get_local_node_client
 from . import config
-from .models import TeamGroup, TeamGroupMember
-from .models_team_admin import GroupNode, NodeOwner
+from .models_team_admin import NodeOwner
 
 
 # Filenames the node build ships in ``nodes/dist/`` (see ``nodes/build.sh``).
@@ -1528,15 +1528,19 @@ class NodesService:
         return await client.revoke_node(node_id)
 
     async def _delete_bindings_for_node(self, node_id: str) -> int:
-        """Delete every local group grant for a control-plane node that is gone."""
+        """Delete the local ownership row for a control-plane node that is gone.
+
+        2026-11 分组退役：旧 GroupNode 授权表已删除，这里只剩 NodeOwner 归属行。
+        残留归属行会让 my-nodes 列出「点进去 404」的幽灵机器，可见性与权限必须同源。
+        """
         nid = (node_id or "").strip()
         try:
-            deleted = await GroupNode.filter(node_id=nid).delete()
+            deleted = await NodeOwner.filter(node_id=nid).delete()
         except Exception as exc:  # noqa: BLE001 - control-plane mutation already committed
-            logger.warning("[nodes] cleanup bindings for {} failed: {}", node_id, exc)
+            logger.warning("[nodes] cleanup owner for {} failed: {}", node_id, exc)
             return 0
         if deleted:
-            logger.info("[nodes] removed {} binding(s) for deleted node {}", deleted, node_id)
+            logger.info("[nodes] removed {} owner row(s) for deleted node {}", deleted, node_id)
         return int(deleted or 0)
 
     async def delete_node(self, node_id: str) -> dict:
@@ -2161,34 +2165,18 @@ class NodesService:
             logger.warning("[nodes] binding reconciliation skipped: control plane returned no nodes")
             return {"skipped": True, "deleted": 0, "updated": 0}
 
-        links = list(await GroupNode.all())
+        # 归属行（NodeOwner）对账：节点行没了 → 归属行是孤儿，前端 my-nodes
+        # 虽有跳过逻辑，但残留行会一直增长且任何「按归属直查」的路径都会撞 403。
         deleted = 0
-        updated = 0
-        for link in links:
-            live = live_map.get(link.node_id)
-            if live is None:
-                deleted += int(await GroupNode.filter(id=link.id).delete() or 0)
-                continue
-            next_role = live.get("role") or link.node_role
-            next_name = live.get("node_name") or link.node_name
-            changed: list[str] = []
-            if next_role != link.node_role:
-                link.node_role = next_role
-                changed.append("node_role")
-            if next_name != link.node_name:
-                link.node_name = next_name
-                changed.append("node_name")
-            if changed:
-                await link.save(update_fields=changed)
-                updated += 1
+        owners = list(await NodeOwner.all())
+        for owner in owners:
+            if owner.node_id not in live_map:
+                await owner.delete()
+                deleted += 1
 
-        if deleted or updated:
-            logger.info(
-                "[nodes] binding reconciliation completed: deleted={}, updated={}",
-                deleted,
-                updated,
-            )
-        return {"skipped": False, "deleted": deleted, "updated": updated}
+        if deleted:
+            logger.info("[nodes] owner reconciliation completed: deleted={}", deleted)
+        return {"skipped": False, "deleted": deleted, "updated": 0}
 
     async def _attach_editor_occupancy(self, live_map: dict[str, dict]) -> None:
         """Join static non-deleted editor assignments into live node rows."""
@@ -2203,13 +2191,12 @@ class NodesService:
         for node_id, row in live_map.items():
             row["editor_occupancy"] = int(counts.get(node_id, 0))
 
-    def _binding_dict(self, link: GroupNode | NodeOwner | None, live: dict | None) -> dict:
+    def _binding_dict(self, link: NodeOwner | None, live: dict | None) -> dict:
         """Join a local binding/owner row with live daemon state (live wins).
 
-        ``link`` 可以是 ``NodeOwner``（C 端：机器归创建者）、``GroupNode``（管理端
-        分组绑定，遗留）或 ``None``（管理节点名下拉起的子节点：无独立归属行，按
-        管理节点归其创建者）。三者字段不同，这里一律 getattr 兜底，不让某个模型
-        缺字段就让整份列表挂掉。
+        ``link`` 是 ``NodeOwner``（机器归创建者）或 ``None``（管理节点名下拉起的
+        子节点：无独立归属行，按管理节点归其创建者）。字段一律 getattr 兜底，
+        不让某个模型缺字段就让整份列表挂掉。
         """
         node_id = getattr(link, "node_id", None) or (live or {}).get("node_id") or ""
         link_name = getattr(link, "node_name", None)
@@ -2254,35 +2241,9 @@ class NodesService:
             "bound_at": int(created_at.timestamp()) if created_at else 0,
         }
 
-    async def list_group_node_picker(self, team_id: str, group_id: str) -> dict:
-        """List all live daemon nodes with binding state for one team group."""
-        group = await self._owned_group(team_id, group_id)
-        if group is None:
-            raise NodesServiceError("group_not_found")
-        live_map = await self._live_node_map()
-        links = await GroupNode.filter(group_id=group.id)
-        bound_ids = {link.node_id for link in links}
-        nodes = []
-        for node_id, info in live_map.items():
-            node = dict(info)
-            node["node_id"] = node.get("node_id") or node_id
-            node["bound"] = node["node_id"] in bound_ids
-            nodes.append(node)
-        return {"nodes": nodes}
-
-    async def bind_team_group_node(self, team_id: str, group_id: str, node_id: str) -> dict:
-        if await self._owned_group(team_id, group_id) is None:
-            raise NodesServiceError("group_not_found")
-        return await self.bind_node_to_group(group_id, node_id)
-
-    async def unbind_team_group_node(self, team_id: str, group_id: str, node_id: str) -> bool:
-        if await self._owned_group(team_id, group_id) is None:
-            raise NodesServiceError("group_not_found")
-        return await self.unbind_node_from_group(group_id, node_id)
-
     def _derived_child_dicts(
         self,
-        links: list[GroupNode],
+        links: list,
         live_map: dict[str, dict],
         seen: set[str],
     ) -> list[dict]:
@@ -2295,7 +2256,7 @@ class NodesService:
         ``seen`` is updated in place and pre-seeded with the ids already listed
         directly, so a child that also has its own binding is not duplicated.
         """
-        managers: dict[str, GroupNode] = {}
+        managers: dict[str, Any] = {}
         for link in links:
             if link.node_role == "management":
                 managers.setdefault(link.node_id, link)
@@ -2385,78 +2346,6 @@ class NodesService:
                 continue
             out.append(self._context_manager_dict(mid, info))
         return out
-
-    async def list_group_nodes(self, group_id: str) -> dict:
-        """List the nodes bound to a group, enriched with live daemon state.
-
-        Includes the execution nodes derived from a bound management node (see
-        ``_derived_child_dicts``) so the group's view matches what its members
-        may actually use, plus display-only parents for execution nodes whose
-        manager is not itself bound (see ``_context_manager_dicts``).
-        """
-        gid = _maybe_uuid(group_id)
-        if gid is None:
-            return {"nodes": []}
-        links = list(await GroupNode.filter(group_id=gid).order_by("created_at"))
-        if not links:
-            return {"nodes": []}
-        live_map = await self._live_node_map()
-        nodes = [self._binding_dict(l, live_map.get(l.node_id)) for l in links]
-        nodes.extend(self._derived_child_dicts(links, live_map, {l.node_id for l in links}))
-        nodes.extend(self._context_manager_dicts(nodes, live_map))
-        return {"nodes": nodes}
-
-    async def bind_node_to_group(self, group_id: str, node_id: str) -> dict:
-        """Bind a daemon node to a group, snapshotting its role at bind time.
-
-        The node must exist on the daemon (we read its live role/name). The
-        binding is idempotent — re-binding refreshes the role/name snapshot.
-        """
-        gid = _maybe_uuid(group_id)
-        if gid is None:
-            raise NodesServiceError("group_not_found")
-        node_id = (node_id or "").strip()
-        if not node_id:
-            raise NodesServiceError("node_id_required")
-
-        live_map = await self._live_node_map()
-        live = live_map.get(node_id)
-        if live is None:
-            raise NodesServiceError("node_not_found", "节点不存在或 daemon 不可达")
-
-        link, _created = await GroupNode.get_or_create(
-            group_id=gid,
-            node_id=node_id,
-            defaults={
-                "node_role": live.get("role") or "execution",
-                "node_name": live.get("node_name") or node_id,
-            },
-        )
-        # Refresh the snapshot on re-bind so a role/name change is reflected.
-        link.node_role = live.get("role") or link.node_role
-        link.node_name = live.get("node_name") or link.node_name
-        await link.save(update_fields=["node_role", "node_name"])
-        return self._binding_dict(link, live)
-
-    async def unbind_node_from_group(self, group_id: str, node_id: str) -> bool:
-        gid = _maybe_uuid(group_id)
-        if gid is None:
-            return False
-        deleted = await GroupNode.filter(group_id=gid, node_id=(node_id or "").strip()).delete()
-        return bool(deleted)
-
-    # ── team self-service (permission derived from bound node role) ─────────
-
-    async def _group_manager_node_ids(self, group_id: uuid.UUID) -> list[str]:
-        """The management nodes bound to a group (empty = no manage rights)."""
-        links = await GroupNode.filter(group_id=group_id, node_role="management")
-        return [l.node_id for l in links]
-
-    async def list_team_group_nodes(self, team_id: str, group_id: str) -> dict:
-        """List a group's bound nodes for its own members (team-scoped)."""
-        if await self._owned_group(team_id, group_id) is None:
-            raise NodesServiceError("group_not_found")
-        return await self.list_group_nodes(group_id)
 
     async def create_machine(
         self,
@@ -2590,214 +2479,6 @@ class NodesService:
             if (info.get("manager_node_id") or "") == manager_id
         ]
 
-    async def create_group_execution_node(
-        self,
-        team_id: str,
-        group_id: str,
-        startup_method: str = "docker",
-        node_name: str | None = None,
-        image: str | None = None,
-        proxy_config_id: str = "",
-        server_url: str = "",
-    ) -> dict:
-        """Launch a new execution node owned by the group's management node.
-
-        D2 扁平化（docs/refactor/02-management-node.md）：分组未绑管理节点不再
-        拒建——group 归属（``_owned_group``）本身就是权限，管理节点从「必绑」
-        降为「有则自动拉起、无则扁平直连」：无 manager 时以 ``manager_node_id=""``
-        入驻，返回一次性凭证 + install 命令，用户在目标机贴命令即接入（自助安装
-        路径A）。绑了在线管理节点时仍走原自动拉起。新节点一律自动回绑本分组。
-        """
-        group = await self._owned_group(team_id, group_id)
-        if group is None:
-            raise NodesServiceError("group_not_found")
-        managers = await self._group_manager_node_ids(group.id)
-        # 无管理节点 = 扁平直连节点（manager 可选，D2）；有则取第一个做自动拉起。
-        manager_node_id = managers[0] if managers else ""
-
-        result = await self.onboard_node(
-            role="execution",
-            startup_method=startup_method,
-            node_name=node_name,
-            manager_node_id=manager_node_id,
-            labels={"guest_image": image} if image else None,
-            proxy_config_id=proxy_config_id,
-        )
-        new_node_id = result.get("node_id")
-        if new_node_id:
-            # Auto-bind the freshly onboarded node back to this group so the
-            # launcher can use it immediately (role snapshot = execution).
-            await GroupNode.get_or_create(
-                group_id=group.id,
-                node_id=new_node_id,
-                defaults={
-                    "node_role": "execution",
-                    "node_name": (result.get("node") or {}).get("node_name") or new_node_id,
-                },
-            )
-        # Persist a bootstrap record so the public install.sh endpoint also works
-        # for this node (manual reinstall / a manager that cannot auto-launch):
-        # it carries the chosen egress proxy, matching the admin onboard route.
-        # Best-effort like the admin path — Redis being down must not fail the
-        # group node creation itself.
-        if new_node_id and result.get("secret"):
-            try:
-                await save_node_bootstrap(
-                    new_node_id,
-                    secret=result["secret"],
-                    server_url=server_url,
-                    role="execution",
-                    startup_method=startup_method,
-                    proxy_config_id=proxy_config_id,
-                )
-            except Exception:
-                logger.warning(
-                    "[nodes] failed to save team node bootstrap for {}", new_node_id, exc_info=True
-                )
-        return result
-
-    async def create_group_management_node(
-        self,
-        team_id: str,
-        group_id: str,
-        startup_method: str = "docker",
-        node_name: str | None = None,
-        image: str | None = None,
-        proxy_config_id: str = "",
-        server_url: str = "",
-    ) -> dict:
-        """Create a **management** node bound to the group (user self-service).
-
-        Used by the home "接入自己的编辑器 → 创建隔离环境" path: a user with no
-        machine of their own gets a platform-managed docker node as the run
-        location (the manager then launches execution nodes on itself).
-
-        Visibility isolation falls out of the group binding: ``list_my_nodes``
-        only returns nodes of groups the caller belongs to, and creating a group
-        adds its creator as a member — so a user sees their own nodes and not
-        other users' (whose groups they are not in).
-
-        Mirrors :meth:`create_group_execution_node`, except it does not require
-        the group to already hold a management node (this *is* the manager).
-        """
-        group = await self._owned_group(team_id, group_id)
-        if group is None:
-            raise NodesServiceError("group_not_found")
-
-        result = await self.onboard_node(
-            role="management",
-            startup_method=startup_method,
-            node_name=node_name,
-            labels={"guest_image": image} if image else None,
-            proxy_config_id=proxy_config_id,
-        )
-        new_node_id = result.get("node_id")
-        if new_node_id:
-            # Bind back to the group so the creator (a member) can see and use it.
-            await GroupNode.get_or_create(
-                group_id=group.id,
-                node_id=new_node_id,
-                defaults={
-                    "node_role": "management",
-                    "node_name": (result.get("node") or {}).get("node_name") or new_node_id,
-                },
-            )
-        # Persist the bootstrap record so the public install.sh endpoint works for
-        # manual reinstall (same best-effort contract as the admin onboard route).
-        if new_node_id and result.get("secret"):
-            try:
-                await save_node_bootstrap(
-                    new_node_id,
-                    secret=result["secret"],
-                    server_url=server_url,
-                    role="management",
-                    startup_method=startup_method,
-                    proxy_config_id=proxy_config_id,
-                )
-            except Exception:
-                logger.warning(
-                    "[nodes] failed to save team management node bootstrap for {}",
-                    new_node_id, exc_info=True,
-                )
-        return result
-
-    async def delete_group_execution_node(
-        self, team_id: str, group_id: str, node_id: str
-    ) -> dict:
-        """Revoke a group's execution node and drop its binding.
-
-        Guards horizontal access: the node must be bound to *this* group. The
-        daemon-side revoke (which also stops a manager-launched node) is the
-        authority; the local binding is removed regardless so the group's view
-        is clean.
-        """
-        group = await self._owned_group(team_id, group_id)
-        if group is None:
-            raise NodesServiceError("group_not_found")
-        node_id = (node_id or "").strip()
-        link = await GroupNode.get_or_none(group_id=group.id, node_id=node_id)
-        if link is None:
-            raise NodesServiceError("node_not_bound", "节点未绑定到该分组")
-        result = await self.revoke_onboard_node(node_id)
-        await GroupNode.filter(group_id=group.id, node_id=node_id).delete()
-        return result
-
-    async def _owned_group(self, team_id: str, group_id: str) -> TeamGroup | None:
-        tid = _maybe_uuid(team_id)
-        gid = _maybe_uuid(group_id)
-        if tid is None or gid is None:
-            return None
-        return await TeamGroup.get_or_none(id=gid, team_id=tid, is_deleted=False)
-
-    # ── user-scoped node access (membership-derived) ────────────────────────
-
-    async def _user_group_ids(self, user_id: str) -> list[uuid.UUID]:
-        """The group ids the user belongs to (via TeamGroupMember).
-
-        Mirrors the standard pattern used elsewhere (team routes):
-        ``TeamGroupMember.filter(user_id=...)``. Returns [] on a bad user id.
-        """
-        uid = _maybe_uuid(user_id)
-        if uid is None:
-            return []
-        return list(await TeamGroupMember.filter(user_id=uid).values_list("group_id", flat=True))
-
-    async def ensure_user_default_group(self, team_id: str, user_id: str) -> TeamGroup:
-        """每个用户在本团队兜底一个「我的分组」，接入机器流程不再向用户追问分组名。
-
-        分组是节点可见性载体（``list_my_nodes`` 按 ``TeamGroupMember`` 过滤），
-        接入机器必须把节点挂到一个分组下；但让 C 端用户理解「分组」并起名毫无
-        必要。这里按 (team, user) 自动兜底：复用用户**独占**的分组（组内成员只有
-        本人），否则新建一个只含本人的「我的分组」。
-
-        只复用独占分组是关键：用户可能被管理员加进共享分组，把新机器落进那种组
-        等于对其他成员可见——是越权。共享分组一律不复用，宁可新建一个私有的。
-        """
-        tid = _maybe_uuid(team_id)
-        uid = _maybe_uuid(user_id)
-        if tid is None or uid is None:
-            raise NodesServiceError("invalid_team_or_user")
-        group_ids = list(
-            await TeamGroupMember.filter(user_id=uid).values_list("group_id", flat=True)
-        )
-        if group_ids:
-            # 成员数恰为 1 的分组=只有本人，安全复用（取最早建的一个，避免重复建）。
-            exclusive_ids: list[uuid.UUID] = []
-            for gid in group_ids:
-                if await TeamGroupMember.filter(group_id=gid).count() == 1:
-                    exclusive_ids.append(gid)
-            if exclusive_ids:
-                existing = await TeamGroup.filter(
-                    id__in=exclusive_ids, team_id=tid, is_deleted=False
-                ).order_by("created_at").first()
-                if existing is not None:
-                    return existing
-        group = await TeamGroup.create(
-            id=uuid.uuid4(), team_id=tid, name="我的分组"
-        )
-        await TeamGroupMember.get_or_create(group_id=group.id, user_id=uid)
-        return group
-
     async def claim_node_for_user(self, node_id: str, user_id: str, team_id: str = "") -> None:
         """登记机器归属（node → 创建者）。建机器/管理节点后调用，幂等。
 
@@ -2824,11 +2505,9 @@ class NodesService:
         uid = _maybe_uuid(user_id)
         if uid is None:
             return set()
-        ids: set[str] = {row.node_id for row in await NodeOwner.filter(user_id=uid)}
-        group_ids = await self._user_group_ids(user_id)
-        if group_ids:
-            ids |= {link.node_id for link in await GroupNode.filter(group_id__in=group_ids)}
-        return ids
+        # 2026-11：分组退役，机器可见性只认归属表（NodeOwner）。历史上只靠分组
+        # 绑定才可见的机器，由 database.py 的迁移补写归属行。
+        return {row.node_id for row in await NodeOwner.filter(user_id=uid)}
 
     async def list_my_nodes(self, user_id: str) -> dict:
         """我名下的机器（创建者视角；迁移期兼容旧分组绑定）。

@@ -50,6 +50,11 @@ def agent_sop_root(agent_id: int) -> Path:
     return agent_memory_root(agent_id) / "sop"
 
 
+def agent_skill_root(agent_id: int) -> Path:
+    """Agent 私有记忆里的 Skill 物化目录（SOP→Skill 接桥，与 memory/sop/ 并行）。"""
+    return agent_memory_root(agent_id) / "skill"
+
+
 def _safe_ref(ref: str) -> str:
     value = str(ref or "").replace("\\", "/").strip()
     path = Path(value)
@@ -124,7 +129,7 @@ _L1_RULES: list[str] = [
     "Encoding safety: read with file_read, not shell cat/type; read before modify.",
     "Close the loop: after any state change, verify it; escalate after 3 failures.",
     "SOP: read the SOP file, never rely on remembered SOP content.",
-    "Memory: memory/ is patch-only via start_long_term_update; never file_write it.",
+    "Memory: long-term memory is written via the memory.propose tool; never file_write memory/.",
     "Web input: use the native setter + event chain; check disabled before click.",
     "Web scan: an empty or partial scan means wait and rescan, not a conclusion.",
 ]
@@ -175,24 +180,41 @@ _L1_LEARNED_MARKER = "[LEARNED]"
 _L1_RULES_MARKER = "[RULES]"
 
 
-def _l1_header_lines() -> list[str]:
-    """The fixed navigation preamble, mirroring GA's L1 template head."""
-    return [
+def _l1_header_lines(agent_id: int | None = None) -> list[str]:
+    """The fixed navigation preamble, mirroring GA's L1 template head.
+
+    ``L0(META-SOP)`` is only advertised when the memory-management skill is
+    actually effective for this Agent (it is a selectable skill now) — pointing the
+    model at a file that was unbound is a guaranteed dead read.
+    """
+    lines = [
         "# [Global Memory Insight]",
         "Read L2 or list memory/sop/ for L3 when needed",
-        "L0(META-SOP): memory_management_sop",
-        "L2: memory/global_mem.txt",
     ]
+    meta_present = True
+    if agent_id is not None:
+        try:
+            meta_present = (agent_sop_root(agent_id) / "memory_management_sop.md").is_file()
+        except Exception:  # noqa: BLE001
+            meta_present = False
+    if meta_present:
+        lines.append("L0(META-SOP): memory_management_sop")
+    lines.append("L2: memory/global_mem.txt")
+    return lines
 
 
-def _build_l1(source_dir: Path | None, learned: list[str]) -> str:
+def _build_l1(source_dir: Path | list[Path] | None, learned: list[str], agent_id: int | None = None) -> str:
     """Compose the whole L1 body: header + L3 routing + [LEARNED] + [RULES].
+
+    ``source_dir`` 可传单个目录或目录列表：路由表聚合全部目录下的 ``*.md``（
+    SOP→Skill 接桥后传 ``[memory/sop/, memory/skill/]`` 两个物化目录）。
 
     Layout follows GA (routing table -> learned pointers -> always-on rules) so the
     model reads capability existence first and pitfall rules last.
     """
-    lines = _l1_header_lines()
-    lines.extend(_builtin_sop_index_lines(source_dir))
+    lines = _l1_header_lines(agent_id)
+    for _dir in (source_dir if isinstance(source_dir, list) else [source_dir]):
+        lines.extend(_builtin_sop_index_lines(_dir))
     body = "\n".join(lines)
     learned_block = "\n".join([_L1_LEARNED_MARKER, *learned]) if learned else _L1_LEARNED_MARKER
     # _builtin_sop_index_lines appends [RULES] last; split it back out so the learned
@@ -206,14 +228,24 @@ def _build_l1(source_dir: Path | None, learned: list[str]) -> str:
 def _extract_learned(text: str, agent_id: int | None = None) -> list[str]:
     """Pull learned pointer lines out of an existing L1, old or new format.
 
-    The old format wrote one ``- **Name**: memory/sop/x.md`` line per built-in SOP.
-    Only non-built-in pointers (distilled experience, ``mcp.<service>``) are worth
-    carrying forward — the built-in routing table is regenerated from disk each time.
-    Pointers whose target file no longer exists (a stale catalog SOP that was later
-    removed) are dropped, so the index never advertises a dead path.
+    Only pointers whose target file is NOT one of this Agent's skills are worth
+    carrying forward — the L3 routing table is regenerated from ``memory/sop/`` on
+    every call, so a pointer at a skill file would duplicate it. Distilled
+    experience (``mcp.<service>`` etc.) is what belongs in [LEARNED].
+    Pointers whose target file no longer exists are dropped, so the index never
+    advertises a dead path.
     """
     builtin = set(_SOP_TRIGGERS) | {"readme"}
     root = agent_root(agent_id) if agent_id is not None else None
+    # 本 Agent 已生效技能的文件名（L3 路由表已覆盖，指针重复会被去重掉）。
+    bound_stems: set[str] = set()
+    if agent_id is not None:
+        try:
+            for _dir in (agent_sop_root(agent_id), agent_skill_root(agent_id)):
+                if _dir.is_dir():
+                    bound_stems |= {p.stem.lower() for p in _dir.glob("*.md")}
+        except Exception:  # noqa: BLE001
+            bound_stems = set()
     learned: list[str] = []
     seen: set[str] = set()
     for raw in text.splitlines():
@@ -235,6 +267,9 @@ def _extract_learned(text: str, agent_id: int | None = None) -> list[str]:
             if not value or not any(
                 (base / value).exists() for base in (root, root / "memory")
             ):
+                continue
+            # 指向本 Agent 技能的指针：L3 路由表已列，[LEARNED] 再列一遍是重复。
+            if Path(value).stem.lower() in bound_stems:
                 continue
         seen.add(slug)
         learned.append(line)
@@ -274,12 +309,13 @@ def _migrate_legacy_memory(agent_id: int, target_root: Path) -> None:
 def ensure_agent_memory(agent_id: int, builtin_sop_dir: str | os.PathLike[str] | None = None) -> Path:
     """Create (and keep current) an Agent's private GA memory layout.
 
-    The built-in routing table and [RULES] are regenerated from disk on every call,
-    carrying forward any [LEARNED] pointers. Previously L1 was written once at
-    creation, so a built-in SOP added later never appeared in an existing Agent's
-    index — the file was on disk but the model was never told it existed.
+    The L1 routing table is rebuilt **from the Agent's own ``memory/sop/`` dir** on
+    every call — that dir is the effect of ``sync_agent_sops`` (which copies only
+    the catalog skills bound to this Agent), so unbound skills are never advertised.
+    Built-in SOP files are no longer seeded here: their only writer is
+    ``sync_agent_sops``. ``builtin_sop_dir`` is kept for signature compatibility
+    (legacy callers/ tests) but ignored.
     """
-    source_dir = Path(builtin_sop_dir) if builtin_sop_dir else _BUILTIN_SOP_ROOT
     root = agent_memory_root(agent_id)
     # Migrate the old flat layout before seeding so existing L1/L2/SOP survive.
     _migrate_legacy_memory(agent_id, root)
@@ -287,25 +323,21 @@ def ensure_agent_memory(agent_id: int, builtin_sop_dir: str | os.PathLike[str] |
     # The workspace sibling is created lazily by file_write; ensure it exists too
     # so the Agent's real working directory is always present alongside memory/.
     agent_workspace_root(agent_id).mkdir(parents=True, exist_ok=True)
+    sop_root = agent_sop_root(agent_id)
+    sop_root.mkdir(parents=True, exist_ok=True)
+    # Skill 物化目录与 SOP 并行，路由表两处一起扫（memory/skill/<name>.md 的
+    # 文件名本身就是触发词，如 browser.md → `browser`）。
+    skill_root = agent_skill_root(agent_id)
+    skill_root.mkdir(parents=True, exist_ok=True)
     l1 = agent_l1_path(agent_id)
     l2 = agent_l2_path(agent_id)
     existing = l1.read_text(encoding="utf-8", errors="replace") if l1.exists() else ""
-    desired = _build_l1(source_dir, _extract_learned(existing, agent_id))
+    # L1 routing is generated from what actually sits on disk for this Agent.
+    desired = _build_l1([sop_root, skill_root], _extract_learned(existing, agent_id))
     if existing != desired:
         _atomic_write(l1, desired)
     if not l2.exists():
         _atomic_write(l2, "# Verified Environment Facts\n")
-    sop_root = agent_sop_root(agent_id)
-    sop_root.mkdir(parents=True, exist_ok=True)
-    if source_dir.is_dir():
-        for item in source_dir.iterdir():
-            if item.is_file() and item.suffix.lower() in {".md", ".py", ".ps1", ".sh", ".txt"}:
-                destination = sop_root / item.name
-                # Seed only. ``sync_agent_sops`` is the single writer for built-in SOP
-                # bodies (it refreshes them from the catalog on every run); refreshing
-                # here too would let the two writers fight over the same file.
-                if not destination.exists():
-                    destination.write_bytes(item.read_bytes())
     return root
 
 
@@ -374,6 +406,34 @@ def write_sop(agent_id: int, ref: str, content: str) -> None:
     _atomic_write(path, content)
 
 
+def write_skill(agent_id: int, name: str, content: str) -> None:
+    """物化一个 Skill 的 SKILL.md 正文到 ``memory/skill/<name>.md``。
+
+    ``name`` 来自 Skill 目录行（已是触发词形态，如 ``browser``），不做 _sop 后缀
+    迁就。大小上限与 SOP 同闸（512KB）。
+    """
+    safe = str(name or "").strip().strip("./\\")
+    if not safe or "/" in safe or "\\" in safe or ".." in safe:
+        raise ValueError("Invalid skill file name")
+    if len(content.encode("utf-8")) > _MAX_SOP_BYTES:
+        raise ValueError("Skill is too large")
+    ensure_agent_memory(agent_id)
+    _atomic_write(agent_skill_root(agent_id) / f"{safe}.md", content)
+
+
+def remove_skill(agent_id: int, name: str) -> bool:
+    """删除一个已物化的 Skill 文件（解绑/停用时）。L1 随下次重建自动收敛。"""
+    safe = str(name or "").strip().strip("./\\")
+    if not safe or "/" in safe or "\\" in safe or ".." in safe:
+        return False
+    path = agent_skill_root(agent_id) / f"{safe}.md"
+    try:
+        path.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
 def upsert_l1_pointer(agent_id: int, key: str, value: str) -> None:
     """Add or replace a learned pointer in the L1 [LEARNED] block.
 
@@ -404,12 +464,12 @@ def upsert_l1_pointer(agent_id: int, key: str, value: str) -> None:
     learned_block = _extract_learned(cleaned, agent_id)
     learned_block = [ln for ln in learned_block if not ln.startswith(f"- **{key_clean}**")]
     learned_block.append(line)
-    _atomic_write(agent_l1_path(agent_id), _build_l1(_BUILTIN_SOP_ROOT, learned_block))
+    _atomic_write(agent_l1_path(agent_id), _build_l1([_BUILTIN_SOP_ROOT], learned_block))
 
 
 __all__ = [
     "agent_l1_path", "agent_l2_path", "agent_memory_root", "agent_root",
-    "agent_sop_root", "agent_workspace_root",
+    "agent_sop_root", "agent_skill_root", "agent_workspace_root",
     "append_l2_fact", "ensure_agent_memory", "list_sops", "read_l1", "read_l2",
-    "read_sop", "write_l1", "write_sop", "upsert_l1_pointer",
+    "read_sop", "remove_skill", "write_l1", "write_sop", "write_skill", "upsert_l1_pointer",
 ]

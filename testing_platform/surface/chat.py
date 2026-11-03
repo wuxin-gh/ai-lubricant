@@ -64,7 +64,7 @@ async def _resolve_api_key(api_key_id: int, caller: str) -> tuple[str, str]:
     ``_resolve_caller_api_key``（同一份 user-platform session 语义）。
     """
     try:
-        from agent.api import _resolve_caller_api_key
+        from agent_service_v2.api import _resolve_caller_api_key
 
         row = await _resolve_caller_api_key(api_key_id, caller or None)
     except ImportError:

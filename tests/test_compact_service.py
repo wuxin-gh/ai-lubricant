@@ -39,7 +39,7 @@ def _history(n_user_turns: int) -> list[dict]:
 
 
 def test_compact_too_short_skips(compact_env, monkeypatch):
-    from agent import conversation_store, compact_service
+    from agent_service_v2 import conversation_store, compact_service
 
     async def _get_messages(_cid):
         return _history(3)  # 6 rows ≤ 12
@@ -60,7 +60,7 @@ def test_compact_too_short_skips(compact_env, monkeypatch):
 
 
 def test_compact_persists_summary_marker(compact_env, monkeypatch):
-    from agent import conversation_store, compact_service, agent_main
+    from agent_service_v2 import conversation_store, compact_service, agent_main
 
     async def _get_messages(_cid):
         return _history(10)  # 20 rows > 12
@@ -100,7 +100,7 @@ def test_compact_persists_summary_marker(compact_env, monkeypatch):
 
 
 def test_compact_no_agent_id_fails(compact_env, monkeypatch):
-    from agent import compact_service
+    from agent_service_v2 import compact_service
 
     result = asyncio.get_event_loop().run_until_complete(
         compact_service.compact_conversation("c-3", agent_id=0)

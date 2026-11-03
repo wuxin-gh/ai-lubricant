@@ -9,7 +9,7 @@ _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-from agent.tool_spill import spill_result, spill_text
+from agent_service_v2.tool_spill import spill_result, spill_text
 
 BUDGET = 15000
 

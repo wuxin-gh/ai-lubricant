@@ -23,10 +23,10 @@ import pytest
 
 
 def _load_channel_module():
-    src = open('specs/eaichat_code_channel.py', encoding='utf-8').read()
+    src = open('specs/channels/eaichat_code_channel.py', encoding='utf-8').read()
     mod = types.ModuleType('_eaichat_spec_under_test')
     mod.__dict__['__name__'] = '_eaichat_spec_under_test'
-    exec(compile(src, 'specs/eaichat_code_channel.py', 'exec'), mod.__dict__)
+    exec(compile(src, 'specs/channels/eaichat_code_channel.py', 'exec'), mod.__dict__)
     return mod
 
 

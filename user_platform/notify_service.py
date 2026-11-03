@@ -40,6 +40,9 @@ _PRIVILEGED_ROLES = {"admin"}
 NOTIFY_CENTER_KIND = "notify_center"
 NOTIFY_CENTER_NAME = "通知中心"
 MOBILE_PUSH_KIND = "mobile_push"
+# 微信 Bot 渠道（target_id = mc_wechat_bots.id）；投递与测试走
+# wechat_bot_service.deliver_notification（iLink sendMessage），无 webhook_url。
+WECHAT_BOT_KIND = "wechat_bot"
 
 # Static notify event catalogue — 前端「添加事件」弹框的数据源。
 #
@@ -48,21 +51,23 @@ MOBILE_PUSH_KIND = "mobile_push"
 # 等于在弹框里留死选项（2026-10 清理：vm.* / quota.* / account.unfrozen / model.new /
 # task.failed|idle|deleted|scheduled_failed 均无发射点，已移除）。
 #
-# ``owner_scope``："platform" = 仅管理端可配，"user" = 用户侧控制台可配。
+# ``owner_scope``："platform" = 运维分组的「系统通知」（平台/系统类事件：供应商、
+# 模型、DDNS、版本、安全……），"user" = 用户分组的「通知中心」（个人事件：任务、
+# 节点、iOS 设备）。两处分组的配置入口互不可见对方的事件。
 NOTIFY_EVENT_TYPES = (
-    # ── 供应商账号 ──
+    # ── 供应商账号（系统通知：配置入口在运维分组的「系统通知」，个人侧不配）──
     {"type": "account.frozen", "name": "供应商账号已冻结", "category": "account", "owner_scope": "platform"},
-    {"type": "account.credential_invalid", "name": "供应商账号凭证已失效", "category": "account", "owner_scope": "both"},
-    {"type": "account.quota_exhausted", "name": "供应商账号额度已用尽", "category": "account", "owner_scope": "both"},
+    {"type": "account.credential_invalid", "name": "供应商账号凭证已失效", "category": "account", "owner_scope": "platform"},
+    {"type": "account.quota_exhausted", "name": "供应商账号额度已用尽", "category": "account", "owner_scope": "platform"},
     {"type": "account.created", "name": "供应商账号新增", "category": "account", "owner_scope": "platform"},
     {"type": "account.init_failed", "name": "供应商账号初始化失败", "category": "account", "owner_scope": "platform"},
     {"type": "account.logged_out", "name": "供应商账号已退登", "category": "account", "owner_scope": "platform"},
     # ── 供应商 ──
     {"type": "channel.frozen", "name": "渠道已冻结", "category": "channel", "owner_scope": "platform"},
     {"type": "channel.created", "name": "渠道已创建", "category": "channel", "owner_scope": "platform"},
-    # ── 模型（自动拉取才发，手动刷新不发）──
-    {"type": "model.added", "name": "模型已新增", "category": "model", "owner_scope": "both"},
-    {"type": "model.removed", "name": "模型已下线", "category": "model", "owner_scope": "both"},
+    # ── 模型（自动拉取才发，手动刷新不发；系统通知）──
+    {"type": "model.added", "name": "模型已新增", "category": "model", "owner_scope": "platform"},
+    {"type": "model.removed", "name": "模型已下线", "category": "model", "owner_scope": "platform"},
     # ── 密钥 ──
     {"type": "api_key.created", "name": "密钥已创建", "category": "api_key", "owner_scope": "platform"},
     {"type": "api_key.modified", "name": "密钥已修改", "category": "api_key", "owner_scope": "platform"},
@@ -88,9 +93,9 @@ NOTIFY_EVENT_TYPES = (
     {"type": "task.created", "name": "任务已创建", "category": "task", "owner_scope": "user"},
     {"type": "task.ended", "name": "任务已结束", "category": "task", "owner_scope": "user"},
     {"type": "task.paused", "name": "任务已暂停", "category": "task", "owner_scope": "user"},
-    # ── 域名解析 ──
-    {"type": "ddns.changed", "name": "DDNS 解析变更", "category": "ddns", "owner_scope": "user"},
-    {"type": "ddns.failed", "name": "DDNS 同步失败", "category": "ddns", "owner_scope": "user"},
+    # ── 域名解析（系统通知：DDNS 是运维资源，归平台桶配置）──
+    {"type": "ddns.changed", "name": "DDNS 解析变更", "category": "ddns", "owner_scope": "platform"},
+    {"type": "ddns.failed", "name": "DDNS 同步失败", "category": "ddns", "owner_scope": "platform"},
 )
 
 
@@ -547,6 +552,20 @@ class NotifyService:
             return True, ""
         if not channel.enabled:
             return False, "渠道已禁用"
+        # 微信 Bot 渠道：走 iLink 主动发送（target_id = bot id），与 outbox 投递
+        # 同一条 deliver_notification 路径，不需要 webhook_url。
+        if channel.kind == WECHAT_BOT_KIND:
+            from .models_wechat_bot import WechatBot
+            from .wechat_bot_service import deliver_notification
+
+            bot = await WechatBot.get_or_none(id=str(channel.target_id or ""))
+            if bot is None:
+                return False, "绑定的微信 Bot 不存在（可能已删除）"
+            return await deliver_notification(
+                bot,
+                title="通知渠道测试",
+                message="这是一条来自平台的测试消息，收到即表示配置正确。",
+            )
         from .notify_dispatch import send_test
 
         return await send_test(

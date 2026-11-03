@@ -160,7 +160,7 @@ def test_retry_reads_mode_from_conversation_settings():
     重试必须沿用会话已存的 mode。写入口收敛后，读写都走 conversation_state。
     """
     import inspect
-    from agent import cdp_chat_service
+    from agent_service_v2 import cdp_chat_service
 
     src = inspect.getsource(cdp_chat_service.client_retry_message)
     # 不能再出现硬编码 mode="interact"
@@ -177,7 +177,7 @@ def test_send_persists_mode_into_chat_settings():
     不再直改 chat_settings blob。
     """
     import inspect
-    from agent import cdp_chat_service
+    from agent_service_v2 import cdp_chat_service
 
     src = inspect.getsource(cdp_chat_service.client_send_message)
     assert 'conversation_state.update' in src and "mode=request.mode" in src
@@ -186,7 +186,7 @@ def test_send_persists_mode_into_chat_settings():
 def test_cdp_settings_endpoint_exists_and_releases():
     """PATCH /conversations/{id}/settings 存在，且切 auto 时放行在途审批。"""
     import inspect
-    from agent import cdp_chat_service
+    from agent_service_v2 import cdp_chat_service
 
     src = inspect.getsource(cdp_chat_service.client_update_conversation_settings)
     assert "allow_pending" in src

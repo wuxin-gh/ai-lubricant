@@ -10,15 +10,17 @@
 节点执行器要回调它；反过来 ``user_platform`` 的 service/routes 只做「起 run」的
 薄接线（延迟 import，避免循环）。
 
-归属语义（owner 哨兵）
-----------------------
-``workflow_defs.user_id`` 是 TEXT。系统 def 用哨兵 ``SYSTEM_OWNER="__system__"``：
-- ``list_defs(user_id=...)`` 按 ``user_id IS NOT DISTINCT FROM $1`` 过滤 → 任何
-  真实用户（含管理员 caller=None 的 NULL 口径）都查不到它；
-- api 端点归属校验 ``_resolve_workflow_access`` 对非 owner 返回 404，对管理员
-  （caller=None）会放行 → 故在 api.py 加 owner 闸拦截系统 def（见该文件）。
-- 引擎按 def 归属建执行器（owner=sentinel）；系统 def 的节点自己从 task_id 反查
-  真实 owner（dispatch_task / wait 的 owner 由 task 行决定），不依赖 run 的 owner。
+归属语义（is_system 数据列）
+---------------------------
+系统 def 是**平台资产**、不是任何用户的资产：``workflow_defs.is_system=true``
++ ``category='task_lifecycle'`` + ``user_id=NULL``（历史版本曾用 owner 哨兵
+``SYSTEM_OWNER="__system__"``，启动迁移会把它转成列口径，常量仅剩迁移/兜底用途）：
+- ``list_defs(user_id=...)`` 出口按 ``is_system`` 过滤（系统行 user_id=NULL，
+  若不过滤会被管理员 NULL 口径查到，见 workflow_store.list_defs）；
+- api 端点写路径（PATCH/DELETE/run/export）对 ``is_system=true`` 一律 404，
+  详情 GET 对管理员（caller=None）只读放行（判定收口 workflow_store.is_system_def）。
+- 引擎按 def 归属建执行器；系统 def 的节点自己从 task_id 反查真实 owner
+  （dispatch_task / wait 的 owner 由 task 行决定），不依赖 run 的 owner。
 
 图（现成节点 + 一个薄的自定义节点 ``dispatch_task``）
 ----------------------------------------------------
@@ -53,10 +55,20 @@ from loguru import logger
 
 from agent import workflow_store
 
-#: 系统 def 的归属哨兵（workflow_defs.user_id TEXT）。前端/用户 API 据此屏蔽。
+#: 系统 def 的归属哨兵（workflow_defs.user_id TEXT）。**已弃用**：判定改走
+#: is_system 数据列（workflow_store.is_system_def）；此常量仅剩两处用途——
+#: 存量旧行的迁移/兜底查询（_migrate_legacy_sentinel_row / _load_latest）。
 SYSTEM_OWNER = "__system__"
 #: 系统 def 的机器名（owner 内唯一）。
 SYSTEM_DEF_NAME = "system:work-task-lifecycle"
+#: 系统 def 的 category 值（workflow_defs.category 列）。
+SYSTEM_DEF_CATEGORY = "task_lifecycle"
+
+# dispatch 失败分档（issue 域节点输出与会话域回写共用同一原因口径）：
+# - waitable：节点离线/控制面不可达——会话域恢复 worker 会自动重试，issue 继续等；
+# - blocked：agent 禁用/不存在/权限/永久拒绝——需要人介入。
+DISPATCH_WAITABLE = "waitable"
+DISPATCH_BLOCKED = "blocked"
 SYSTEM_DEF_LABEL = "系统：任务生命周期"
 SYSTEM_DEF_DESC = "平台自持：issue 的分派/流转/收口由该 def 的 run 驱动（前端不可见）。"
 
@@ -157,7 +169,11 @@ def _norm(definition: Any) -> str:
 
 
 async def _load_latest() -> dict | None:
-    """系统 def 家族最新版本行（哨兵 owner + 固定 name）。无池/无行 → None。"""
+    """系统 def 家族最新版本行（is_system=true + 固定 name；兼容哨兵旧行）。
+
+    先按新口径（is_system 列）查；迁移没跑到的存量库再按旧哨兵 user_id 兜底查
+    一次（ensure_system_def 里的 migrate 调用会把旧行转成新口径）。无池/无行
+    → None。"""
     from db import PostgresClient
 
     if not PostgresClient.pool:
@@ -165,9 +181,15 @@ async def _load_latest() -> dict | None:
     async with PostgresClient.pool.acquire() as conn:
         row = await conn.fetchrow(
             "SELECT id, version, definition FROM workflow_defs "
-            "WHERE user_id=$1 AND name=$2 ORDER BY version DESC LIMIT 1",
-            SYSTEM_OWNER, SYSTEM_DEF_NAME,
+            "WHERE is_system = TRUE AND name=$1 ORDER BY version DESC LIMIT 1",
+            SYSTEM_DEF_NAME,
         )
+        if not row:
+            row = await conn.fetchrow(
+                "SELECT id, version, definition FROM workflow_defs "
+                "WHERE user_id=$1 AND name=$2 ORDER BY version DESC LIMIT 1",
+                SYSTEM_OWNER, SYSTEM_DEF_NAME,
+            )
     if not row:
         return None
     d = dict(row)
@@ -181,10 +203,32 @@ def _cache(def_id: int) -> int:
     return _SYSTEM_DEF_ID
 
 
+async def _migrate_legacy_sentinel_row() -> None:
+    """存量迁移（幂等）：把旧哨兵口径的行（user_id='__system__'）改成新列口径
+    （user_id=NULL + is_system=true）。新库没有这种行 → 0 行受影响，零副作用。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return
+    try:
+        async with PostgresClient.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE workflow_defs SET user_id = NULL, is_system = TRUE "
+                "WHERE user_id = '__system__' AND is_system <> TRUE"
+            )
+    except Exception as exc:  # noqa: BLE001 — 迁移失败不炸启动（_load_latest 有哨兵兜底）
+        logger.warning("[system-workflow] legacy sentinel row migrate failed: {}", exc)
+
+
 async def ensure_system_def() -> int | None:
     """幂等注入系统 def：存在且定义一致 → 复用；存在但定义已变 → 存新版本；
-    不存在 → 新建 v1。返回 def_id（无池时 None）。lifespan 启动时调一次。"""
+    不存在 → 新建 v1。返回 def_id（无池时 None）。lifespan 启动时调一次。
+
+    归属按 ``(is_system=true, name)`` 定位（不再是 user_id 哨兵）；新建行写
+    ``user_id=NULL, is_system=true, category='task_lifecycle'``。"""
     from agent.workflow_schema import validate_def, WorkflowDefError
+
+    await _migrate_legacy_sentinel_row()
 
     defn = build_definition()
     try:
@@ -201,10 +245,14 @@ async def ensure_system_def() -> int | None:
             row = await workflow_store.update_def(
                 existing["id"], defn, label=SYSTEM_DEF_LABEL,
             )
+            # update_def 从家族最新行派生（保留 is_system）；旧行若仍是哨兵口径，
+            # 补一次置列（幂等）。
+            await _migrate_legacy_sentinel_row()
         else:
             row = await workflow_store.create_def(
                 SYSTEM_DEF_NAME, SYSTEM_DEF_DESC, defn,
-                user_id=SYSTEM_OWNER, label=SYSTEM_DEF_LABEL, retry_on_reboot=True,
+                user_id=None, label=SYSTEM_DEF_LABEL, retry_on_reboot=True,
+                is_system=True, category=SYSTEM_DEF_CATEGORY,
             )
     except Exception as exc:  # noqa: BLE001 — 注入失败不该炸启动
         logger.warning("[system-workflow] 系统 def 落库失败：{}", exc)
@@ -269,9 +317,10 @@ async def retire_runs_for_task(
             result = await conn.execute(
                 "UPDATE workflow_runs SET status='cancelled', finished_at=now(), "
                 "wait_spec=NULL, wait_reason=NULL, cancel_requested=TRUE "
-                "WHERE def_id IN (SELECT id FROM workflow_defs WHERE user_id=$1 AND name=$2) "
-                "AND args @> $3::jsonb AND status = ANY($4::text[])",
-                SYSTEM_OWNER, SYSTEM_DEF_NAME, filt, list(statuses),
+                "WHERE def_id IN (SELECT id FROM workflow_defs "
+                "                 WHERE is_system = TRUE AND name=$1) "
+                "AND args @> $2::jsonb AND status = ANY($3::text[])",
+                SYSTEM_DEF_NAME, filt, list(statuses),
             )
     except Exception as exc:  # noqa: BLE001
         logger.warning("[system-workflow] retire runs for task {} failed: {}", task_id, exc)
@@ -291,6 +340,38 @@ def _fingerprint(assignee_type: str | None, assignee_id: str | None) -> str:
     if assignee_type and assignee_id:
         return f"{assignee_type}:{assignee_id}"
     return ""
+
+
+def classify_dispatch_error(exc: BaseException) -> str:
+    """派发异常 → 分档原因码（``DISPATCH_WAITABLE`` / ``DISPATCH_BLOCKED``）。
+
+    * ``NodeServerUnavailable`` / ``RPCError(code=unavailable)`` /
+      ``ValueError('node_server_unavailable')`` → waitable：节点侧暂时不可达，
+      会话域恢复 worker / 重试按钮会再派，issue 只要继续等；
+    * 其余（``node_required`` / ``node_forbidden`` / ``parent_api_key_*`` /
+      ``model_not_available_for_key`` 等校验类 ValueError、TaskError、未知异常）
+      → blocked：永久拒绝或配置问题，需要人介入。
+
+    沿 ``__cause__``/``__context__`` 往上看一层——``dispatch_existing`` 会把内层
+    传输异常包成 ``TaskError('派发会话失败：…')``，只看最外层类型会全部塌成
+    blocked。判不出的一律 blocked（宁可多喊人，不要把永久失败当可重试静默等）。"""
+    try:
+        from user_platform.node_client import Code, NodeServerUnavailable, RPCError
+    except Exception:  # noqa: BLE001 — 分档不可用时保守按 blocked
+        return DISPATCH_BLOCKED
+
+    chain: list[BaseException] = [exc]
+    for linked in (exc.__cause__, exc.__context__):
+        if isinstance(linked, BaseException) and linked is not exc:
+            chain.append(linked)
+    for item in chain:
+        if isinstance(item, NodeServerUnavailable):
+            return DISPATCH_WAITABLE
+        if isinstance(item, RPCError) and getattr(item, "code", "") == Code.UNAVAILABLE:
+            return DISPATCH_WAITABLE
+        if isinstance(item, ValueError) and "node_server_unavailable" in str(item):
+            return DISPATCH_WAITABLE
+    return DISPATCH_BLOCKED
 
 
 def _already_dispatched(task: dict, fp: str) -> bool:
@@ -339,7 +420,14 @@ async def dispatch_task_for_issue(*, task_id: str, event: str = "", service: Any
             # 不炸 run（任务本体已创建，人可手动推进），但**必须把原因记进输出/日志**，
             # 不再像旧 route 的手写派发那样静默吞掉。不盖指纹，下次状态变化重试。
             logger.warning("[system-workflow] dispatch failed task={}: {}", task_id, exc)
-            return {**base, "action": "dispatch_failed", "error": f"{type(exc).__name__}: {exc}"}
+            return {
+                **base,
+                "action": "dispatch_failed",
+                # 与 issue 状态键 status 区分：这是派发失败的分档原因码
+                # （waitable=可自动重试 / blocked=需人介入），会话域回写同口径。
+                "dispatch_status": classify_dispatch_error(exc),
+                "error": f"{type(exc).__name__}: {exc}",
+            }
         await svc.record_dispatch(
             task_id=str(task_id), assignee_type=atype, assignee_id=aid,
             session_id=res.get("session_id"), note=decision.reason,
@@ -379,9 +467,12 @@ async def dispatch_task_for_issue(*, task_id: str, event: str = "", service: Any
 
 
 __all__ = [
-    "SYSTEM_OWNER",
+    "SYSTEM_OWNER",  # deprecated: 判定走 workflow_store.is_system_def（is_system 列）
     "SYSTEM_DEF_NAME",
+    "SYSTEM_DEF_CATEGORY",
     "SYSTEM_DEF_LABEL",
+    "DISPATCH_WAITABLE",
+    "DISPATCH_BLOCKED",
     "build_definition",
     "ensure_system_def",
     "get_system_def_id",

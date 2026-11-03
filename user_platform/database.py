@@ -35,6 +35,7 @@ MODEL_MODULES = [
     "user_platform.models_collab",
     "user_platform.models_memory",
     "user_platform.models_version",
+    "user_platform.models_wechat_bot",
     # D1 并入：节点账本（mc_ac_nodes / mc_ac_node_sessions）原本由独立控制面进程
     # （``python -m node_server``）自己 Tortoise.init 持有；控制面并入本进程后改为
     # 同一次 init 注册——独立 app label（node_server）+ 独立连接别名，保持
@@ -121,15 +122,19 @@ async def init_database() -> None:
     # 让 ORM 生成朴素 UTC datetime 与既有列匹配；读出的朴素值各 service 的 _unix()
     # 已按 UTC 兜底，语义一致。
     await Tortoise.init(config=config, use_tz=False, _enable_global_fallback=True)
-    # Drop the retired Agent↔Skill binding table before schema creation. Its
-    # model is intentionally no longer registered, so the table would otherwise
-    # survive forever on upgraded installations. The Skill catalog stays.
-    await _drop_retired_agent_skill_storage()
+    # Agent↔Skill 绑定表（mc_agent_skill_bindings）2026-11-03 随 SOP→Skill 接桥
+    # 复活（模型 AgentSkillBinding 重新注册，能力面板勾选 + 运行时物化都用它）。
+    # 曾经的「退役表清理」调用随之撤销——之前每次 boot 会 DROP 这张表，现在它
+    # 是活表，绝不能再删（否则绑定数据每次启动清零）。
     # Same treatment for the retired task-domain zombie tables (VM binding,
     # exclusive node occupation, model-switch log, usage aggregate). Their
     # models are no longer registered, so without this the tables linger on
     # upgraded installs with stale rows nobody reads.
     await _drop_retired_task_occupation_storage()
+    # 分组概念退役（2026-11 权限收敛批次）：分组不再承载任何授权。先把旧
+    # GroupNode 绑定翻成 NodeOwner 归属（保住用户对机器的可见性），再删掉
+    # 分组相关的表与授权结点表。
+    await _retire_team_group_storage()
     # Retired mc_tasks columns (dead storage the ORM no longer declares). Runs
     # before generate_schemas like the table drops above.
     await _drop_retired_task_columns()
@@ -348,6 +353,78 @@ async def _drop_retired_task_occupation_storage() -> None:
         if table in present:
             await conn.execute_script(f"DROP TABLE IF EXISTS {table} CASCADE;")
     logger.info("[user-platform] dropped retired task tables: {}", ", ".join(sorted(present)))
+
+
+async def _retire_team_group_storage() -> None:
+    """退役分组相关存储（2026-11 权限收敛批次）——**默认非破坏性**。
+
+    ① 归属转换（每次启动幂等执行）：把 ``mc_group_nodes``（分组 → 节点绑定）
+    翻成 ``mc_node_owners``（节点 → 创建者）。不做这步，历史上靠分组绑定才
+    看得见机器的用户升级后会整片丢失机器可见性。
+
+    归属转换规则：一个节点可能被多个分组绑定，取**最早**那条绑定所在分组的
+    **最早入组成员**作为归属人（与该分组当初「谁建的谁用」的直觉一致）；
+    已有 ``mc_node_owners`` 行的节点不动。
+
+    ② 删表**默认关闭**：表里是用户的真实授权数据，删除不可逆。代码已全部
+    停止读写这些表，留着它们只是占一点空间。确要认真清理（通常是在确认
+    新权限体系跑稳一个版本之后），设环境变量 ``USER_PLATFORM_DROP_GROUP_TABLES=1``
+    再启动——这时才把 ``mc_group_nodes`` / ``mc_resource_grants`` /
+    ``resource_grants`` / ``mc_team_model_groups`` / ``mc_team_groups`` /
+    ``mc_team_group_members`` 删掉（``api_key_groups`` 由 server/db.py 侧管理）。
+    """
+    from tortoise import Tortoise
+
+    conn = Tortoise.get_connection("user_platform")
+
+    async def _table_exists(name: str) -> bool:
+        rows = await conn.execute_query_dict(
+            "SELECT table_name FROM information_schema.tables WHERE table_name = $1",
+            [name],
+        )
+        return bool(rows)
+
+    # ① 归属转换（仅当两张表都在时）。
+    if await _table_exists("mc_group_nodes") and await _table_exists("mc_node_owners"):
+        try:
+            await conn.execute_script(
+                """
+                INSERT INTO mc_node_owners (node_id, user_id, team_id, created_at)
+                SELECT DISTINCT ON (gn.node_id)
+                       gn.node_id,
+                       gm.user_id,
+                       tg.team_id,
+                       NOW()
+                FROM mc_group_nodes gn
+                JOIN mc_team_groups tg ON tg.id = gn.group_id
+                JOIN mc_team_group_members gm ON gm.group_id = gn.group_id
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM mc_node_owners o WHERE o.node_id = gn.node_id
+                )
+                ORDER BY gn.node_id, gn.created_at ASC, gm.created_at ASC
+                ON CONFLICT (node_id) DO NOTHING;
+                """
+            )
+            logger.info("[user-platform] group node bindings migrated into mc_node_owners")
+        except Exception as exc:  # noqa: BLE001 - 迁移失败不得阻断启动
+            logger.warning("[user-platform] group→owner migration failed: {}", exc)
+
+    # ② 删表：仅在显式开关打开时执行。
+    import os
+
+    if not os.environ.get("USER_PLATFORM_DROP_GROUP_TABLES", "").strip() in {"1", "true", "yes"}:
+        return
+    for table in (
+        "mc_group_nodes",
+        "mc_resource_grants",
+        "resource_grants",
+        "mc_team_model_groups",
+        "mc_team_groups",
+        "mc_team_group_members",
+    ):
+        if await _table_exists(table):
+            await conn.execute_script(f"DROP TABLE IF EXISTS {table} CASCADE;")
+            logger.info("[user-platform] dropped retired group table {}", table)
 
 
 # Retired Task columns: dead storage the ORM no longer declares. Every one had

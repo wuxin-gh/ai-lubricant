@@ -73,7 +73,7 @@ def test_engine_and_sort_key_are_what_the_read_path_assumes():
 
 def test_event_insert_row_width_matches_columns():
     """conversation_store 造的那一行必须与列名等长（同 agent_messages 的教训）。"""
-    tree = ast.parse((_ROOT / "agent" / "conversation_store.py").read_text(encoding="utf-8"))
+    tree = ast.parse((_ROOT / "agent_service_v2" / "conversation_store.py").read_text(encoding="utf-8"))
     widths: list[tuple[int, int]] = []
     for node in ast.walk(tree):
         if (

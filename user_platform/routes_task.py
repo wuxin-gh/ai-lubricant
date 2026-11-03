@@ -889,7 +889,7 @@ async def stream_task_events(task_id: str, user: User = Depends(get_current_user
     import json as _json
     from fastapi.responses import StreamingResponse
 
-    from agent import realtime
+    from agent_service_v2 import realtime
     from user_platform.task_service import acquire_task_follower, release_task_follower
 
     # Resolve ownership/runtime before opening the response so invalid tasks get

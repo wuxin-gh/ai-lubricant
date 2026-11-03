@@ -152,7 +152,7 @@ def test_declared_image_with_non_image_bytes_is_not_inline_candidate(tmp_path: P
 def test_msg_row_to_dict_injects_signed_urls(monkeypatch):
     """_msg_row_to_dict should inject content_url/thumbnail_url for attachment media parts."""
     _set_key(monkeypatch, "test-signing-key-for-injection")
-    from agent.conversation_store import _msg_row_to_dict
+    from agent_service_v2.conversation_store import _msg_row_to_dict
     import json
 
     media = [{"type": "attachment", "attachment_id": 42, "name": "test.png", "mime_type": "image/png"}]
@@ -183,7 +183,7 @@ def test_msg_row_to_dict_injects_signed_urls(monkeypatch):
 def test_msg_row_to_dict_skips_public_url_parts(monkeypatch):
     """Media parts with url (no attachment_id) should not get signed URLs."""
     _set_key(monkeypatch, "test-signing-key")
-    from agent.conversation_store import _msg_row_to_dict
+    from agent_service_v2.conversation_store import _msg_row_to_dict
     import json
 
     media = [{"type": "attachment", "url": "https://example.com/img.png", "name": "remote.png"}]
@@ -206,7 +206,7 @@ def test_msg_row_to_dict_skips_public_url_parts(monkeypatch):
 def test_msg_row_to_dict_no_key_means_no_injection(monkeypatch):
     """When signing key is absent, no content_url is injected."""
     _set_key(monkeypatch, None)
-    from agent.conversation_store import _msg_row_to_dict
+    from agent_service_v2.conversation_store import _msg_row_to_dict
     import json
 
     media = [{"type": "attachment", "attachment_id": 99, "name": "test.png"}]

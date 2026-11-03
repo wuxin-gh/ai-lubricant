@@ -127,32 +127,3 @@ class TeamMember(Model):
         table = "mc_team_members"
         unique_together = (("team_id", "user_id"),)
         indexes = (("user_id",), ("team_id",))
-
-
-class TeamGroup(Model):
-    """Sub-group inside a team."""
-
-    id = fields.UUIDField(pk=True)
-    team_id = fields.UUIDField()
-    name = fields.CharField(max_length=255)
-    is_deleted = fields.BooleanField(default=False)
-    created_at = fields.DatetimeField(auto_now_add=True)
-    updated_at = fields.DatetimeField(auto_now=True)
-
-    class Meta:
-        table = "mc_team_groups"
-        indexes = (("team_id",),)
-
-
-class TeamGroupMember(Model):
-    """User membership inside a team group."""
-
-    id = fields.UUIDField(pk=True)
-    group_id = fields.UUIDField()
-    user_id = fields.UUIDField()
-    created_at = fields.DatetimeField(auto_now_add=True)
-
-    class Meta:
-        table = "mc_team_group_members"
-        unique_together = (("group_id", "user_id"),)
-        indexes = (("user_id",), ("group_id",))

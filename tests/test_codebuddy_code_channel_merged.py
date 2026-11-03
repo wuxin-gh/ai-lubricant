@@ -1,14 +1,16 @@
-"""CodeBuddy 合并版代码渠道（specs/codebuddy_code_channel.py）· DEPLOY_REGION 开关契约。
+"""CodeBuddy 合并版代码渠道（specs/codebuddy_code_channel.py）· 部署区域契约。
 
-一份文件承载国内/国际两个区域，顶部 `DEPLOY_REGION = "cn" | "intl"` 决定全部区域差异；
-代码逻辑零分叉（除 model_sources / fetch_models 外），差异全部经 _PROFILE 表驱动。
-本测试锁住「拧开关 = 切到各自现网形态」的契约，防止后续维护把某一侧改坏。
+一份文件承载国内/国际两个区域。**部署区域已从写死常量改成渠道配置变量**
+（account_schema.channel_config 的 deploy_region，2026-11-02）：同一份源码贴成两个渠道，
+各自在「渠道配置」页选 cn / intl 即可切站；`DEPLOY_REGION = "intl"` 只剩「配置缺省时的
+回落默认」（= 改造前写死值，行为不变）。代码逻辑零分叉（除 model_sources / fetch_models
+外），差异全部经 _PROFILE_TABLE 表驱动，运行时经 `_prof(p)` 按账号渠道的 deploy_region 取。
+本测试锁住「渠道配置选区域 = 切到各自现网形态」的契约，防止后续维护把某一侧改坏。
 specs/ 在 .gitignore 内、由使用者自持，文件不存在时整模块跳过。
 """
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import types
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,12 +18,20 @@ from types import SimpleNamespace
 import pytest
 
 from providers.code_loader import load_code_provider_class, invalidate_cache
-
-_SPEC = Path(__file__).resolve().parent.parent / "specs" / "codebuddy_code_channel.py"
+_SPEC = Path(__file__).resolve().parent.parent / "specs" / "channels" / "codebuddy_code_channel.py"
 if not _SPEC.exists():
     pytest.skip(f"{_SPEC} 不存在（使用者自持）", allow_module_level=True)
 
 _BASE_SOURCE = _SPEC.read_text(encoding="utf-8")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_refresh_state():
+    """单飞的进程内状态按用例隔离（与 codearts/officeace 同款纪律）。"""
+    from providers import singleflight as _sf
+    _sf._INFLIGHT.clear()
+    yield
+    _sf._INFLIGHT.clear()
 
 # 每个区域的现网形态期望（与 _PROFILE_TABLE 一一对应）。
 _VARIANTS = {
@@ -59,86 +69,123 @@ _VARIANTS = {
 }
 
 
-import re
+class _StubChannel:
+    """最小渠道对象：提供 _prof/_channel_raw 会读的两条路（_channel_get + get）。
 
-_SWITCH_RE = re.compile(r'^DEPLOY_REGION = "cn"$', re.M)
+    真实框架里任意自定义键（deploy_region）走 Channel.get/_state.raw；_channel_get 只暴露
+    固定字段。这里两条路都按 raw 回，等价于「框架补上 raw 兜底后」的形态。
+    """
+
+    def __init__(self, **raw):
+        self._raw = raw
+
+    def get(self, key, default=None):
+        return self._raw.get(key, default)
+
+    def __getattr__(self, name):  # _channel_get 走 getattr
+        return self._raw.get(name, "")
 
 
-def _source(region: str) -> str:
-    """把顶部的开关行换成目标 region（行锚定，避免误命中注释里的示例字面量）。"""
-    assert _SWITCH_RE.search(_BASE_SOURCE), '合并版必须保留独立一行 DEPLOY_REGION = "cn"'
-    return _SWITCH_RE.sub(f'DEPLOY_REGION = "{region}"', _BASE_SOURCE, count=1)
+def _module(region: str | None = None) -> types.ModuleType:
+    """独立 exec 出模块对象（模块级常量与 helper）。
 
-
-def _module(region: str) -> types.ModuleType:
-    """独立 exec 出模块对象（能拿模块级常量与 helper，且 setattr 可 patch 开关）。"""
-    mod = types.ModuleType(f"codebuddy_merged_{region}")
+    区域不再由源码决定：源码原样加载，区域经实例的渠道配置（_stub(region=…)）注入。
+    region 形参仅为兼容旧调用点，模块本身与区域无关。
+    """
+    mod = types.ModuleType("codebuddy_merged")
     mod.__file__ = str(_SPEC)
-    exec(compile(_source(region), f"<codebuddy-{region}>", "exec"), mod.__dict__)
+    exec(compile(_BASE_SOURCE, "<codebuddy>", "exec"), mod.__dict__)
     return mod
 
 
 def _cls(region: str):
     chan = f"codebuddy-merged-{region}"
-    cls = load_code_provider_class(chan, _source(region))
-    yield_cls = cls
+    cls = load_code_provider_class(chan, _BASE_SOURCE)
     invalidate_cache(chan)
-    return yield_cls
+    return cls
 
 
-def _stub(**extra):
+def _stub(region: str = "intl", **extra):
+    """带渠道配置的 stub 实例：deploy_region 决定 _prof(p) 取哪一档档案。"""
     values = dict(base_url="https://misconfigured.example/v2", api_key="tok",
                   username="tester", user_id="uid-1", enterprise_id="", domain="",
                   proxy=None, PROVIDER_NAME="codebuddy-test")
     values.update(extra)
-    return SimpleNamespace(**values)
+    p = SimpleNamespace(**values)
+    p._channel = _StubChannel(deploy_region=region)
+    return p
 
 
-def _payload(mod, body: dict, model: str = "step-5-preview", **kw):
+def _payload(mod, body: dict, model: str = "step-5-preview", region: str = "intl", **kw):
     kwargs = dict(kw)
     kwargs["_base_payload"] = body
-    out = mod.CodeBuddyIntlChannel.payload(_stub(), "openai", model, [], True, kwargs)
+    out = mod.CodeBuddyIntlChannel.payload(_stub(region=region), "openai", model, [], True, kwargs)
     return out if out else body
 
 
-def _headers(mod, base: dict | None = None):
-    return mod.CodeBuddyIntlChannel.headers(_stub(), dict(base or {}), {})
+def _headers(mod, base: dict | None = None, region: str = "intl"):
+    return mod.CodeBuddyIntlChannel.headers(_stub(region=region), dict(base or {}), {})
 
 
-# ==================== 开关 → 区域档案常量 ====================
+# ==================== 渠道配置 deploy_region → 区域档案 ====================
 
 @pytest.mark.parametrize("region", list(_VARIANTS))
-def test_switch_selects_profile_constants(region):
+def test_channel_config_selects_profile(region):
+    """渠道配置选 cn / intl → _prof(p) 取到对应档案（运行时行为全部按它走）。"""
     mod = _module(region)
     v = _VARIANTS[region]
-    assert mod.DEPLOY_REGION == region
-    assert mod.CHAT_BASE == v["chat_base"]
-    assert mod.BILLING_BASE == v["billing_base"]
-    assert mod.X_DOMAIN == v["x_domain"]
-    assert mod.INJECT_REASONING_EFFORT is v["inject_reasoning_effort"]
-    assert mod.INJECT_PROMPT_CACHE_KEY is v["inject_prompt_cache_key"]
-    assert mod.INJECT_DEVICE_HEADERS is v["inject_device_headers"]
-    assert mod.USE_CHECKIN_STATUS_PRECHECK is v["use_checkin_status_precheck"]
-    assert mod.SUPPORTS_CLAIMS is v["supports_claims"]
-    assert mod.SHOW_ACCOUNT_INFO is v["show_account_info"]
-    assert mod.DOWNGRADE_EFFORT is v["downgrade_effort"]
-    assert mod.NORMALIZE_BODY_SHAPE is v["normalize_body_shape"]
+    prof = mod._prof(_stub(region=region))
+    assert mod._deploy_region(_stub(region=region)) == region
+    assert prof["chat_base"] == v["chat_base"]
+    assert prof["billing_base"] == v["billing_base"]
+    assert prof["x_domain"] == v["x_domain"]
+    assert prof["inject_reasoning_effort"] is v["inject_reasoning_effort"]
+    assert prof["inject_prompt_cache_key"] is v["inject_prompt_cache_key"]
+    assert prof["inject_device_headers"] is v["inject_device_headers"]
+    assert prof["use_checkin_status_precheck"] is v["use_checkin_status_precheck"]
+    assert prof["supports_claims"] is v["supports_claims"]
+    assert prof["show_account_info"] is v["show_account_info"]
+    assert prof["downgrade_effort"] is v["downgrade_effort"]
+    assert prof["normalize_body_shape"] is v["normalize_body_shape"]
 
 
-def test_unknown_region_rejected():
-    """DEPLOY_REGION 拼错必须立刻抛（_PROFILE_TABLE[region] KeyError），不能静默走默认。"""
-    src = _SWITCH_RE.sub('DEPLOY_REGION = "xh"', _BASE_SOURCE, count=1)
-    with pytest.raises(KeyError):
-        exec(compile(src, "<xh>", "exec"), {})
+def test_unknown_or_missing_region_falls_back_to_intl():
+    """配置变量缺省 / 拼错 → 回落旧常量 "intl"（改造前默认），不 KeyError、不静默跑错站。"""
+    mod = _module()
+    assert mod.DEPLOY_REGION == "intl"
+    for bad in ("xh", "", None, "int"):
+        p = SimpleNamespace()
+        p._channel = _StubChannel(deploy_region=bad)
+        assert mod._deploy_region(p) == "intl", f"deploy_region={bad!r} 未回落默认"
+    # 大小写不敏感（"CN" 归一后合法）
+    p = SimpleNamespace()
+    p._channel = _StubChannel(deploy_region="CN")
+    assert mod._deploy_region(p) == "cn"
+    # 完全没挂渠道的池外实例 → 默认 intl
+    assert mod._deploy_region(SimpleNamespace()) == "intl"
 
 
-# ==================== 寻址：域名写死、渠道配置不参与（两区域同款钩子）====================
+def test_channel_config_declared_in_schema():
+    """account_schema.channel_config 声明 deploy_region select（cn/intl，默认 intl）。"""
+    mod = _module()
+    schema = mod.CodeBuddyIntlChannel.account_schema()
+    cfgs = {c["key"]: c for c in schema.get("channel_config") or []}
+    assert "deploy_region" in cfgs
+    entry = cfgs["deploy_region"]
+    assert entry["type"] == "select"
+    assert entry["default"] == "intl"
+    values = {o["value"] for o in entry["options"]}
+    assert values == {"cn", "intl"}
+    assert isinstance(entry["label"], dict) and {"zh", "en"} <= set(entry["label"])
+
+
+# ==================== 寻址：域名按区域档案、渠道地址不参与 ====================
 
 @pytest.mark.parametrize("region", list(_VARIANTS))
 def test_addressing_hardcoded_per_region(region):
     mod = _module(region)
     v = _VARIANTS[region]
-    p = _stub(base_url="https://WRONG.example/path")  # 配错也不影响
+    p = _stub(region=region, base_url="https://WRONG.example/path")  # 配错也不影响
     cls = mod.CodeBuddyIntlChannel
     assert cls.base_url(p) == v["chat_base"]
     assert cls.build_url(p) == f"{v['chat_base']}/v2/chat/completions"
@@ -149,7 +196,7 @@ def test_addressing_hardcoded_per_region(region):
 
 @pytest.mark.parametrize("region", list(_VARIANTS))
 def test_headers_device_family_gated(region):
-    h = _headers(_module(region))
+    h = _headers(_module(region), region=region)
     v = _VARIANTS[region]
     # 两区域共同的基础 CLI 指纹
     assert h["User-Agent"] == "WorkBuddy/5.5.4 WorkBuddy AI/5.5.4 CLI/2.137.1"
@@ -170,7 +217,7 @@ def test_headers_device_family_gated(region):
 def test_payload_cache_key_gated(region):
     body = {"model": "deepseek-v4.1-flash",
             "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}]}
-    out = _payload(_module(region), body, "deepseek-v4.1-flash", client_session_id="sess-1")
+    out = _payload(_module(region), body, "deepseek-v4.1-flash", region=region, client_session_id="sess-1")
     has = "prompt_cache_key" in out
     assert has is _VARIANTS[region]["inject_prompt_cache_key"]
 
@@ -180,7 +227,7 @@ def test_payload_max_completion_tokens_gated(region):
     body = {"model": "deepseek-v4.1-flash",
             "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}],
             "max_completion_tokens": 100}
-    out = _payload(_module(region), body, "deepseek-v4.1-flash")
+    out = _payload(_module(region), body, "deepseek-v4.1-flash", region=region)
     if _VARIANTS[region]["normalize_body_shape"]:
         assert "max_completion_tokens" not in out
         assert out.get("max_tokens") == 100
@@ -198,7 +245,7 @@ def test_downgrade_effort_step5_xhigh(region, expected):
     out = _payload(mod, {"model": "step-5-preview",
                          "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}],
                          "reasoning_effort": "xhigh"},
-                   "step-5-preview", reasoning_effort="xhigh")
+                   "step-5-preview", region=region, reasoning_effort="xhigh")
     assert out.get("reasoning_effort") == expected
 
 
@@ -210,7 +257,7 @@ def test_no_max_tokens_clamp(region):
                                      "messages": [{"role": "system", "content": "s"},
                                                   {"role": "user", "content": "hi"}],
                                      "max_tokens": 65536},
-                   "step-5-preview")
+                   "step-5-preview", region=region)
     assert out.get("max_tokens") == 65536
     assert "max_output_tokens" not in out
 
@@ -222,7 +269,8 @@ def test_downgrade_supported_effort_passthrough():
         b = {"model": "step-5-preview",
              "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}],
              "reasoning_effort": eff}
-        assert _payload(mod, dict(b), "step-5-preview", reasoning_effort=eff).get("reasoning_effort") == eff
+        assert _payload(mod, dict(b), "step-5-preview", region="cn",
+                        reasoning_effort=eff).get("reasoning_effort") == eff
 
 
 def test_downgrade_replay_idempotent():
@@ -231,8 +279,9 @@ def test_downgrade_replay_idempotent():
     once = _payload(mod, {"model": "step-5-preview",
                           "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}],
                           "reasoning_effort": "xhigh", "max_tokens": 65536},
-                    "step-5-preview", reasoning_effort="xhigh")
-    twice = _payload(mod, dict(once), "step-5-preview", reasoning_effort=once.get("reasoning_effort"))
+                    "step-5-preview", region="cn", reasoning_effort="xhigh")
+    twice = _payload(mod, dict(once), "step-5-preview", region="cn",
+                     reasoning_effort=once.get("reasoning_effort"))
     assert twice.get("reasoning_effort") == once.get("reasoning_effort") == "high"
     # max_tokens 不被裁剪（平台选路侧按元数据过滤，spec 不重复处理）
     assert twice.get("max_tokens") == once.get("max_tokens") == 65536
@@ -244,7 +293,7 @@ def test_downgrade_unknown_model_passthrough():
     b = {"model": "totally-unknown-model",
          "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}],
          "reasoning_effort": "xhigh"}
-    out = _payload(mod, dict(b), "totally-unknown-model", reasoning_effort="xhigh")
+    out = _payload(mod, dict(b), "totally-unknown-model", region="cn", reasoning_effort="xhigh")
     assert out.get("reasoning_effort") == "xhigh"
 
 
@@ -284,7 +333,6 @@ class _FakeSession:
         self._routes = routes
 
     def get(self, url, **kw):
-        import json as _json
         for needle, env in self._routes.items():
             if needle in url:
                 return _FakeReq(_FakeResp(env))
@@ -315,7 +363,7 @@ def test_fetch_models_caps_drive_downgrade_for_region():
     mod = _module("cn")
     # 清掉可能来自其它用例的缓存，强制走 console 拉取路径。
     mod._MODEL_CAPS.clear()
-    p = _stub()
+    p = _stub(region="cn")
     p._make_session = lambda *a, **k: _FakeSession({"/console/enterprises/personal/models": _CN_CONSOLE_ENV})
     models = asyncio.run(mod.CodeBuddyIntlChannel.fetch_models(p))
     assert [m["id"] for m in models] == ["step-5-preview"]
@@ -335,14 +383,14 @@ def test_fetch_models_cn_uses_console_not_v3():
             called.append(url)
             return super().get(url, **kw)
 
-    p = _stub()
+    p = _stub(region="cn")
     p._make_session = lambda *a, **k: _Probe({"/console/enterprises/personal/models": _CN_CONSOLE_ENV})
     asyncio.run(mod.CodeBuddyIntlChannel.fetch_models(p))
     assert any("/console/enterprises/personal/models" in u for u in called)
     assert not any("/v3/config" in u for u in called)
 
 
-# ==================== 11128 脱敏（两区域同款，锁住不被合并改坏）====================
+# ==================== 11-128 脱敏（两区域同款，锁住不被合并改坏）====================
 
 @pytest.mark.parametrize("region", list(_VARIANTS))
 def test_sanitize_identity_and_dev_role(region):
@@ -351,7 +399,7 @@ def test_sanitize_identity_and_dev_role(region):
         {"role": "developer", "content": "You are Claude Code, Anthropic's official CLI for Claude."},
         {"role": "user", "content": "hi"},
     ]}
-    out = _payload(mod, body, "hy3")
+    out = _payload(mod, body, "hy3", region=region)
     msgs = out["messages"]
     assert msgs[0]["role"] == "system"
     assert "Claude Code" not in msgs[0]["content"]
@@ -361,4 +409,192 @@ def test_sanitize_identity_and_dev_role(region):
 # 旧拆分版（specs/codebuddy_code_channel_cn.py / _intl_v2.py）已于 2026-10-20 合并删除
 # （备份见 deleted_backups/codebuddy-specs-consolidated-20261020/）。当初用来证明「合并版
 # == 各自现网逐字」的对照测试随源文件失效；等价性已由上方各区域的 profile 断言承接。
+
+
+# ==================== 部署区域配置真的切换 profile（C 段核心）====================
+
+def test_deploy_region_switches_profile_selection_e2e():
+    """同一份源码、同一类：只改渠道配置 deploy_region，base_url/headers/payload 全切站。
+
+    这是 C 段（DEPLOY_REGION 常量 → 渠道配置变量）的核心回归：配置变量必须真的驱动
+    _prof(p)，而不只是声明在 schema 里。"""
+    mod = _module()
+    cls = mod.CodeBuddyIntlChannel
+    cn, intl = _stub(region="cn"), _stub(region="intl")
+    # 寻址
+    assert cls.base_url(cn) == "https://www.codebuddy.cn"
+    assert cls.base_url(intl) == "https://www.workbuddy.ai"
+    # headers：设备头族仅 intl
+    assert "X-Machine-ID" not in cls.headers(cn, {}, {})
+    assert "X-Machine-ID" in cls.headers(intl, {}, {})
+    # payload：缓存键仅 intl
+    body = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+    out_cn = cls.payload(cn, "openai", "m", body["messages"], True,
+                         {"_base_payload": dict(body), "client_session_id": "s"})
+    out_intl = cls.payload(intl, "openai", "m", body["messages"], True,
+                           {"_base_payload": dict(body), "client_session_id": "s"})
+    assert "prompt_cache_key" not in out_cn
+    assert "prompt_cache_key" in out_intl
+
+
+# ==================== 刷新单飞（并发只打一次 token 刷新端点）====================
+
+def test_concurrent_refresh_hits_upstream_once():
+    """同一账号两个实例并发 refresh_token → token 刷新端点只被打一次，两侧同一份新票。"""
+    mod = _module()
+    cls = mod.CodeBuddyIntlChannel
+    hits = {"n": 0}
+
+    class _Resp:
+        status = 200
+
+        async def text(self):
+            hits["n"] += 1
+            n = hits["n"]
+            # 真挂起点：不 sleep 两路不会交错，测不出竞态。
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            return __import__("json").dumps({"code": 0, "msg": "", "data": {
+                "accessToken": f"tok-{n}", "refreshToken": f"rt-rot-{n}",
+                "uid": "u-1", "domain": "d"}})
+
+    class _Sess:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        def post(self, url, headers=None, proxy=None, **kw):
+            class _Ctx:
+                async def __aenter__(self):
+                    return _Resp()
+
+                async def __aexit__(self, *a):
+                    return False
+            return _Ctx()
+
+    def _mk():
+        p = _stub(region="intl", refresh_token="rt-shared")
+        p.access_token = ""
+        p.password = ""
+        p._make_session = lambda *a, **k: _Sess()
+        p.PROVIDER_NAME = "codebuddy-test"
+        return p
+
+    p1, p2 = _mk(), _mk()
+
+    async def both():
+        return await asyncio.gather(
+            cls.refresh_token(p1, {"refresh_token": "rt-shared"}),
+            cls.refresh_token(p2, {"refresh_token": "rt-shared"}))
+
+    out = asyncio.run(both())
+    assert hits["n"] == 1, f"并发刷新竟打了 {hits['n']} 次 token 端点"
+    assert p1.access_token == p2.access_token == "tok-1"
+    assert p1.refresh_token == p2.refresh_token == "rt-rot-1"
+    assert out[0]["refresh_token"] == out[1]["refresh_token"] == "rt-rot-1"
+
+
+def test_refresh_token_hooks_declared():
+    """拆分后必须同时声明纯 token 钩子 refresh_token 与复合 refresh_auth。"""
+    cls = _cls("intl")
+    hooks = cls._spec_hooks
+    assert "refresh_token" in hooks
+    assert "refresh_auth" in hooks
+
+
+def test_singleflight_dedup_is_load_bearing(monkeypatch):
+    """变异验证（不改共享文件）：把 spec 命名空间里的 run_singleflight 换成「直跑不去重」，
+    并发用例必须红——证明 test_concurrent_refresh_hits_upstream_once 锁的是去重本身。"""
+    import asyncio as _aio
+    mod = _module()
+    cls = mod.CodeBuddyIntlChannel
+
+    async def _no_dedup(group, ident, work):
+        return await work()
+
+    monkeypatch.setitem(mod.__dict__, "run_singleflight", _no_dedup)
+    hits = {"n": 0}
+
+    class _Resp:
+        status = 200
+
+        async def text(self):
+            hits["n"] += 1
+            n = hits["n"]
+            await _aio.sleep(0)
+            await _aio.sleep(0)
+            return __import__("json").dumps({"code": 0, "data": {
+                "accessToken": f"tok-{n}", "refreshToken": f"rt-rot-{n}"}})
+
+    class _Sess:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        def post(self, url, headers=None, proxy=None, **kw):
+            class _Ctx:
+                async def __aenter__(self):
+                    return _Resp()
+
+                async def __aexit__(self, *a):
+                    return False
+            return _Ctx()
+
+    def _mk():
+        p = _stub(region="intl", refresh_token="rt-shared")
+        p._make_session = lambda *a, **k: _Sess()
+        p.PROVIDER_NAME = "codebuddy-test"
+        return p
+
+    p1, p2 = _mk(), _mk()
+
+    async def both():
+        return await asyncio.gather(
+            cls.refresh_token(p1, {"refresh_token": "rt-shared"}),
+            cls.refresh_token(p2, {"refresh_token": "rt-shared"}))
+
+    asyncio.run(both())
+    assert hits["n"] == 2, "拆掉去重后必须各打一次（变异验证：并发用例锁的是去重）"
+
+
+def test_stale_account_snapshot_never_used_for_refresh():
+    """admin 传入的账号快照是动作前旧值；单飞 work 内必须实例优先取 refresh_token。"""
+    mod = _module()
+    cls = mod.CodeBuddyIntlChannel
+    used: list = []
+
+    class _Resp:
+        status = 200
+
+        async def text(self):
+            return __import__("json").dumps({"code": 0, "data": {
+                "accessToken": "tok-new", "refreshToken": "rt-new"}})
+
+    class _Sess:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        def post(self, url, headers=None, proxy=None, **kw):
+            used.append((headers or {}).get("X-Refresh-Token"))
+
+            class _Ctx:
+                async def __aenter__(self):
+                    return _Resp()
+
+                async def __aexit__(self, *a):
+                    return False
+            return _Ctx()
+
+    p = _stub(region="intl", refresh_token="rt-LIVE")
+    p._make_session = lambda *a, **k: _Sess()
+    p.PROVIDER_NAME = "codebuddy-test"
+    asyncio.run(cls.refresh_token(p, {"refresh_token": "rt-STALE-BURNED"}))
+    assert used == ["rt-LIVE"], f"用了账号快照里的旧 token: {used}"
 

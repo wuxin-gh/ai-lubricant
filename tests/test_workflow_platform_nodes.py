@@ -10,8 +10,8 @@ service 的真实副作用（那属于任务内核 / kb 各域自己的测试）
 """
 import pytest
 
-from agent.workflow_schema import NODE_KINDS, _KIND_MIN_PARAMS, validate_def
-from agent.graph_workflow import _EXECUTOR_METHODS
+from agent_service_v2.workflow_schema import NODE_KINDS, _KIND_MIN_PARAMS, validate_def
+from agent_service_v2.graph_workflow import _EXECUTOR_METHODS
 
 PLATFORM_KINDS = (
     "assign_agent",
@@ -42,7 +42,7 @@ def test_platform_kinds_have_required_params():
 
 def test_platform_kind_methods_resolve_to_callables():
     """映射到的方法名存在于 WorkflowExecutors（能 getattr 到）。"""
-    from agent import workflow_exec
+    from agent_service_v2 import workflow_exec
 
     # 找到执行器类（NodeExecutors Protocol 的实现者）
     import inspect

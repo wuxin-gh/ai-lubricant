@@ -28,7 +28,7 @@ def patched_admin(monkeypatch):
 
 
 def _patch_store(monkeypatch, conv, messages):
-    from agent import conversation_store
+    from agent_service_v2 import conversation_store
 
     monkeypatch.setattr(conversation_store, "is_ready", lambda: True)
 

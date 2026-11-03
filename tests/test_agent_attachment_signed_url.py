@@ -12,7 +12,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-import agent.api as agent_api
+import agent_service_v2.api as agent_api
 import attachment_signing
 
 SIGNING_KEY = "presigned-url-test-key"

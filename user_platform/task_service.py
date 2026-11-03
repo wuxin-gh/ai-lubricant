@@ -2504,6 +2504,72 @@ class TaskService:
         )
         if terminal:
             await self._park_task_api_key(task)
+        # 会话域 → issue 域回写（task 行挂了 issue_id 才有意义；系统工作流的
+        # wait 节点等的是 mc_work_task 的状态变化，派发失败只发生在会话域）。
+        await self._writeback_issue_dispatch_error(task, message, terminal=terminal)
+
+    async def _writeback_issue_dispatch_error(
+        self, task: Task, message: str, *, terminal: bool
+    ) -> None:
+        """把会话域派发失败合并回 issue 行（mc_work_task.custom_props）。
+
+        仅当会话任务行挂了 ``issue_id`` 时动作；按 ``DISPATCH_WAITABLE`` /
+        ``DISPATCH_BLOCKED`` 分档写进 ``custom_props.system_dispatch.last_error``，
+        保留既有 assignee 指纹（只追加错误，不改派发状态）。terminal → blocked，
+        可重试 → waitable。全部 best-effort：任何失败只记日志，不影响会话域自身
+        的失败落盘。"""
+        issue_id = getattr(task, "issue_id", None)
+        if not issue_id:
+            return
+        try:
+            from agent_service_v2.system_workflows import DISPATCH_BLOCKED, DISPATCH_WAITABLE
+            from .models_work_task import WorkTask
+            from .service_collab import activity_notify
+            from .service_work_task import _utcnow as _issue_now
+
+            entry = {
+                "status": DISPATCH_BLOCKED if terminal else DISPATCH_WAITABLE,
+                "reason": "dispatch_terminal_rejected" if terminal else "dispatch_retryable",
+                "error": (message or "")[:300],
+                "at": _issue_now().isoformat(),
+            }
+            # CAS 合并（与 service_work_task.record_dispatch 同款乐观锁模式）：
+            # 撞车重读，避免并发盖掉别人的 assignee 指纹。
+            issue = await WorkTask.get_or_none(id=str(issue_id))
+            if issue is None:
+                return
+            for _attempt in range(3):
+                cp = dict(issue.custom_props or {})
+                sd = dict(cp.get("system_dispatch") or {})
+                sd["last_error"] = entry
+                cp["system_dispatch"] = sd
+                updated = await WorkTask.filter(
+                    id=issue.id, version=issue.version
+                ).update(
+                    custom_props=cp, version=issue.version + 1, updated_at=_issue_now(),
+                )
+                if updated:
+                    break
+                issue = await WorkTask.get_or_none(id=issue.id)  # 撞车：重读再试
+                if issue is None:
+                    return
+            else:
+                logger.warning(
+                    "[task-dispatch] issue {} CAS 写回 dispatch error 连续冲突，放弃", issue_id
+                )
+            if terminal:
+                await activity_notify(
+                    task_id=str(issue_id),
+                    event_type="collab.status_changed",
+                    title="任务派发受阻",
+                    message=(
+                        f"任务派发被永久拒绝，需要人工处理：{(message or '')[:200]}"
+                    ),
+                )
+        except Exception as exc:  # noqa: BLE001 — 回写失败不影响会话域
+            logger.warning(
+                "[task-dispatch] issue {} 回写 dispatch error 失败：{}", issue_id, exc
+            )
 
     @staticmethod
     async def _record_runtime_error(task: Task, reason: str) -> None:
@@ -5074,7 +5140,7 @@ async def _drive_task_follower(task_id: str, user_id: str, role: str | None) -> 
     try:
         async for event in task_service.task_events(user_id, task_id, role=role):
             try:
-                from agent import realtime
+                from agent_service_v2 import realtime
 
                 await realtime.publish("task", task_id, event)
             except Exception:  # noqa: BLE001 — 扇出失败不影响事件本身
@@ -5085,7 +5151,7 @@ async def _drive_task_follower(task_id: str, user_id: str, role: str | None) -> 
         # runtime_not_bound / task_not_found：live 流起不来。订阅方已经拿到
         # 历史快照，这里补一条可见的错误帧而不是静默收线（§3.3 错误必达）。
         try:
-            from agent import realtime
+            from agent_service_v2 import realtime
 
             await realtime.publish("task", task_id, {"kind": "error", "payload": {"message": str(exc)}})
         except Exception:  # noqa: BLE001

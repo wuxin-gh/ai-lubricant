@@ -10,7 +10,7 @@ _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-from agent.agent_loop import BaseHandler, StepOutcome, agent_runner_loop
+from agent_service_v2.agent_loop import BaseHandler, StepOutcome, agent_runner_loop
 
 
 def _response(content="", tool_calls=None, usage=None, finish_reason=None, reasoning=""):
@@ -562,7 +562,7 @@ async def test_agent_loop_stream_partial_error_does_not_fallback():
 @pytest.mark.asyncio
 async def test_agent_loop_retries_other_exception_then_succeeds(monkeypatch):
     """非网络异常（如 RuntimeError）在未吐内容、fallback 也失败时重试，并发出 retry 事件。"""
-    import agent.agent_loop as al
+    import agent_service_v2.agent_loop as al
     monkeypatch.setattr(al.asyncio, "sleep", AsyncMock(return_value=None))
 
     non_stream_resp = _response("recovered", usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2})
@@ -612,7 +612,7 @@ async def test_agent_loop_retries_other_exception_then_succeeds(monkeypatch):
 async def test_agent_loop_network_exception_not_retried_at_loop(monkeypatch):
     """网络异常由 LLMBridge 负责；loop 层收到即代表已耗尽，不再重试直接抛。"""
     import asyncio as _asyncio
-    import agent.agent_loop as al
+    import agent_service_v2.agent_loop as al
     monkeypatch.setattr(al.asyncio, "sleep", AsyncMock(return_value=None))
 
     class _Client:
@@ -646,7 +646,7 @@ async def test_agent_loop_network_exception_not_retried_at_loop(monkeypatch):
 @pytest.mark.asyncio
 async def test_agent_loop_max_retries_zero_just_falls_back(monkeypatch):
     """max_retries=0 → 不重试，单次 stream 失败直接走 fallback chat；chat 也失败则直抛。"""
-    import agent.agent_loop as al
+    import agent_service_v2.agent_loop as al
     monkeypatch.setattr(al.asyncio, "sleep", AsyncMock(return_value=None))
 
     class _Client:

@@ -995,17 +995,16 @@ print("__WF_RESULT__" + json.dumps(result, ensure_ascii=False, default=str))
     async def _read_lifecycle_task(self, task_id: str) -> dict:
         """按 run 归属读任务（**跨租户安全闸**）。
 
-        普通用户的图只能等**自己名下**的任务（走带归属校验的 ``get``）；系统 def 的
-        run owner 是平台哨兵（读不到任何人的任务），才用 ``get_unscoped`` 反查真实
-        主人——系统 def 由 API 的 owner 闸保护，普通用户建不出这种 def。
-        """
+        普通用户的图只能等**自己名下**的任务（走带归属校验的 ``get``）；系统 def
+        （``is_system=true``，user_id=NULL → run 的 owner/caller 都是 None）才用
+        ``get_unscoped`` 反查真实主人——系统 def 由 API 的 is_system 闸保护，普通
+        用户建不出这种 def。owner 哨兵 ``'__system__'``（历史口径）同样走 unscoped，
+        存量 run 信封里还带着它。"""
         from user_platform.service_work_task import WorkTaskService
-
-        from agent.system_workflows import SYSTEM_OWNER
 
         svc = WorkTaskService()
         owner = str(self._owner or "")
-        if owner and owner != SYSTEM_OWNER:
+        if owner and owner != "__system__":
             return await svc.get(user_id=owner, task_id=task_id)
         return await svc.get_unscoped(task_id)
 

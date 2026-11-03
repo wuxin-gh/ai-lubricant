@@ -1645,7 +1645,7 @@ async def _resolve_run_ai_key(api_key_id: Any, caller: Any) -> tuple[str, str]:
     from ..engine.errors import EngineError
 
     try:
-        from agent.api import _resolve_caller_api_key
+        from agent_service_v2.api import _resolve_caller_api_key
 
         row = await _resolve_caller_api_key(int(api_key_id), caller or None)
     except ImportError:

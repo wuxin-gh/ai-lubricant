@@ -122,7 +122,7 @@ def _merge_service_headers(
 
 async def _async_user_id() -> str | None:
     """复用 /agent 的 C 端用户解析（session cookie）。"""
-    from agent.api import _resolve_user_from_session
+    from agent_service_v2.api import _resolve_user_from_session
     return await _resolve_user_from_session()
 
 

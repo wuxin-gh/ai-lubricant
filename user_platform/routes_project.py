@@ -15,10 +15,12 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel
+from tortoise.expressions import Q
 
 from .deps import audit_user_action, get_current_user
 from .models import User
-from .project_service import IssueTransitionError, project_service
+from .models_project import ProjectCollaborator
+from .project_service import IssueTransitionError, _maybe_uuid, project_service
 from .routes_editors import (
     CreateEditorReq,
     CreateSessionReq,
@@ -968,6 +970,13 @@ class _ProjectMemberReq(BaseModel):
     password: str | None = None
 
 
+class _ProjectMembersBatchReq(BaseModel):
+    """批量添加成员（多选用户输入框一次性提交）。"""
+
+    user_ids: list[str]
+    role: str = "member"
+
+
 class _ProjectMemberRoleReq(BaseModel):
     role: str
 
@@ -1098,6 +1107,92 @@ async def add_project_member(
     }
 
 
+@router.get("/{project_id}/member-candidates")
+async def list_project_member_candidates(
+    project_id: str,
+    q: str = Query(default="", max_length=100),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """项目成员多选器的候选用户列表（仅平台管理员）。
+
+    返回平台全量启用用户（id/name/email/role），并标注是否已是本项目成员，
+    供「添加成员」多选框检索。历史 add-by-email 的注册即建号路径仍保留
+    （POST /{project_id}/members），本接口只读、不外泄未注册/已删除账号。
+    """
+    if user.role != "admin":
+        raise HTTPException(status_code=403, detail="仅平台管理员可获取用户列表")
+    project, access = await project_service._get_accessible_project(project_id, str(user.id), user.role)
+    if project is None:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    query = User.filter(is_deleted=False, status="active")
+    term = (q or "").strip()
+    if term:
+        query = query.filter(Q(email__icontains=term) | Q(name__icontains=term))
+    rows = await query.order_by("name", "email").limit(200)
+    existing = {
+        str(c.user_id) for c in await ProjectCollaborator.filter(project_id=project.id)
+    }
+    return {
+        "users": [
+            {
+                "id": str(u.id),
+                "name": u.name,
+                "email": u.email,
+                "role": u.role,
+                "already_member": str(u.id) in existing,
+            }
+            for u in rows
+        ]
+    }
+
+
+@router.post("/{project_id}/members/batch")
+async def add_project_members_batch(
+    project_id: str, body: _ProjectMembersBatchReq, request: Request, user: User = Depends(get_current_user)
+) -> dict:
+    """批量添加成员（多选用户，统一一种角色）。
+
+    复用 ``add_collaborator`` 的逐人 upsert 口径：已存在成员按 rank 规则改角色，
+    新成员创建协作行。某个 user_id 非法/无权时跳过该人并记到 ``failed``，
+    不整体回滚——已加上的保留，前端按 failed 列表提示。
+    """
+    role_be = _role_fe_to_be(body.role)
+    added: list[dict] = []
+    failed: list[dict] = []
+    seen: set[str] = set()
+    for raw in body.user_ids:
+        uid = str(raw).strip()
+        if not uid or uid in seen:
+            continue
+        seen.add(uid)
+        try:
+            result = await project_service.add_collaborator(
+                str(user.id), project_id, uid, role_be, role=user.role
+            )
+        except ValueError as exc:
+            failed.append({"user_id": uid, "reason": str(exc)})
+            continue
+        if result is None:
+            failed.append({"user_id": uid, "reason": "no_permission"})
+            continue
+        target = await User.get_or_none(id=uuid.UUID(uid)) if _maybe_uuid(uid) else None
+        added.append({
+            "user_id": uid,
+            "email": (target.email if target else None) or "",
+            "name": (target.name if target else None) or "",
+            "role": _role_be_to_fe(result.get("role", "")),
+        })
+    if not added and not failed:
+        raise HTTPException(status_code=400, detail="user_ids 为空")
+    await audit_user_action(
+        request, user, "project.add_members_batch",
+        request_body={"project_id": project_id, "role": body.role,
+                      "user_ids": body.user_ids, "failed": failed},
+        response={"added": len(added), "failed": len(failed)},
+    )
+    return {"added": added, "failed": failed}
+
+
 @router.put("/{project_id}/members/{target_user_id}/role")
 async def update_project_member_role(
     project_id: str, target_user_id: str, body: _ProjectMemberRoleReq,
@@ -1144,6 +1239,10 @@ async def remove_project_member(
             status_code=404,
             detail="项目不存在、无成员管理权限、成员不存在或不可移除（创建者不可删除）",
         )
+    # 密钥级联：移出项目即停用该成员在本项目下签发的密钥（其他项目的 Key 不动）。
+    from .team_users_service import team_users_service
+
+    await team_users_service._disable_user_api_keys(target_user_id, project_id=project_id)
     return {"deleted": True}
 
 

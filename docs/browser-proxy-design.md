@@ -348,8 +348,10 @@ popup 菜单在模式列表下方新增「添加条件」入口（ZeroOmega `pop
 
 **与 ZeroOmega 的两处必要差异（MV3 SW 生存期所致）**：① 如上「惰性扫描」兜底；② ZeroOmega 账本纯内存，SW 被杀即丢——而「站点挂了、页面静止」恰是 SW 必死的场景，故账本镜像到 `chrome.storage.session`（浏览器关才清），SW 重启后 `proxyMonRestore()` 恢复。
 
-**接口**：`proxy_request_failures_get{tabId}` → `{pageUrl,requestCount,errorCount,domains[]}`；`proxy_conditions_add{profileId,targetProfileId,patterns[]}` → `{added,updated,skipped,reapplied}`。改的正是当前生效 Profile 时**重放 `chrome.proxy`**（保留租约与 `appliedBy` 原样），否则新条件存了却不生效。
+**接口**：`proxy_request_failures_get{tabId}` → `{pageUrl,requestCount,errorCount,domains[]}`；`proxy_conditions_add{profileId,targetProfileId,conditions:[{type,pattern}]}`（兼容旧 `patterns[]` 裸串=hostWildcard）→ `{added,updated,skipped,reapplied}`。改的正是当前生效 Profile 时**重放 `chrome.proxy`**（保留租约与 `appliedBy` 原样），否则新条件存了却不生效。
+
+**条件粒度（A 方案）**：账本按 `host:端口` 归组、累积失败路径的**目录公共前缀**。出摘要时——失败集中在某子路径（前缀深于 `/`）→ `urlWildcard` 按路径前缀（`*://host/api/*`，保留具体 host+端口，不用 `*://*.x/` 这种会误伤别 host 的 glob）；失败在根路径/散布全站 → `hostWildcard` 按**主域归一**（`www.youtube.com` → `*.youtube.com`，一条覆盖裸域与所有子域，对齐 ZeroOmega `getBaseDomain`/eTLD+1；无 PSL 依赖，用一张两段公共后缀小表兜 `co.uk`/`com.cn` 类）。归一后多行撞同一 pattern（www 与 m 都在根路径挂）按 `(type,pattern)` 合并。UI 每行可点文字区在「路径前缀 / 整域」间切换。
 
 **权限**：`manifest.json` 新增 `webRequest`（`host_permissions` 已有 `<all_urls>`）。**注意**：扩展更新时新增必要权限项，Chrome 可能提示重新授权（ZeroOmega 自身也吃这口）。
 
-**测试**：`tests/test_browser_proxy_conditions.py`（Node 打桩驱动事件序列，11 例）——URL→pattern 映射、假阳性过滤、超时记账/撤账一次、`ERR_ABORTED` 分流、`main_frame` 重置与 `chrome-error` 例外、`proxyConditionsUpsert` 去重/置顶/换目标/幂等/上限 500。
+**测试**：`tests/test_browser_proxy_conditions.py`（Node 打桩驱动事件序列，steps 走 stdin 避 Windows argv 上限）——URL→监控键（host/端口/目录前缀）、主域归一（www.youtube.com→youtube.com、co.uk/com.cn 两段后缀、IP 原样）、pattern 合成与截断保 `*`、假阳性过滤、超时记账/撤账一次、`ERR_ABORTED` 分流、`main_frame` 重置与 `chrome-error` 例外、`proxyConditionsUpsert` 去重/置顶/换目标/幂等/上限 500。

@@ -444,9 +444,14 @@ async def _get_checkpointer() -> Any:
         from langgraph.checkpoint.postgres import PostgresSaver
         from user_platform.config import settings
     except ImportError as exc:
+        # 别只报「包未安装」——真实常见原因是 psycopg 找不到 libpq 实现
+        # （Windows 上只装纯 Python psycopg 就会 "no pq wrapper available"），
+        # 把原始异常带上，否则会像 2026-10-27 那样把依赖问题误诊成包缺失、
+        # 定时工作流连挂 6 天没人定位到。
         raise RuntimeError(
-            "langgraph-checkpoint-postgres 未安装：pip install langgraph==1.2.17 "
-            "langgraph-checkpoint-postgres==3.2.0（见 Requirements）"
+            "PostgresSaver 不可用（langgraph-checkpoint-postgres / psycopg）："
+            f"{type(exc).__name__}: {exc}。修复：pip install langgraph==1.2.17 "
+            "langgraph-checkpoint-postgres==3.2.0 'psycopg[binary]==3.3.6'（见 requirements.txt）"
         ) from exc
     dsn = settings.database_url
 

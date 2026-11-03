@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from agent import reflect_worker as rw
+from agent_service_v2 import reflect_worker as rw
 
 
 @pytest.mark.asyncio

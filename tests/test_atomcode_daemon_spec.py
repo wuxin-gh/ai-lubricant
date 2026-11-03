@@ -22,7 +22,7 @@ import pytest
 
 from providers.code_loader import load_code_provider_class, invalidate_cache
 
-_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "atomcode_daemon.py"
+_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "channels" / "atomcode_daemon.py"
 
 if not _SPEC_PATH.exists():
     pytest.skip("specs/atomcode_daemon.py 不存在（使用者自持）", allow_module_level=True)

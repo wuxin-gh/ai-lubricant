@@ -10,7 +10,7 @@ if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
 from db import PostgresClient
-from agent.memory import MemorySystem
+from agent_service_v2.memory import MemorySystem
 
 
 def run(coro):

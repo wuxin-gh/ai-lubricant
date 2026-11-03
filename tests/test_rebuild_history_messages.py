@@ -18,7 +18,7 @@ import json
 
 import pytest
 
-from agent.context_manager import rebuild_history_messages, serialize_tool_result, attach_tool_result
+from agent_service_v2.context_manager import rebuild_history_messages, serialize_tool_result, attach_tool_result
 from message_utils import combine_messages
 
 

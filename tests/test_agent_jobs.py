@@ -9,10 +9,10 @@ _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-from agent.code_run_approval import CodeRunApprovalBatch
-from agent.config import AgentConfig
-from agent.jobs import JobRegistry
-from agent.tools import ToolContext, ToolRegistry
+from agent_service_v2.code_run_approval import CodeRunApprovalBatch
+from agent_service_v2.config import AgentConfig
+from agent_service_v2.jobs import JobRegistry
+from agent_service_v2.tools import ToolContext, ToolRegistry
 from user_platform.node_client.approvals import approval_registry
 
 # A command that prints a marker then blocks, so the job stays running.

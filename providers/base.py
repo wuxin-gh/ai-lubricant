@@ -1547,6 +1547,13 @@ class BaseProvider(ABC):
     ) -> AsyncGenerator[str, None]:
         """发送 SSE 流式请求"""
         kwargs.pop('chunked', None)
+        # timeout 由本方法用 _stream_request_timeout()（渠道 timeout_seconds）统一决定，
+        # 并在下面显式传给 session.request。调用方（spec）若也传了 timeout，必须在这里
+        # 吃掉——否则会和显式 timeout 一起进 **kwargs，撞成
+        # "request() got multiple values for keyword argument 'timeout'"
+        # （ProxyManagerSession.request 的 timeout 是具名参数 + **kwargs 透传，2026-11-02 实测）。
+        # 调用方传的数值不生效（渠道配置才是超时真相源），但不该因此炸请求。
+        kwargs.pop('timeout', None)
         response_headers_callback = kwargs.pop('response_headers_callback', None)
         router_request_headers_callback = kwargs.pop('router_request_headers_callback', None)
         router_request_body_callback = kwargs.pop('router_request_body_callback', None)
@@ -1574,14 +1581,20 @@ class BaseProvider(ABC):
         buffer = b''
 
         session = self._get_session()
+        # chunked 编码开关：部分上游（Intern InkStone /api/orbit/v1/chat）对
+        # aiohttp 的 chunked 分支敏感——`chunked=True` 回 400 "field xxx is not set"，
+        # 显式 `chunked=False` 回 400 "unsupported type on setting field value"，
+        # **只有完全不传该参数**才正常（200）。渠道写 SSE_CHUNKED=False 时这里就不传。
+        _sse_chunked = getattr(self, "SSE_CHUNKED", True)
+        _chunked_kw = {} if _sse_chunked is False else {"chunked": bool(_sse_chunked)}
         try:
             request_context = session.request(
                 method, url,
                 headers=headers,
-                chunked=True,
                 proxy=self.proxy,
                 ssl=False,
                 timeout=self._stream_request_timeout(),
+                **_chunked_kw,
                 **kwargs
             )
             async with request_context as response:

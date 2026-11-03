@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-_SPECS_DIR = Path(__file__).resolve().parent.parent / "specs"
+_SPECS_DIR = Path(__file__).resolve().parent.parent / "specs" / "channels"
 
 # 非 spec（助手 / 探针 / 测试桩 / legacy 冗余）：无 code spec 类，不该按 spec 校验。
 _NON_SPECS = {
@@ -23,6 +23,12 @@ _NON_SPECS = {
     "test_inscode_code_channel_spec.py",
     "verify_eaichat_parse.py",
     "loomy_code_channel.py",   # 原生步骤渠道（迁移前就声明了步骤钩子，无设备码流）
+    # 纯手填渠道：auth_start.enabled=False（无账号面交互，步骤框架不适用）。
+    # kimiwork/orcaterm 为 magpie 移植版，mimo 待补步骤流；coze 曾短暂在此列后
+    # 自行声明了 begin_step_auth(exit=True) 而移出。
+    "kimiwork_code_channel.py",
+    "mimo_code_channel.py",
+    "orcaterm_code_channel.py",
 }
 
 # 设备码渠道：迁移后必须同时保留 begin_device_flow + poll_device_flow（扫描器要调）。

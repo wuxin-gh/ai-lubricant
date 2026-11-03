@@ -9,7 +9,7 @@ _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-from agent.context_manager import (
+from agent_service_v2.context_manager import (
     DEFAULT_CONTEXT_WINDOW,
     TRIGGER_MULTIPLIER,
     _is_summary_message,

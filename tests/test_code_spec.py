@@ -663,11 +663,109 @@ def test_hook_aliases_documented():
         "account_schema", "build_auth_start", "handle_auth_callback",
         "begin_device_flow", "poll_device_flow", "handle_loopback_callback",
         "begin_step_auth", "submit_step_auth", "parse_credential_file",
-        "refresh_auth", "perform_action",
+        "refresh_auth", "refresh_token", "perform_action",
         "on_response_headers", "update_quota", "check_message",
         "on_channel_attached", "clear_conversations", "close",
     ):
         assert must in HOOK_ALIASES, must
+
+
+# ---- refresh_auth 拆分：纯 token 钩子 + 复合回落 ----
+
+def _adapter_from(src: str, name: str):
+    ns: dict = {}
+    exec(src, ns)
+    spec_cls = next(v for v in ns.values() if isinstance(v, type))
+    return build_adapter_class(name, spec_cls)
+
+
+def test_pure_refresh_token_hook_serves_both_entries():
+    """只声明纯 refresh_token 的 spec：refresh_account_token 与旧 refresh_account_auth
+    两个入口都走纯换票（迁移完成形态，老调用点零改动）。"""
+    cls = _adapter_from("""
+class PureSpec:
+    @staticmethod
+    async def refresh_token(p, account, cfg=None):
+        return {"access_token": "new"}
+""", "pure-refresh")
+    assert "refresh_token" in cls._spec_hooks
+    assert "refresh_account_token" in cls.__dict__, "纯钩子 → 注入 refresh_account_token"
+    assert "refresh_account_auth" in cls.__dict__, "纯钩子也要能从旧入口分发"
+    p = cls(username="u", password="")
+    assert asyncio.run(p.refresh_account_token({}, {})) == {"access_token": "new"}
+    assert asyncio.run(p.refresh_account_auth({}, {})) == {"access_token": "new"}
+
+
+def test_legacy_refresh_auth_only_has_no_token_entry():
+    """只声明复合 refresh_auth 的老 spec：不注入 refresh_account_token（admin 回落复合）。"""
+    cls = _adapter_from("""
+class Legacy:
+    @staticmethod
+    async def refresh_auth(p, account, cfg=None):
+        return {"access_token": "legacy"}
+""", "legacy-refresh")
+    assert "refresh_account_token" not in cls.__dict__
+    p = cls(username="u", password="")
+    assert asyncio.run(p.refresh_account_auth({}, {})) == {"access_token": "legacy"}
+
+
+def test_both_hooks_composite_wins_on_legacy_entry():
+    """两个钩子都声明：旧复合入口走 refresh_auth（全刷语义不被降级），纯入口走 refresh_token。"""
+    cls = _adapter_from("""
+class Both:
+    @staticmethod
+    async def refresh_auth(p, account, cfg=None):
+        return {"access_token": "composite"}
+
+    @staticmethod
+    async def refresh_token(p, account, cfg=None):
+        return {"access_token": "pure"}
+""", "both-refresh")
+    p = cls(username="u", password="")
+    assert asyncio.run(p.refresh_account_auth({}, {})) == {"access_token": "composite"}
+    assert asyncio.run(p.refresh_account_token({}, {})) == {"access_token": "pure"}
+
+
+def test_clear_conversations_injected_only_when_declared():
+    """presence 探测：声明了 clear_conversations 钩子才注入分发方法，否则只剩 BaseProvider 空壳。"""
+    declared = _adapter_from("""
+class WithClear:
+    @staticmethod
+    async def clear_conversations(p, max_age_hours=2):
+        return 0
+""", "with-clear")
+    absent = _adapter_from("""
+class NoClear:
+    @staticmethod
+    async def init_auth(p, is_check=False):
+        return True
+""", "no-clear")
+    assert "clear_conversations" in declared.__dict__
+    assert "clear_conversations" not in absent.__dict__
+
+
+def test_scheduled_tasks_label_passthrough():
+    """SCHEDULED_TASKS 的 label（双语 dict 或单串）透传到规范化任务表（注册表展示用）。"""
+    from providers.code_spec import validate_scheduled_tasks
+    cls = _adapter_from("""
+class TaskSpec:
+    SCHEDULED_TASKS = [
+        {"id": "a", "frequency_unit": "minutes", "frequency_value": 5,
+         "label": {"zh": "保活", "en": "Keepalive"}},
+        {"id": "b", "frequency_unit": "daily", "daily_time": "03:00", "label": "清理"},
+    ]
+
+    @staticmethod
+    def a(p):
+        return None
+
+    @staticmethod
+    def b(p):
+        return None
+""", "task-label")
+    tasks = {t["id"]: t for t in validate_scheduled_tasks("task-label", cls.spec)}
+    assert tasks["a"]["label"] == {"zh": "保活", "en": "Keepalive"}
+    assert tasks["b"]["label"] == "清理"
 
 
 # ---- 账号字段：OAuth 型渠道的前提 ----

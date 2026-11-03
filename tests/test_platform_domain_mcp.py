@@ -178,8 +178,8 @@ def _fake_manager_with_call_tool(capture):
 
 
 def test_promote_domain_tools_registers_first_class():
-    from agent.agent_main import GenericAgent
-    from agent.tools import ToolRegistry
+    from agent_service_v2.agent_main import GenericAgent
+    from agent_service_v2.tools import ToolRegistry
 
     registry = ToolRegistry.__new__(ToolRegistry)
     # 最小化构造：直接借 _register_phase1 之外的状态（register 需要 tools/_schemas dict）
@@ -215,8 +215,8 @@ def test_promote_domain_tools_registers_first_class():
 
 
 def test_promote_skips_browser_and_non_domain_services():
-    from agent.agent_main import GenericAgent
-    from agent.tools import ToolRegistry
+    from agent_service_v2.agent_main import GenericAgent
+    from agent_service_v2.tools import ToolRegistry
 
     registry = ToolRegistry.__new__(ToolRegistry)
     registry.tools = {}

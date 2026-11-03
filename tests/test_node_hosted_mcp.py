@@ -70,7 +70,7 @@ def test_parse_pid_reads_echoed_pid():
 @pytest.mark.asyncio
 async def test_ready_gate_blocks_node_hosted_with_dead_host(monkeypatch):
     """节点掉线的 node_hosted 服务不能出现在 agent 的有效集里。"""
-    import agent.mcp_client as mc
+    import agent_service_v2.mcp_client as mc
 
     services = [
         {

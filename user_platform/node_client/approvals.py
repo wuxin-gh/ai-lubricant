@@ -285,7 +285,7 @@ async def publish_approval_resolved(
     一直挂在 pending 直到流结束被误判过期。广播失败绝不影响裁决主流程。
     """
     try:
-        from agent import conversation_hub
+        from agent_service_v2 import conversation_hub
         await conversation_hub.publish(conv_id, {
             "type": "approval_resolved",
             "confirmation_id": confirmation_id,

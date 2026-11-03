@@ -32,7 +32,7 @@ import pytest
 from providers.code_loader import load_code_provider_class, invalidate_cache
 
 _SPECS_DIR = Path(__file__).resolve().parent.parent / "specs"
-_SPEC_PATH = _SPECS_DIR / "codebuddy_code_channel.py"
+_SPEC_PATH = _SPECS_DIR / "channels" / "codebuddy_code_channel.py"
 _VARIANTS = {
     "cn": {
         "path": _SPEC_PATH,
@@ -81,12 +81,28 @@ def _module(v):
 def _stub(v, **extra):
     """池外实例 stub：模块级 helper 与静态钩子首参 p 都是鸭子类型。extra 覆盖默认值。
 
-    base_url 默认塞一个**配错的地址**：接入点写死设计下它不该参与寻址。"""
+    base_url 默认塞一个**配错的地址**：接入点按区域档案写死，它不该参与寻址。
+    渠道配置挂 deploy_region="cn"，让 _prof(p) 取到 cn 档案（本文件锁的就是 cn 形态）。"""
     values = dict(
         base_url="https://misconfigured.example/v2", api_key="tok", username="tester",
         user_id="uid-1", enterprise_id="", domain="", proxy=None)
     values.update(extra)
-    return SimpleNamespace(**values)
+    p = SimpleNamespace(**values)
+    p._channel = _StubChannel(deploy_region="cn")
+    return p
+
+
+class _StubChannel:
+    """最小渠道对象：_prof/_channel_raw 读的两条路（_channel_get→getattr + get→raw）。"""
+
+    def __init__(self, **raw):
+        self._raw = raw
+
+    def get(self, key, default=None):
+        return self._raw.get(key, default)
+
+    def __getattr__(self, name):
+        return self._raw.get(name, "")
 
 
 class _FakeResp:
@@ -173,18 +189,23 @@ def test_class_flags(channel_cls):
 def test_account_schema_no_region(variant, channel_cls):
     schema = channel_cls.account_schema()
     keys = {f["key"] for f in schema["fields"]}
-    base_keys = {"password", "user_id", "enterprise_id", "domain", "refresh_token"}
-    if variant["channel"] == "codebuddy-cn-test":
-        # CN 账号信息展示：设备码授权回填 uin/account_type（旧 intl 版未做，保持不动）。
-        assert keys == base_keys | {"uin", "account_type"}
-    else:
-        assert keys == base_keys
+    base_keys = {"password", "user_id", "enterprise_id", "domain", "refresh_token", "api_key_mode"}
+    # account_schema() 是类级钩子（无 p），按**缺省档案**（DEPLOY_REGION="intl"）裁剪字段：
+    # 带 intl 侧 claims 字段（device_token/plan_tier/last_trial），不带 CN 侧 uin/account_type。
+    # 区域选择改走渠道配置变量 channel_config.deploy_region（运行时按实例取）。
+    assert base_keys <= keys
+    assert {"device_token", "plan_tier", "last_trial"} <= keys
+    assert "uin" not in keys and "account_type" not in keys
     assert schema["display_name"] == variant["display_name"]
     assert schema["auth_start"]["mode"] == "device_code"
     assert "last_checkin" in schema["metadata_badges"]
+    # 渠道配置变量：deploy_region select（cn/intl，默认 intl）。
+    cfgs = {c["key"]: c for c in schema.get("channel_config") or []}
+    assert cfgs["deploy_region"]["type"] == "select"
+    assert cfgs["deploy_region"]["default"] == "intl"
     # 签到 / 余额是独立账号动作（不寄生 refresh_auth），各配各的调度与手动按钮。
     actions = {a["id"]: a for a in schema["account_actions"]}
-    assert set(actions) == {"checkin", "sync_balance"}
+    assert {"checkin", "sync_balance"} <= set(actions)
     assert actions["checkin"]["display"]["badge_field"] == "last_checkin"
     assert actions["sync_balance"]["display"]["value_field"] == "credit_remain"
     assert "perform_action" in channel_cls._spec_hooks

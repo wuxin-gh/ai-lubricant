@@ -1553,8 +1553,13 @@ class ToolRegistry:
         owner = self.owner_user_id
 
         async def _visible(row: dict | None) -> bool:
-            """def 是否对该用户可见：owner 匹配（管理员 owner=None 全可见）。"""
+            """def 是否对该用户可见：owner 匹配（管理员 owner=None 全可见）。
+
+            系统 def（is_system=true / 旧哨兵）对任何 agent 工具调用方都不可见——
+            它不是任何人的资产，只能由 service 层起 run。"""
             if not row:
+                return False
+            if row.get("is_system") or str(row.get("user_id") or "") == "__system__":
                 return False
             if owner is None:
                 return True

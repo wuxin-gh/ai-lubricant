@@ -27,16 +27,15 @@ from types import SimpleNamespace
 
 import pytest
 
-_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "codebuddy_code_channel.py"
+_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "channels" / "codebuddy_code_channel.py"
 
 if not _SPEC_PATH.exists():
     pytest.skip("specs/codebuddy_code_channel.py 不存在（使用者自持）", allow_module_level=True)
 
-# 统一版默认 DEPLOY_REGION="cn"；本文件锁 intl 档案（签到前置闸门+领取类），加载前拧开关。
+# 部署区域已改成渠道配置变量（channel_config.deploy_region）。intl 是缺省档案，源码原样
+# 加载即 intl 形态；_p 挂 deploy_region="intl" 的渠道配置，显式锁定本文件测的 intl 档案。
 _RAW_SOURCE = _SPEC_PATH.read_text(encoding="utf-8")
-_SWITCH_RE = re.compile(r'^DEPLOY_REGION = "cn"$', re.M)
-assert _SWITCH_RE.search(_RAW_SOURCE), '统一版必须保留独立一行 DEPLOY_REGION = "cn"'
-_SOURCE = _SWITCH_RE.sub('DEPLOY_REGION = "intl"', _RAW_SOURCE, count=1)
+_SOURCE = _RAW_SOURCE
 
 
 @pytest.fixture(scope="module")

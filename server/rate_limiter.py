@@ -1726,6 +1726,9 @@ class ProviderPool:
                     matched.get("freeze_object", "account"),
                     matched.get("freeze_period", "seconds"),
                     matched.get("freeze_value", 60))
+                # 规则配的是「账号状态」对象：命中后把账号置为规则指定的状态。
+                if action.get("scope") == "account_state":
+                    return self._apply_target_state(username, action.get("state") or "", reason)
                 category = self._category_for_kind(error.kind)
                 if action.get("disable"):
                     # 规则配的是「禁用」（停用账号/渠道）：不写冻结桶，走禁用路径。
@@ -1907,6 +1910,11 @@ class ProviderPool:
         permanent = bool(matched.get("permanent"))
         disable = bool(matched.get("disable"))
         freeze_reason = summarize_freeze_reason(reason) or f"freeze_policy:{freeze_mode}"
+
+        # 账号状态对象：命中后不冻结，而是把账号置为规则指定的目标状态（disabled/credential_invalid/…）。
+        if scope == "account_state":
+            return self._apply_target_state(username, matched.get("state") or "", freeze_reason)
+
         # 若是 model scope 但 model_id 缺失，降级到更宽的 scope（account_model→account，channel_model→channel）
         if scope == "channel_model" and not model_id:
             scope = "channel"
@@ -2020,6 +2028,52 @@ class ProviderPool:
         # 永久冻结是冻结对象升级（临时→永久），不是周期刷新，不受「失败刷新冻结周期」限制。
         self._freeze_account(client, None, reason, refresh=True)
         logger.warning(f"[{self.provider_name}] 账号 {username} 已永久冻结，原因: {reason}")
+
+    def _apply_target_state(self, username: str | None, target_state: str, reason: str) -> str:
+        """冻结规则命中「账号状态」对象：把账号置为规则指定的目标状态。
+
+        复用各状态既有的写入通道与恢复语义（状态机六态，AccountState 同源）：
+        - disabled           → _apply_disable（switch=False 持久化，人工启用）
+        - credential_invalid → 条件态 credential（重新授权/探测成功清）
+        - quota_exhausted    → 条件态 quota（签到/请求成功清）
+        - frozen             → 永久冻结（定时检测成功解冻）
+        - available          → 强制可用：清冻结桶 + 清条件态（Redis 兜底一并清）
+        checking 是体检瞬时态，不允许被规则强制写入。
+        """
+        target = str(target_state or "").strip().lower()
+        if target not in ("disabled", "credential_invalid", "quota_exhausted", "frozen", "available"):
+            logger.error(f"[{self.provider_name}] 账号状态规则目标非法: {target_state!r}")
+            return ""
+        client = next((c for c in self.clients if c.username == username), None)
+        if client is None:
+            return ""
+        if target == "disabled":
+            self._apply_disable("account", username, reason)
+            self._notify_freeze("account", username, None, 0, reason, permanent=False, disabled=True)
+            return "freeze"
+        if target == "credential_invalid":
+            return self._apply_condition_state(client, "credential", reason)
+        if target == "quota_exhausted":
+            return self._apply_condition_state(client, "quota", reason)
+        if target == "frozen":
+            self._apply_permanent_freeze("account", username, reason)
+            self._notify_freeze("account", username, None, 0, reason, permanent=True)
+            return "freeze"
+        # available：强制恢复可用——清时间冻结（账号级含全部模型级）+ 清条件态 + Redis 兜底。
+        # unfreeze 对未冻账号也返回 True（until=0 is not None），能不能清要先自查。
+        had_models = bool(client.frozen_model_ids())
+        if not (client.is_frozen or had_models or client.condition_kind):
+            return "no_freeze"
+        client.unfreeze(kind="account")
+        client.clear_condition(None)
+        try:
+            asyncio.get_running_loop()
+            asyncio.create_task(RedisLimitBackend.clear_account_cooldown(self.provider_name, username))
+            self._broadcast_cooldown_cleared(username)
+        except RuntimeError:
+            pass
+        logger.warning(f"[{self.provider_name}] 账号 {username} 已按规则强制置为可用，原因: {reason}")
+        return "freeze"
 
     def _notify_freeze(self, scope: str, username: str, model_id: str | None,
                        seconds: int, reason: str, permanent: bool, disabled: bool = False) -> None:
@@ -2214,6 +2268,14 @@ class ProviderPool:
             # 账号 switch off（Path B）：跳过定时初始化，账号仍留在池中供手动测试/拉模型。
             if c.disabled:
                 continue
+            # 凭证失效态跳过：init_auth 会拿死 refresh_token 换票，30s 超时才报错。
+            # 直接置为 auth_ok=False、auth_error="认证已失效"即可。
+            if getattr(c, "condition_kind", "") == "credential":
+                c.auth_ok = False
+                c.auth_checked_at = time.time()
+                c.auth_error = "认证已失效，需人工更新凭据"
+                logger.info(f"{self.provider_name} 账号 {c.username} 凭证失效，跳过初始化")
+                continue
             try:
                 # 统一收口 recheck_auth：成功清 credential 条件态，ChannelError 收口写状态。
                 # 异常在此接住（含 recheck_auth 内已收口后重抛的语义异常），
@@ -2269,6 +2331,30 @@ class ProviderPool:
         except Exception:  # noqa: BLE001 - 收口失败不能阻断体检循环
             logger.warning(f"[{self.provider_name}] 探测异常收口失败: {exc}")
 
+    async def _probe_account_auth(self, client) -> bool:
+        """定时体检的**纯探针**：只回答「这个账号现在还活着吗」，绝不换票、绝不写状态。
+
+        探针选择按 spec 的钩子表（``_spec_hooks``）判存在性，不看方法在不在——代码渠道
+        适配器恒挂 ``check_auth``/``health_check``（always 型绑定，未声明时回落
+        CustomProvider 实现），按 ``is not BaseProvider.xxx`` 比对会把「回落桩」误读成
+        「spec 声明了探针」。次序：
+        1. spec 声明 ``check_auth`` → 用它（各家约定为轻量登录态判定，多数只看本地凭据）；
+        2. spec 声明 ``health_check`` → 用它；
+        3. 两个都没声明（含内置/配置驱动渠道）→ ``is_init()`` 本地判定凭据是否齐备。
+
+        旧语义走的是 ``recheck_auth → init_auth(is_check=True)``：spec 普遍把 init_auth 实现成
+        「探测 + 临期自愈」，于是体检循环成了第二个换票入口，与 refresh_token 任务并发烧
+        单次有效 refresh_token。自愈职责已整体迁到 refresh_token 任务（admin 按账号状态派发），
+        这里只读。显式（重新）认证入口仍然走 recheck_auth —— 那是唯一允许换票的探测路径。
+        """
+        provider = client.provider
+        hooks = getattr(type(provider), "_spec_hooks", None) or {}
+        if "check_auth" in hooks:
+            return bool(await provider.check_auth())
+        if "health_check" in hooks:
+            return bool(await provider.health_check())
+        return bool(provider.is_init())
+
     async def recheck_auth(self, client, *, is_check: bool = True) -> bool:
         """账号认证重跑的**唯一收口**：手动「重新认证账号」按钮 / 定时体检 / 选路按需
         init / 保存后拉模型顺带 init，全部走这里，不再各自散调 ``init_auth``。
@@ -2301,17 +2387,6 @@ class ProviderPool:
             client.auth_error = "初始化返回失败"
         return ok
 
-    async def clean_message(self, max_age_hours):
-        for c in self.clients:
-            try:
-                if c.disabled or c.auth_ok is not True:
-                    continue
-                if c.provider.is_init():
-                    await c.provider.clear_conversations(max_age_hours)
-            except:
-                logger.error(f"{self.provider_name} 账号 {c.username} 清除历史消息失败: {traceback.format_exc()}")
-            await asyncio.sleep(c.provider.invitation_interval)
-
     async def check_account(self, *, force: bool = False):
         # 定时/后台校验路径（Path B）：渠道禁用整体跳过；账号 switch off 单个跳过。
         # 手动检查可绕过渠道级门禁，但仍尊重账号自身的 switch。
@@ -2325,14 +2400,30 @@ class ProviderPool:
         for c in self.clients:
             if c.disabled:
                 continue
+            # 凭证失效态跳过：定时体检不会让死 refresh_token 复活，probe 反而拿死 token
+            # 撞上游（CodeArts 单次 refresh_token / zcode 账号级风控下白烧）。状态机已
+            # 锁死「凭证失效=等重新授权」，恢复只能走手动「重新认证」/重新授权保存，
+            # 那两条路径不经过这里（走 recheck_auth 的 force 入口或 init 端点）。
+            # force=True（管理员手动检查）不跳过——留给运维一个显式诊断出口。
+            if not force and getattr(c, "condition_kind", "") == "credential":
+                c.auth_ok = False
+                c.auth_checked_at = time.time()
+                c.auth_error = "认证已失效，需人工更新凭据"
+                logger.info(f"{self.provider_name} 账号 {c.username} 凭证失效，定时体检跳过")
+                continue
             try:
                 supports_auto_refresh = bool(getattr(c.provider, "SUPPORTS_TOKEN_AUTO_REFRESH", False))
                 if supports_auto_refresh:
-                    # 可自愈渠道定时体检走 recheck_auth（init_auth(True) 唯一收口）：
-                    # 成功清 credential 条件态，ChannelError 收口写状态。注释里说的
-                    # 「access_token 过期时用 refresh_token 主动刷新」语义不变，只是不再
-                    # 各自散调 init_auth——漏一处收口就是死号翻不回来。
-                    is_auth = await self.recheck_auth(c)
+                    # 定时体检是**纯探测**：只判登录态，绝不换票。旧语义（可自愈渠道体检走
+                    # recheck_auth → init_auth(is_check=True)，spec 把 init_auth 实现成
+                    # 「探测+自愈」）已退役——单次有效 refresh_token 的实网教训：体检探一次
+                    # 就烧一张票，多路并发还会重复消费未轮换完的票。token 换新统一收敛到
+                    # refresh_token 任务（admin 调度器按账号状态派发），体检只读。
+                    # 探测次序：spec 的 check_auth 钩子 → spec 的 health_check 钩子 →
+                    # is_init() 本地判定。适配器恒挂 check_auth/health_check（always 型绑定），
+                    # 所以「钩子存在」不等于「spec 声明了」——按 BaseProvider/CustomProvider
+                    # 的原语比对会误判，这里直接按 spec 钩子表判定，没声明才落 is_init。
+                    is_auth = await self._probe_account_auth(c)
                 elif c.provider.is_init():
                     # jiekou/xiaomi/puter/cloudflare 等人工凭据渠道只验证，
                     # 不执行任何隐藏的重新登录或 cookie 获取动作。
@@ -2543,9 +2634,11 @@ class ModelClientPool:
     _account_init_done: asyncio.Event = asyncio.Event()
     _account_init_done.set()
     _refresh_task: Optional[asyncio.Task] = None
-    _delete_task: Optional[asyncio.Task] = None
     _check_task: Optional[asyncio.Task] = None
     _scheduled_test_task: Optional[asyncio.Task] = None
+    # 各渠道「上一次健康检查（体检）到点触发」的时间戳（Unix 秒），与 check_account_loop
+    # 的 last_check 同步更新；只读内存快照，供任务注册表显示 last_run_at，重启即清。
+    _last_health_check_at: dict[str, float] = {}
     # 各渠道「上一次定时检测触发」的时间戳（Unix 秒），与 scheduled_test_loop 的 last_run 同步更新；
     # 只读内存快照，供管理端渠道详情展示，服务重启即清零（与 last_run 同生命周期，非持久化审计数据）。
     _last_scheduled_test_triggered_at: dict[str, float] = {}
@@ -2853,7 +2946,6 @@ class ModelClientPool:
                 if isinstance(result, Exception):
                     logger.error(f"后台账号初始化失败 provider={getattr(pool, 'provider_name', '?')}: {result}")
             await cls.restore_model_tpm_cooldowns()
-            await cls.clean_message()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -2899,9 +2991,6 @@ class ModelClientPool:
         )
         cls._refresh_task = asyncio.create_task(cls.refresh_models_loop())
 
-        if config.Config.message_delete_enabled():
-            cls._delete_task = asyncio.create_task(cls.delete_message_loop())
-
         cls._clean_response_task = asyncio.create_task(cls.clean_response_loop())
         cls._check_task = asyncio.create_task(cls.check_account_loop())
         cls._scheduled_test_task = asyncio.create_task(cls.scheduled_test_loop())
@@ -2922,6 +3011,7 @@ class ModelClientPool:
                     if now - last_check.get(provider_name, 0) < interval_minutes * 60:
                         continue
                     last_check[provider_name] = now
+                    cls._last_health_check_at[provider_name] = now
                     pool = cls._provider_pools.get(provider_name)
                     if not pool:
                         continue
@@ -2936,6 +3026,12 @@ class ModelClientPool:
                 break
             except Exception as e:
                 logger.error(f"刷新失败: {e}")
+
+    @classmethod
+    def last_health_check_triggered_at(cls, provider_name: str) -> float | None:
+        """该渠道上一次「健康检查」（check_account_loop 体检）到点触发的时间戳（Unix 秒）；
+        从未触发过返回 None。任务注册表读它显示 last_run_at（内存态，重启即清，不建表）。"""
+        return cls._last_health_check_at.get(provider_name)
 
     @classmethod
     def last_scheduled_test_triggered_at(cls, provider_name: str) -> float | None:
@@ -3295,19 +3391,6 @@ class ModelClientPool:
             return
 
     @classmethod
-    async def delete_message_loop(cls):
-        interval = config.Config.message_delete_interval()
-        while True:
-            await asyncio.sleep(interval * 60)
-            try:
-                logger.info("删除历史消息信息...")
-                await cls.clean_message()
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error(f"刷新失败: {e}")
-
-    @classmethod
     async def _cleanup_payload_store(cls, keep_days: int, max_entries: int = 0) -> str:
         """按同一保留口径（天数 + 条数）删 ClickHouse 里的请求/响应体。
 
@@ -3575,7 +3658,7 @@ class ModelClientPool:
         """
         tasks = []
         for task_attr in (
-            "_account_init_task", "_refresh_task", "_delete_task",
+            "_account_init_task", "_refresh_task",
             "_clean_response_task", "_check_task", "_scheduled_test_task", "_hourly_stats_task",
         ):
             task = getattr(cls, task_attr, None)
@@ -4532,34 +4615,6 @@ class ModelClientPool:
         else:
             client.unfreeze(kind="account")
             client.clear_condition()
-
-    @classmethod
-    async def clean_message(cls):
-        providers_config = await config.Config.get_providers()
-        clean_task = []
-        for provider_name, provider_config in providers_config.items():
-            if not provider_config.get("enabled", True):
-                continue
-
-            clear_config = await config.Config.get_provider_clear_conversation_config(provider_name)
-            if not clear_config.get("enabled", False):
-                continue
-
-            pool = ModelClientPool.get_provider_pool(provider_name)
-            max_age_hours = clear_config.get("max_age_hours", 2)
-            clean_task.append(pool.clean_message(max_age_hours))
-        if clean_task:
-            # 清理默认 2:00 整点跑，恰与小时聚合（_hourly_stats_loop 全表聚合）同窗。
-            # clear_conversations 虽是 Redis/上游 HTTP 而非 PG，但各渠道清理会触发
-            # 失败路径的通知写库（outbox），全渠道无界并发时在同一整点叠加。
-            # 渠道内账号本就串行+间隔（invitation_interval），跨渠道限 2 不改变总量。
-            gate = asyncio.Semaphore(2)
-
-            async def _gated(coro):
-                async with gate:
-                    return await coro
-
-            await asyncio.gather(*(_gated(t) for t in clean_task))
 
     @classmethod
     def _is_model_tpm_cooling(cls, model_id: str, now: float | None = None) -> bool:

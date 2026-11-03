@@ -10,8 +10,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from .models import TeamGroup, TeamGroupMember
-from .models_resources import ResourceGrant, ResourceReference
+from .models_resources import ResourceReference
 
 RESOURCE_TYPES = frozenset({"skill", "plugin", "mcp", "project_prompt"})
 MODULE_TO_TYPE = {
@@ -56,13 +55,8 @@ async def list_references(team_id: str, resource_type: str | None = None) -> lis
     if resource_type:
         query = query.filter(resource_type=resource_type)
     rows = await query.order_by("resource_type", "name")
-    if not rows:
-        return []
-    grants = await ResourceGrant.filter(resource_id__in=[row.id for row in rows])
-    groups_by_resource: dict[str, list[str]] = {}
-    for grant in grants:
-        groups_by_resource.setdefault(str(grant.resource_id), []).append(str(grant.group_id))
-    return [_reference_dict(row, groups_by_resource.get(str(row.id), [])) for row in rows]
+    # 分组授权退役后不再回填 group_ids（保持空数组，字段形状不变以免前端炸）。
+    return [_reference_dict(row, []) for row in rows]
 
 
 async def get_reference(team_id: str, resource_id: str) -> ResourceReference | None:
@@ -111,96 +105,22 @@ async def delete_reference(team_id: str, resource_id: str) -> bool:
     row = await get_reference(team_id, resource_id)
     if row is None:
         return False
-    if await ResourceGrant.filter(resource_id=row.id).exists():
-        raise ValueError("resource_has_grants")
     await row.delete()
     return True
 
 
-async def set_group_resources(
-    team_id: str,
-    group_id: str,
-    resource_type: str,
-    resource_ids: list[str],
-    *,
-    created_by: str | None,
-) -> list[dict]:
-    if resource_type not in RESOURCE_TYPES:
-        raise ValueError("unsupported_resource_type")
-    team_uuid = uuid.UUID(team_id)
-    group_uuid = _uuid(group_id)
-    if group_uuid is None or await TeamGroup.get_or_none(
-        id=group_uuid, team_id=team_uuid, is_deleted=False
-    ) is None:
-        raise ValueError("group_not_found")
-
-    requested = {_uuid(value) for value in resource_ids}
-    requested.discard(None)
-    rows = await ResourceReference.filter(
-        id__in=list(requested), team_id=team_uuid, resource_type=resource_type, status="active"
-    ) if requested else []
-    found = {row.id for row in rows}
-    if found != requested:
-        raise ValueError("resource_not_referenced")
-
-    type_ids = await _type_ids(team_uuid, resource_type)
-    if type_ids:
-        await ResourceGrant.filter(
-            team_id=team_uuid, group_id=group_uuid, resource_id__in=type_ids
-        ).delete()
-    actor = _uuid(created_by)
-    for row in rows:
-        await ResourceGrant.create(
-            id=uuid.uuid4(), team_id=team_uuid, group_id=group_uuid,
-            resource_id=row.id, created_by=actor,
-        )
-    return await list_group_resources(team_id, group_id, resource_type)
-
-
-async def _type_ids(team_id: uuid.UUID, resource_type: str) -> list[uuid.UUID]:
-    rows = await ResourceReference.filter(team_id=team_id, resource_type=resource_type).only("id")
-    return [row.id for row in rows]
-
-
-async def list_group_resources(team_id: str, group_id: str, resource_type: str | None = None) -> list[dict]:
-    team_uuid = uuid.UUID(team_id)
-    group_uuid = _uuid(group_id)
-    if group_uuid is None or await TeamGroup.get_or_none(
-        id=group_uuid, team_id=team_uuid, is_deleted=False
-    ) is None:
-        raise ValueError("group_not_found")
-    grants = await ResourceGrant.filter(team_id=team_uuid, group_id=group_uuid)
-    ids = [grant.resource_id for grant in grants]
-    query = ResourceReference.filter(id__in=ids, team_id=team_uuid, status="active")
-    if resource_type:
-        query = query.filter(resource_type=resource_type)
-    return [_reference_dict(row, [str(group_uuid)]) for row in await query.order_by("name")]
+# ── 分组资源授权（set_group_resources / list_group_resources / _type_ids）──
+# 已于 2026-11 权限收敛批次删除：旧表 mc_resource_references 随分组一起退役，
+# 新表按 resource_references.user_id 判定归属。
 
 
 async def visible_references(user_id: str, team_id: str, resource_type: str) -> list[dict]:
-    """Return references granted to any active group containing the user.
+    """旧表（``mc_resource_references``）的可见引用。
 
-    Team administrators may use every referenced resource in their team.  This
-    avoids locking an administrator out when a newly created team has no groups,
-    while normal users remain grant-bound.
+    2026-11 权限收敛后：旧表没有 ``user_id`` 归属列，一律视为团队共享
+    （全员可见）；平台管理员本来就看全部，无需特判。分组授权已退役。
     """
-    from .models import TeamMember
-
-    team_uuid = uuid.UUID(team_id)
-    user_uuid = uuid.UUID(user_id)
-    member = await TeamMember.get_or_none(team_id=team_uuid, user_id=user_uuid)
-    if member and member.role == "admin":
-        return await list_references(team_id, resource_type)
-    memberships = await TeamGroupMember.filter(user_id=user_uuid)
-    group_ids = [row.group_id for row in memberships]
-    if not group_ids:
-        return []
-    grants = await ResourceGrant.filter(team_id=team_uuid, group_id__in=group_ids)
-    ids = [grant.resource_id for grant in grants]
-    rows = await ResourceReference.filter(
-        id__in=ids, team_id=team_uuid, resource_type=resource_type, status="active"
-    ).distinct().order_by("name")
-    return [_reference_dict(row) for row in rows]
+    return await list_references(team_id, resource_type)
 
 
 def should_skip_mirror(manifest: dict) -> bool:
@@ -214,11 +134,18 @@ def should_skip_mirror(manifest: dict) -> bool:
 
 
 async def _team_is_admin(user_id: str, team_id: str) -> bool:
-    """团队管理员判定（新表 resolve 的可见性入口用）。"""
-    from .models import TeamMember
+    """平台管理员判定（资源可见性入口用）。
 
-    member = await TeamMember.get_or_none(team_id=_uuid(team_id), user_id=_uuid(user_id))
-    return bool(member and member.role == "admin")
+    2026-11：``TeamMember.role`` 镜像退役，唯一权威是 ``User.role``。
+    ``team_id`` 参数保留是为了不改所有调用点签名。
+    """
+    from .models import User
+
+    uid = _uuid(user_id)
+    if uid is None:
+        return False
+    user = await User.get_or_none(id=uid)
+    return bool(user is not None and not user.is_deleted and user.role == "admin")
 
 
 async def resolve_reference_specs(

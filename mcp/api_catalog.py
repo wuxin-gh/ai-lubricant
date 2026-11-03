@@ -15,7 +15,7 @@ from fastapi import APIRouter, HTTPException, Header, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from agent.mcp_client import MCPManager, MCPServerConfig
+from agent_service_v2.mcp_client import MCPManager, MCPServerConfig
 from mcp.configuration import (
     ConfigurationConflict, ConfigurationError, ResourceContext, configuration_contract,
     get_resource_adapter, validate_resource_value,

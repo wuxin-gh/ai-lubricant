@@ -35,6 +35,7 @@ D1 把节点控制面并入主进程后，节点安装/升级的下载源统一�
 from __future__ import annotations
 
 import asyncio
+import datetime
 import hashlib
 import os
 import random
@@ -65,7 +66,21 @@ _PRUNE_GRACE_SECONDS = 24 * 3600
 
 
 def _dist_root() -> Path:
-    """本地缓存根目录（``nodes/dist``）。与 binaries._default_candidates 一致。"""
+    """本地缓存根目录——与 node_server.binaries 的 serve 目录**同源**。
+
+    优先 ``AGENT_COMPOSE_NODE_BIN_DIR``（打包部署会把它指到自己的数据目录），
+    未配置时退回仓库默认 ``nodes/dist``。自动下载器往 ``<root>/<version>/`` 写，
+    serve 侧（resolve_node_bin_dir → 最新版本子目录）从同一个根读：下载到哪、
+    serve 就从哪找，不会出现「下到 A、serve 找 B」的 404。
+    """
+    try:
+        from node_server.config import settings  # noqa: PLC0415
+
+        configured = (getattr(settings, "agent_compose_node_bin_dir", "") or "").strip()
+        if configured:
+            return Path(configured).expanduser()
+    except Exception:  # noqa: BLE001 - 配置不可用时退默认，绝不挡下载
+        pass
     return Path(__file__).resolve().parent.parent / "nodes" / "dist"
 
 
@@ -92,13 +107,15 @@ def cache_ready(version: str) -> bool:
     return (_version_dir(_dist_root(), version) / _DONE_MARKER).is_file()
 
 
-def download_status() -> dict:
+async def download_status() -> dict:
     """给管理端/前端看的缓存状态快照。
 
     ``ok``：有任意已缓存版本；``versions``：已缓存版本列表；``latest``：市场最新
     版本（来自 catalog 快照）；``latest_cached``：最新版本是否已缓存。当
     ``ok`` 为 False 时，前端应提示管理员「服务器尚未缓存节点包，请在资源管理里
     配置市场拉取代理，让服务器自动下载」——而不是让节点直连 GitHub 干等。
+
+    ``cached_at`` 是各版本的缓存完成时间（目录 mtime），供界面显示「何时缓存的」。
     """
     versions = cached_versions()
     latest = ""
@@ -114,12 +131,65 @@ def download_status() -> dict:
         latest = str((snap or {}).get("version") or "")
     except Exception:  # noqa: BLE001
         latest = ""
+    root = _dist_root()
+    cached_at: dict[str, str] = {}
+    for v in versions:
+        try:
+            ts = (_version_dir(root, v) / _DONE_MARKER).stat().st_mtime
+            cached_at[v] = datetime.datetime.fromtimestamp(ts).isoformat(timespec="seconds")
+        except OSError:
+            pass
     return {
         "ok": bool(versions),
         "versions": versions,
         "latest": latest,
         "latest_cached": bool(latest) and latest in versions,
+        "cached_at": cached_at,
     }
+
+
+# 管理员手动触发的缓存任务（同一时刻只允许一个，避免并发重复下载）。
+_manual_task: asyncio.Task | None = None
+_manual_state: dict[str, Any] = {"running": False, "version": "", "result": None}
+
+
+def manual_cache_state() -> dict:
+    """当前手动缓存任务的状态（供前端轮询）。"""
+    return dict(_manual_state)
+
+
+async def trigger_manual_cache() -> dict:
+    """管理员点击「立即缓存」：把 catalog 最新版本**强制重下**到本地。
+
+    与自动循环共用同一个 ``NodeReleaseDownloader`` 逻辑，但**独立实例**，避免
+    打断自动循环的退避/目标状态。``force=True``：忽略「已完整就跳过」的短路，
+    整组重新下载、逐个校验 sha256、原子覆盖——这样手动点一下就真的会把磁盘
+    版本刷成市场当前资产内容。已在运行则直接返回当前状态（幂等）。
+    """
+    global _manual_task
+    if _manual_task is not None and not _manual_task.done():
+        return {"started": False, "running": True, "version": _manual_state.get("version", "")}
+
+    async def _run() -> None:
+        _manual_state.update({"running": True, "version": "", "result": None})
+        try:
+            dl = NodeReleaseDownloader()
+            result = await dl.run_once(force=True)
+            _manual_state.update({
+                "running": False,
+                "version": str(result.get("version") or ""),
+                "result": result,
+            })
+            logger.info("[node-release-sync] manual cache finished: {}", result)
+        except Exception as exc:  # noqa: BLE001
+            _manual_state.update({
+                "running": False,
+                "result": {"action": "failed", "error": str(exc)},
+            })
+            logger.warning("[node-release-sync] manual cache failed: {}", exc)
+
+    _manual_task = asyncio.create_task(_run(), name="node-release-manual-cache")
+    return {"started": True, "running": True}
 
 
 def _existing_versions(root: Path) -> list[str]:
@@ -220,12 +290,18 @@ class NodeReleaseDownloader:
             raise RuntimeError(f"sha256 mismatch for {dest.name}: {actual} != {expected_sha}")
         part.replace(dest)
 
-    async def download_version(self, version: str, assets: list[dict]) -> Path:
+    async def download_version(self, version: str, assets: list[dict], *, force: bool = False) -> Path:
         """下载一个版本的全部资产到 ``nodes/dist/<version>/``。
 
         整组成功才打 ``.sync-done`` 完成标记并返回；任一文件失败抛异常（调用方
         负责退避）。已存在且大小>0 的产物跳过、只补缺的部分（幂等重试——每个
         文件都是 .part 原子改名落盘，所以存在的文件必然是完整的）。
+
+        ``force=True``（管理员手动点「立即缓存」）时**不跳过已存在文件**：整组
+        重新下载、逐个校验 sha256、原子覆盖。这样管理员点一下就真的会把磁盘上的
+        版本刷成市场当前的资产内容，而不是看到「已是最新」却什么都没变——手动
+        触发的语义就是「我现在要它落地」。旧文件在全部新文件落盘前保留，下载
+        失败时删掉 .sync-done 标记，让下一轮重试。
         """
         root = _dist_root()
         out_dir = _version_dir(root, version)
@@ -237,15 +313,21 @@ class NodeReleaseDownloader:
             proxy_config_id = (mp_config.settings.proxy_id or "") or None
         except Exception:  # noqa: BLE001
             proxy_config_id = None
+        if force:
+            # 先摘完成标记：万一组内某个文件下载失败，这个版本不会被误判「完整」。
+            (out_dir / _DONE_MARKER).unlink(missing_ok=True)
         for asset in assets:
             url = str(asset.get("download_url") or "").strip()
             if not url:
                 continue
             name = _asset_filename(asset)
             dest = out_dir / name
-            if dest.is_file() and dest.stat().st_size > 0:
-                continue  # 幂等：上次已下完的跳过
-            logger.info("[node-release-sync] downloading {} -> {}", url, dest.name)
+            if not force and dest.is_file() and dest.stat().st_size > 0:
+                continue  # 幂等：上次已下完的跳过（force 时无条件重下并覆盖）
+            logger.info(
+                "[node-release-sync] downloading{} {} -> {}",
+                " (force)" if force else "", url, dest.name,
+            )
             await self._download_one(
                 url=url,
                 dest=dest,
@@ -293,8 +375,11 @@ class NodeReleaseDownloader:
             logger.info("[node-release-sync] pruned old versions {} (keep={})", removed, sorted(keep))
         return removed
 
-    async def run_once(self) -> dict[str, Any]:
+    async def run_once(self, *, force: bool = False) -> dict[str, Any]:
         """跑一轮：发现最新版本 → 判断是否需要下载 → 下载 → 成功后清理。
+
+        ``force=True``（管理员手动点「立即缓存」）跳过「已完整就跳过」的短路，
+        整组强制重下并覆盖——手动触发的语义就是「把磁盘刷成市场当前内容」。
 
         返回 ``{"action": "downloaded"|"up-to-date"|"no-catalog"|"failed", ...}``。
         """
@@ -310,12 +395,13 @@ class NodeReleaseDownloader:
             return {"action": "no-catalog"}
 
         # 「下载中出新版本才切换」：已有目标且 latest 不比它新 → 保持当前目标与
-        # 清单继续重试；只有 catalog 出现更新的版本才改目标。
-        if self.target_version and not _is_newer(latest_version, self.target_version):
+        # 清单继续重试；只有 catalog 出现更新的版本才改目标。force 时目标直接取
+        # 最新（手动触发的意图就是「要市场当前版本」）。
+        if not force and self.target_version and not _is_newer(latest_version, self.target_version):
             version_to_fetch = self.target_version
             assets_to_fetch = self.target_assets or assets
         else:
-            if self.target_version and _is_newer(latest_version, self.target_version):
+            if not force and self.target_version and _is_newer(latest_version, self.target_version):
                 logger.info(
                     "[node-release-sync] newer version {} appeared while targeting {}; switching",
                     latest_version, self.target_version,
@@ -324,15 +410,16 @@ class NodeReleaseDownloader:
             self.target_version = version_to_fetch
             self.target_assets = assets_to_fetch
 
-        # 目标已完整落盘 → 无需下载；目标就是最新版时顺手清理一次。
-        if self._version_complete(version_to_fetch):
+        # 非 force：目标已完整落盘 → 无需下载；目标就是最新版时顺手清理一次。
+        # force 不走这个短路（否则「立即缓存」永远看不到「已就绪」字样以外的动作）。
+        if not force and self._version_complete(version_to_fetch):
             self.failures = 0
             if version_to_fetch == latest_version:
                 await self._prune_async(latest_version)
             return {"action": "up-to-date", "version": version_to_fetch}
 
         try:
-            await self.download_version(version_to_fetch, assets_to_fetch)
+            await self.download_version(version_to_fetch, assets_to_fetch, force=force)
         except Exception as exc:  # noqa: BLE001
             self.failures += 1
             logger.warning(
@@ -342,7 +429,10 @@ class NodeReleaseDownloader:
             return {"action": "failed", "version": version_to_fetch, "error": str(exc)}
         self.failures = 0
         await self._prune_async(latest_version)
-        logger.info("[node-release-sync] downloaded node release {}", version_to_fetch)
+        logger.info(
+            "[node-release-sync] downloaded node release {}{}",
+            version_to_fetch, " (forced overwrite)" if force else "",
+        )
         return {"action": "downloaded", "version": version_to_fetch}
 
     @staticmethod

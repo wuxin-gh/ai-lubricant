@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from agent import file_memory as fm
+from agent_service_v2 import file_memory as fm
 
 
 def test_first_use_creates_private_ga_layout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

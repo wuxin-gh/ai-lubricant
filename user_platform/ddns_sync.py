@@ -781,15 +781,17 @@ async def _emit(
 ) -> None:
     """Fire one DDNS notification. Never raises — emit_notification is best-effort
     (and writes the outbox over the Tortoise connection, so it works in both the
-    main service and the tunnel_server process)."""
+    main service and the tunnel_server process).
+
+    DDNS 是运维资源，事件只走平台桶（owner_type='platform'，运维分组的
+    「系统通知」配置它）；个人收件箱不发。"""
     try:
         from .notify_core import emit_notification
 
         await emit_notification(
             event_type,
             params=params,
-            owner_type="user",
-            owner_id=str(record.user_id),
+            owner_type="platform",
             severity=severity,
             kind="ddns",
             source="ddns",

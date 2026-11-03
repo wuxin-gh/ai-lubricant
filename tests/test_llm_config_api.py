@@ -11,7 +11,7 @@ if _proj not in sys.path:
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-import agent.llm_config_api as lca
+import agent_service_v2.llm_config_api as lca
 
 
 def _make_app(monkeypatch) -> FastAPI:

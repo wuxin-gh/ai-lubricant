@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import pytest
 
-from agent.turn_writer import ConversationTurnWriter, resolve_context_window
+from agent_service_v2.turn_writer import ConversationTurnWriter, resolve_context_window
 
 
 class _FakePool:

@@ -144,10 +144,13 @@ _INDEX_SQL = [
     "CREATE INDEX IF NOT EXISTS idx_wiki_doc_fpoints ON mc_wiki_doc USING GIN (function_points jsonb_path_ops);",
     "CREATE INDEX IF NOT EXISTS idx_wiki_doc_ownership ON mc_wiki_doc (ownership);",
     "CREATE INDEX IF NOT EXISTS idx_wiki_doc_ai_fts ON mc_wiki_doc USING GIN (ai_tsvector);",
-    # chunk：doc 定位 + FTS（现状缺失）。
+    # chunk：doc 定位 + FTS（现状缺失）+ 唯一约束（ON CONFLICT (doc_id, chunk_index)
+    # 的依赖——Tortoise 建表不带它，必须在此幂等补上，否则摄入/迁移报
+    # "no unique or exclusion constraint matching the ON CONFLICT specification"）。
     "CREATE INDEX IF NOT EXISTS idx_wiki_chunk_doc ON mc_wiki_chunk (doc_id);",
     "CREATE INDEX IF NOT EXISTS idx_wiki_chunk_project ON mc_wiki_chunk (project_id);",
     "CREATE INDEX IF NOT EXISTS idx_wiki_chunk_fts ON mc_wiki_chunk USING GIN (tokens);",
+    "CREATE UNIQUE INDEX IF NOT EXISTS ux_wiki_chunk_doc_chunk ON mc_wiki_chunk (doc_id, chunk_index);",
     # 版本快照 / 溯源（同旧表语义）。
     "CREATE INDEX IF NOT EXISTS idx_wiki_doc_version_doc ON mc_wiki_doc_version (doc_id, version DESC);",
     "CREATE INDEX IF NOT EXISTS idx_wiki_review_flag_source ON mc_wiki_review_flag (source_doc_id, state);",
@@ -167,6 +170,18 @@ _BASE_COLUMN_SQL = [
     "ALTER TABLE mc_wiki_doc ADD COLUMN IF NOT EXISTS ai_tsvector tsvector;",
     "ALTER TABLE mc_wiki_chunk ADD COLUMN IF NOT EXISTS tokens tsvector;",
     "ALTER TABLE mc_wiki_chunk ADD COLUMN IF NOT EXISTS hash VARCHAR(64);",
+    # ── AI 数组列补 DB 默认值 ──────────────────────────────────────
+    # 根因：Tortoise ``JSONField(default=list)`` 建出的列是 NOT NULL **但没有
+    # DB 默认值**（default 只在 ORM 层生效），本包的裸 SQL INSERT 又刻意不列这些
+    # 可选列 → 漏列即 NULL 违约（"null value in column tags ... violates
+    # not-null"）。给列补上 ``DEFAULT '[]'::jsonb`` 后，任何漏列 INSERT 都自动填
+    # 空数组，从根上杜绝（不靠每条 INSERT 记得写全）。幂等、每次 boot 跑。
+    "ALTER TABLE mc_wiki_doc ALTER COLUMN tags SET DEFAULT '[]'::jsonb;",
+    "ALTER TABLE mc_wiki_doc ALTER COLUMN keywords SET DEFAULT '[]'::jsonb;",
+    "ALTER TABLE mc_wiki_doc ALTER COLUMN function_points SET DEFAULT '[]'::jsonb;",
+    "ALTER TABLE mc_wiki_doc_version ALTER COLUMN tags SET DEFAULT '[]'::jsonb;",
+    "ALTER TABLE mc_wiki_doc_version ALTER COLUMN keywords SET DEFAULT '[]'::jsonb;",
+    "ALTER TABLE mc_wiki_doc_version ALTER COLUMN function_points SET DEFAULT '[]'::jsonb;",
 ]
 
 #: 向量列补建（**依赖 pgvector**）：halfvec 列。缺扩展时跳过。

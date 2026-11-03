@@ -24,7 +24,7 @@ import mcp_runtime.configuration as runtime_config
 import mcp_plugin_store
 from fastapi import HTTPException
 
-from agent import cdp_chat_service, scene_context
+from agent_service_v2 import cdp_chat_service, scene_context
 
 
 class FakeClient:
@@ -113,6 +113,54 @@ def test_all_tab_targeted_tools_use_canonical_resolver(monkeypatch):
     for tool in ("browser_focus_tab", "browser_batch", "browser_network_start", "browser_network_get", "browser_network_stop", "browser_screenshot"):
         body = source.split(f"async def {tool}", 1)[1].split("\n@mcp.tool()", 1)[0]
         assert "_extension_command(" in body or "_resolve_tab(" in body
+
+
+def test_open_tab_works_with_zero_pages():
+    """零 page 时 browser_open_tab 仍能开 tab：走 client 直投，不走 page 中继。
+
+    「我有没有 tab」与「我能不能开 tab」无关——chrome.tabs.create 是浏览器级命令，
+    扩展收到就执行，不需要来源 tab。此前 _ensure_sessions 要求 page 数>0，导致 tab
+    全关光 / 扩展刚连上时 open_tab 秒死 ``No browser tabs connected.``，模型据此
+    学成「这环境开不了新 tab」。这里锁定解耦后的行为。
+    """
+    driver = TMWebDriver(clients=[client_row()], external_ws=True)
+    client = FakeClient()
+    driver.bind_client(client, driver.authenticate_client("secret"))
+    # 关键：连上但零 page（不发 tabs_update）。
+    assert driver.get_all_sessions(token="7") == []
+
+    async def _run():
+        import mcp_builtin.cdp_bridge.server as srv
+        orig = srv.get_driver
+        srv.get_driver = lambda: driver
+        tok = srv.current_token.set("7")
+        try:
+            # 扩展侧应答：模拟 background.js 收到 {id, code:{cmd:tabs,method:create}}。
+            async def responder():
+                for _ in range(200):
+                    if client.sent:
+                        frame = client.sent[-1]
+                        driver.ingest_message(json.dumps({
+                            "type": "result", "id": frame["id"],
+                            "result": {"id": 555, "url": "https://example.com", "title": ""},
+                        }), client)
+                        return
+                    await asyncio.sleep(0.01)
+            task = asyncio.create_task(responder())
+            out = json.loads(await srv.browser_open_tab("https://example.com"))
+            await task
+            return out
+        finally:
+            srv.current_token.reset(tok)
+            srv.get_driver = orig
+
+    out = asyncio.run(_run())
+    assert out["status"] == "success"
+    assert out["tab"]["id"] == 555
+    # 确实发的是浏览器级 create 命令，且没有塞 tabId。
+    sent = client.sent[-1]["code"]
+    assert sent["cmd"] == "tabs" and sent["method"] == "create"
+    assert sent.get("tabId") is None
 
 
 def test_resolve_session_implicit_falls_back_when_default_is_dead():
@@ -1003,7 +1051,7 @@ def test_retry_resumes_instead_of_replaying():
     """
     import inspect
 
-    from agent import turn_writer
+    from agent_service_v2 import turn_writer
 
     src = inspect.getsource(cdp_chat_service)
     writer_src = inspect.getsource(turn_writer)

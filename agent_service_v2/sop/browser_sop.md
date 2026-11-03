@@ -95,7 +95,9 @@ current tab, which would pollute the user's open page session (history, scroll,
 form state) and risk losing their context.
 
 `open_tab(url, new_window=False, active=True)` opens a fresh tab (or window) through
-the extension's native `chrome.tabs.create`.
+the extension's native `chrome.tabs.create`. It is a browser-level command and does
+not need any existing tab — it works even when the browser currently has zero tabs
+open, so never assume "there is no tab, so I can't open one".
 
 - A newly opened tab needs a moment to load and register as a session; its id may not
   appear in `web(operation="tabs")` immediately — wait briefly, then re-list.

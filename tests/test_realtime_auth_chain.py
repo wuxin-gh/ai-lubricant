@@ -90,7 +90,7 @@ def _install_stubs(
         monkeypatch.delenv("AGENT_INTERNAL_TOKEN", raising=False)
 
     # ── agent.api._is_valid_admin ──
-    from agent import api as agent_api
+    from agent_service_v2 import api as agent_api
 
     async def fake_admin_valid(_authorization: str | None) -> bool:
         return admin_token_valid
@@ -105,7 +105,7 @@ def _install_stubs(
 
 @pytest.mark.asyncio
 async def test_cookie_有效_用户active_带_role(monkeypatch):
-    from agent.realtime import resolve_principal
+    from agent_service_v2.realtime import resolve_principal
 
     user = types.SimpleNamespace(role="individual", is_deleted=False, is_blocked=False, status="active")
     session = types.SimpleNamespace(uid="u-42", cookie="ck", payload={})
@@ -118,7 +118,7 @@ async def test_cookie_有效_用户active_带_role(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_cookie_有效_但用户已删_fail_closed(monkeypatch):
-    from agent.realtime import resolve_principal
+    from agent_service_v2.realtime import resolve_principal
 
     user = types.SimpleNamespace(role="individual", is_deleted=True, is_blocked=False, status="active")
     session = types.SimpleNamespace(uid="u-42", cookie="ck", payload={})
@@ -130,7 +130,7 @@ async def test_cookie_有效_但用户已删_fail_closed(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_cookie_有效_但用户被封_fail_closed(monkeypatch):
-    from agent.realtime import resolve_principal
+    from agent_service_v2.realtime import resolve_principal
 
     user = types.SimpleNamespace(role="individual", is_deleted=False, is_blocked=True, status="active")
     session = types.SimpleNamespace(uid="u-42", cookie="ck", payload={})
@@ -142,7 +142,7 @@ async def test_cookie_有效_但用户被封_fail_closed(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_cookie_有效_但用户停用_fail_closed(monkeypatch):
-    from agent.realtime import resolve_principal
+    from agent_service_v2.realtime import resolve_principal
 
     user = types.SimpleNamespace(role="individual", is_deleted=False, is_blocked=False, status="banned")
     session = types.SimpleNamespace(uid="u-42", cookie="ck", payload={})
@@ -154,7 +154,7 @@ async def test_cookie_有效_但用户停用_fail_closed(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_admin用户_role透传_任务频道走特权(monkeypatch):
-    from agent.realtime import authorize, resolve_principal
+    from agent_service_v2.realtime import authorize, resolve_principal
 
     user = types.SimpleNamespace(role="admin", is_deleted=False, is_blocked=False, status="active")
     session = types.SimpleNamespace(uid="u-admin", cookie="ck", payload={})
@@ -186,7 +186,7 @@ async def test_admin用户_role透传_任务频道走特权(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_cdp_client_id_加_内部token_解析_owner(monkeypatch):
-    from agent.realtime import resolve_principal
+    from agent_service_v2.realtime import resolve_principal
 
     user = types.SimpleNamespace(role="individual", is_deleted=False, is_blocked=False, status="active")
     captured = _install_stubs(
@@ -204,7 +204,7 @@ async def test_cdp_client_id_加_内部token_解析_owner(monkeypatch):
 async def test_cdp_token_错_直接_None_不落cookie分支(monkeypatch):
     """CDP 分支 token 错必须 return None：不能继续试 cookie（否则 client_id 参数
     会把别的身份通道当兜底）。"""
-    from agent.realtime import resolve_principal
+    from agent_service_v2.realtime import resolve_principal
 
     user = types.SimpleNamespace(role="individual", is_deleted=False, is_blocked=False, status="active")
     session = types.SimpleNamespace(uid="u-42", cookie="ck", payload={})
@@ -219,7 +219,7 @@ async def test_cdp_token_错_直接_None_不落cookie分支(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_内部token_无client_id_是_service身份(monkeypatch):
-    from agent.realtime import resolve_principal
+    from agent_service_v2.realtime import resolve_principal
 
     _install_stubs(monkeypatch, session_data=None, user_row=None, internal_token="sekret")
     ws = _FakeWS(headers={"x-internal-token": "sekret"})
@@ -229,7 +229,7 @@ async def test_内部token_无client_id_是_service身份(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_内部token_未配置环境变量_拒绝(monkeypatch):
-    from agent.realtime import resolve_principal
+    from agent_service_v2.realtime import resolve_principal
 
     _install_stubs(monkeypatch, session_data=None, user_row=None, internal_token=None)
     ws = _FakeWS(headers={"x-internal-token": "sekret"})
@@ -238,7 +238,7 @@ async def test_内部token_未配置环境变量_拒绝(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_管理员Bearer_全量身份(monkeypatch):
-    from agent.realtime import resolve_principal
+    from agent_service_v2.realtime import resolve_principal
 
     _install_stubs(monkeypatch, session_data=None, user_row=None, admin_token_valid=True)
     ws = _FakeWS(headers={"authorization": "Bearer whatever"})
@@ -248,7 +248,7 @@ async def test_管理员Bearer_全量身份(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_管理员Bearer_无效_回落None(monkeypatch):
-    from agent.realtime import resolve_principal
+    from agent_service_v2.realtime import resolve_principal
 
     _install_stubs(monkeypatch, session_data=None, user_row=None, admin_token_valid=False)
     ws = _FakeWS(headers={"authorization": "Bearer whatever"})
@@ -257,7 +257,7 @@ async def test_管理员Bearer_无效_回落None(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_什么都没有_None(monkeypatch):
-    from agent.realtime import resolve_principal
+    from agent_service_v2.realtime import resolve_principal
 
     _install_stubs(monkeypatch, session_data=None, user_row=None)
     assert await resolve_principal(_FakeWS()) is None
@@ -274,7 +274,7 @@ async def test_什么都没有_None(monkeypatch):
 async def test_conversation_hub_publish_转发到_realtime_subscriber():
     import asyncio
 
-    from agent import conversation_hub, realtime
+    from agent_service_v2 import conversation_hub, realtime
 
     realtime.reset()
     conversation_hub.reset()
@@ -303,7 +303,7 @@ async def test_conversation_hub_publish_转发到_realtime_subscriber():
 async def test_conversation_hub_seq_在_realtime_侧单调递增():
     import asyncio
 
-    from agent import conversation_hub, realtime
+    from agent_service_v2 import conversation_hub, realtime
 
     realtime.reset()
     conversation_hub.reset()
@@ -322,7 +322,7 @@ async def test_conversation_hub_seq_在_realtime_侧单调递增():
 async def test_无人订阅_realtime_时转发不报错():
     """SSE 有人看、WS 没人连 —— 转发仍要静默成功（转发是 publish 的第一句，
     不能因为没人听就抛，否则会打断 agent 主循环）。"""
-    from agent import conversation_hub, realtime
+    from agent_service_v2 import conversation_hub, realtime
 
     realtime.reset()
     conversation_hub.reset()

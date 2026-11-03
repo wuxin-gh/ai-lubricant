@@ -28,7 +28,7 @@ from fastapi import HTTPException
 
 from providers.code_loader import load_code_provider_class, invalidate_cache
 
-_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "autoclaw.py"
+_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "channels" / "autoclaw.py"
 
 if not _SPEC_PATH.exists():
     pytest.skip("specs/autoclaw.py 不存在（使用者自持）", allow_module_level=True)
@@ -41,6 +41,20 @@ def channel_cls():
     cls = load_code_provider_class("autoclaw-test", _SOURCE)
     yield cls
     invalidate_cache("autoclaw-test")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_refresh_state():
+    """单飞的进程内状态按用例隔离（表在 providers.singleflight 模块级存活）。
+
+    用例共用同名账号（username="test"），上一条用例若还挂在飞（理论上不会——每个
+    _run 都跑完整轮）会串；清一下保确定性。注意这只管 **token 刷新单飞**；沙箱
+    ensure/wake 的 _SANDBOX_LOCKS / _WAKE_AT 是另一套（那是沙箱资源锁，不是 token 锁）。
+    """
+    from providers import singleflight as _sf
+    _sf._INFLIGHT.clear()
+    yield
+    _sf._INFLIGHT.clear()
 
 
 def _make_provider(channel_cls, *, password: str = "", **extra):
@@ -2295,3 +2309,183 @@ def test_loopback_sms_accepts_bare_code(channel_cls):
         p, {}, {"login": "sms", "phone": "13800001234"}, "654321"))
     assert outcome["status"] == "authorized"
     assert seen == {"phone": "13800001234", "code": "654321"}
+
+
+# ==================== 刷新单飞（2026-11-02 迁移）====================
+# AutoClaw 的 /userapi/v1/refresh 轮换 access_token；体检 init_auth / 聊天链路
+# _ensure_access_token / 定时 refresh_auth / 手动「刷新授权」四路并发时，旧实现各打
+# 各的 refresh：后到的拿同一把旧票可能踩掉先到者的会话（明确的烧号形态）。
+# 回归锁：N 个协程同时抢刷新 → 上游只被打一次，所有实例都拿到同一份轮换后的新票。
+
+
+def _singleflight_provider(channel_cls, counter, payload, *, username="acct-A"):
+    """带假 persist_account_fields 的池外实例（单飞测试用；username 同值才会撞同一单飞 key）。
+
+    _userapi_json 是模块级函数（work 按 globals 查名），由调用方 patch 模块全局替换。
+    """
+    p = channel_cls(username=username, password="Bearer at-old", _api_key="",
+                    refresh_token="rt-shared", expires_at="0")   # 临期 → 都想刷
+    state = {"persisted": []}
+
+    async def fake_persist(fields):
+        state["persisted"].append(dict(fields))
+        return True
+
+    p.persist_account_fields = fake_persist
+    p._persist_log = state["persisted"]
+    return p
+
+
+def _make_slow_userapi_json(counter, payload):
+    """共享的假上游（模块级 _userapi_json 替身）：真挂起点 ×2。
+
+    不 sleep 两路协程一路跑完、根本不会交错，测不出竞态（假绿）。
+    """
+    async def _impl(_p, method, path, *, json_body=None, params=None):
+        assert path.endswith("/userapi/v1/refresh"), path
+        counter["n"] += 1
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        return dict(payload)
+    return _impl
+
+
+def test_concurrent_refresh_hits_upstream_once(channel_cls):
+    """同一账号并发刷新 → /userapi/v1/refresh 只被打一次，两个实例都拿到同一份新票。"""
+    counter = {"n": 0}
+    payload = {"access_token": "Bearer at-new", "refresh_token": "rt-rotated"}
+    p1 = _singleflight_provider(channel_cls, counter, payload)
+    p2 = _singleflight_provider(channel_cls, counter, payload)
+    g = channel_cls._spec_hooks["refresh_token"].__globals__
+    saved = g["_userapi_json"]
+    g["_userapi_json"] = _make_slow_userapi_json(counter, payload)
+    try:
+        async def both():
+            return await asyncio.gather(g["_refresh_and_persist"](p1, persist=True),
+                                        g["_refresh_and_persist"](p2, persist=True))
+        _run(both())
+    finally:
+        g["_userapi_json"] = saved
+
+    assert counter["n"] == 1, f"并发刷新竟打了 {counter['n']} 次上游（互相踩踏的烧号形态）"
+    # 两边实例都被写回同一份新凭据（轮换后的 access/refresh_token 必须两侧一致）
+    assert p1.password == p2.password == "Bearer at-new"
+    assert p1.refresh_token == p2.refresh_token == "rt-rotated"
+    # 两个 persist=True 的调用方各自窄写（窄写幂等）
+    assert p1._persist_log and p2._persist_log
+    assert p1._persist_log[-1]["refresh_token"] == p2._persist_log[-1]["refresh_token"] == "rt-rotated"
+
+
+def test_waiter_persists_even_when_leader_does_not(channel_cls):
+    """leader=persist=False（refresh_token 任务/admin 路径）+ 等待方=persist=True（运行时自愈）：
+    等待方必须自己窄写轮换结果——leader 可能是 persist=False 的路径，等待方不落就丢轮换。"""
+    counter = {"n": 0}
+    release = asyncio.Event()
+    payload = {"access_token": "Bearer at-new", "refresh_token": "rt-rotated"}
+
+    async def held_userapi_json(_p, method, path, *, json_body=None, params=None):
+        counter["n"] += 1
+        await release.wait()          # leader 卡在上游里，直到测试放行
+        return dict(payload)
+
+    g = channel_cls._spec_hooks["refresh_token"].__globals__
+    saved = g["_userapi_json"]
+    g["_userapi_json"] = held_userapi_json
+    try:
+        async def scenario():
+            leader = _singleflight_provider(channel_cls, counter, payload)   # persist=False 方
+            waiter = _singleflight_provider(channel_cls, counter, payload)   # 运行时自愈方
+            task1 = asyncio.create_task(g["_refresh_and_persist"](leader, persist=False,
+                                                                  refresh_token="rt-shared"))
+            await asyncio.sleep(0)    # leader 进 work，卡在 release
+            assert counter["n"] == 1, "leader 应已开始打上游"
+            task2 = asyncio.create_task(g["_refresh_and_persist"](waiter, persist=True,
+                                                                  refresh_token="rt-shared"))
+            await asyncio.sleep(0)    # 等待方应挂在同一个 Future 上，不另起一飞
+            assert counter["n"] == 1, "等待方不得重打上游"
+            release.set()
+            await asyncio.gather(task1, task2)
+            return leader, waiter
+        leader, waiter = _run(scenario())
+    finally:
+        g["_userapi_json"] = saved
+
+    assert counter["n"] == 1, "并发只该打一次上游"
+    assert leader._persist_log == [], "persist=False 的 leader 不落库（admin 窄写返回值）"
+    assert waiter._persist_log and waiter._persist_log[-1].get("refresh_token") == "rt-rotated", \
+        "persist=True 的等待方必须自己窄写轮换结果"
+
+
+def test_stale_account_snapshot_never_used_for_refresh(channel_cls):
+    """work 内 refresh_token 实例优先：调用方传的快照值只兜底。
+
+    admin 的 account 是**动作前**旧快照，并发下里面的 refresh_token 可能已被轮换作废；
+    work 若读快照就是「第二次烧号」的直接来源。"""
+    counter = {"n": 0}
+    used: list = []
+
+    async def recording_userapi_json(_p, method, path, *, json_body=None, params=None):
+        used.append((json_body or {}).get("refresh_token"))
+        return {"access_token": "Bearer at-new", "refresh_token": "rt-rotated"}
+
+    g = channel_cls._spec_hooks["refresh_token"].__globals__
+    saved = g["_userapi_json"]
+    g["_userapi_json"] = recording_userapi_json
+    try:
+        p = channel_cls(username="acct-A", password="Bearer at-old", _api_key="",
+                        refresh_token="rt-LIVE", expires_at="0")
+
+        async def fake_persist(fields):
+            return True
+        p.persist_account_fields = fake_persist
+        # 单飞入口直接带一个「已作废」的快照值：实例里是 rt-LIVE，必须优先用实例值
+        _run(g["_refresh_and_persist"](p, persist=False,
+                                       refresh_token="rt-STALE-ALREADY-BURNED"))
+    finally:
+        g["_userapi_json"] = saved
+
+    assert used == ["rt-LIVE"], f"用了调用方快照里的旧 token（已被轮换作废）: {used}"
+
+
+def test_refresh_token_hook_is_pure_and_split(channel_cls):
+    """拆分契约：refresh_token 只换票，绝不碰积分/沙箱/签到；refresh_auth 保持复合。"""
+    p = _ready_provider(channel_cls)
+    counter = {"points": 0, "sandbox": 0, "checkin": 0, "refresh": 0}
+
+    async def fake_userapi_json(_p, method, path, *, json_body=None, params=None):
+        if path.endswith("/userapi/v1/refresh"):
+            counter["refresh"] += 1
+            return {"access_token": "Bearer at-new", "refresh_token": "rt-2"}
+        if path.endswith("/agent-assetmgr/api/v2/wallets"):
+            counter["points"] += 1
+            return {"total_balance": 1}
+        raise AssertionError(f"unexpected path {path}")
+
+    async def fake_ensure_sandbox(pp):
+        counter["sandbox"] += 1
+        return "sb2", "https://gw/autoclaw-cloud/proxy/sb2"
+
+    async def fake_checkin_fields(pp):
+        counter["checkin"] += 1
+        return {"last_checkin": "已签到 +400"}
+
+    g = channel_cls._spec_hooks["refresh_token"].__globals__
+    saved = {name: g.get(name) for name in
+             ("_userapi_json", "_ensure_sandbox", "_checkin_fields", "_today_checkin_done")}
+    g["_userapi_json"] = fake_userapi_json
+    g["_ensure_sandbox"] = fake_ensure_sandbox
+    g["_checkin_fields"] = fake_checkin_fields
+    g["_today_checkin_done"] = lambda pp: False
+    try:
+        fields = _run(channel_cls.refresh_account_token(p, {"password": "Bearer at-old"}, None))
+    finally:
+        for name, fn in saved.items():
+            g[name] = fn
+
+    assert counter == {"points": 0, "sandbox": 0, "checkin": 0, "refresh": 1}, \
+        "纯 token 刷新不得带积分/沙箱/签到"
+    assert fields["password"] == "Bearer at-new"
+    assert fields["refresh_token"] == "rt-2"
+    assert "last_checkin" not in fields and "quota_text" not in fields
+    # 类面：refresh_token 钩子已收集（后端 refresh_account_token 适配器走它）
+    assert "refresh_token" in channel_cls._spec_hooks

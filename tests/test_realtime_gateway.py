@@ -18,7 +18,7 @@ import asyncio
 
 import pytest
 
-from agent import realtime
+from agent_service_v2 import realtime
 
 
 @pytest.fixture(autouse=True)
@@ -118,7 +118,7 @@ async def test_快消费者一个不丢():
 
 @pytest.mark.asyncio
 async def test_authorize_agent_走归属校验(monkeypatch):
-    from agent import conversation_store
+    from agent_service_v2 import conversation_store
 
     async def owned_by_none(user_id, conv_id):
         return {"id": conv_id} if conv_id == "mine" else None
@@ -195,7 +195,7 @@ async def test_authorize_cdp_只认自己那个_client(monkeypatch):
 @pytest.mark.asyncio
 async def test_dispatch_agent_send_转发到_send_message(monkeypatch):
     """回归：原来调不存在的 agent_api.start_turn。"""
-    from agent import api as agent_api
+    from agent_service_v2 import api as agent_api
 
     seen: dict = {}
 
@@ -229,7 +229,7 @@ async def test_dispatch_agent_HTTPException_原样透传_status(monkeypatch):
     """409（本轮在跑）不能变成 500：客户端要按 code 判是否等 done 再发。"""
     from fastapi import HTTPException
 
-    from agent import api as agent_api
+    from agent_service_v2 import api as agent_api
 
     async def busy(conv_id, request, caller):
         raise HTTPException(status_code=409, detail="a task is already running for this conversation")
@@ -244,7 +244,7 @@ async def test_dispatch_agent_HTTPException_原样透传_status(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_dispatch_agent_retry_与_abort_转发(monkeypatch):
-    from agent import api as agent_api
+    from agent_service_v2 import api as agent_api
 
     seen: dict = {}
 

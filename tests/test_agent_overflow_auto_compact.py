@@ -23,7 +23,7 @@ _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-from agent.agent_loop import BaseHandler, _overflow_error_code, agent_runner_loop
+from agent_service_v2.agent_loop import BaseHandler, _overflow_error_code, agent_runner_loop
 
 
 def _response(content="", tool_calls=None, usage=None, finish_reason=None, reasoning=""):
@@ -112,7 +112,7 @@ def _fat_history(n=40, chunk=4000):
 
 @pytest.mark.asyncio
 async def test_overflow_triggers_compaction_and_resends(monkeypatch):
-    monkeypatch.setattr("agent.agent_loop.asyncio.sleep", AsyncMock(return_value=None))
+    monkeypatch.setattr("agent_service_v2.agent_loop.asyncio.sleep", AsyncMock(return_value=None))
     seen: list[int] = []
     events: list[dict] = []
     state = {"failed_once": False}
@@ -149,7 +149,7 @@ async def test_overflow_triggers_compaction_and_resends(monkeypatch):
 @pytest.mark.asyncio
 async def test_overflow_gives_up_after_budget(monkeypatch):
     """压缩救不了（每次都超限）→ 按 _OVERFLOW_MAX_COMPACTS 预算硬上限 raise，不无限压。"""
-    import agent.agent_loop as al
+    import agent_service_v2.agent_loop as al
     monkeypatch.setattr(al.asyncio, "sleep", AsyncMock(return_value=None))
     seen: list[int] = []
     attempts = {"n": 0}
@@ -202,7 +202,7 @@ async def test_overflow_not_compacted_when_auto_compact_off():
 @pytest.mark.asyncio
 async def test_retry_exhausted_429_is_not_compacted(monkeypatch):
     """429 retry_exhausted 走退避重试，不该被误当超限去压历史。"""
-    import agent.agent_loop as al
+    import agent_service_v2.agent_loop as al
     monkeypatch.setattr(al.asyncio, "sleep", AsyncMock(return_value=None))
     attempts = {"n": 0}
     events: list[dict] = []

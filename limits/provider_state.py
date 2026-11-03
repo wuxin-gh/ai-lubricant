@@ -151,6 +151,11 @@ class ProviderLimitState:
         except Exception:
             pool = None
         if pool is not None:
+            if scope == "account_state":
+                # 规则命中「账号状态」对象：置状态而非冻结，统一走 pool 的写入通道
+                # （条件态/禁用/永久冻结/强制可用的落库与广播都在 pool 内收口）。
+                pool._apply_target_state(username, matched.get("state") or "", freeze_reason)
+                return
             if scope == "channel_model":
                 for client in getattr(pool, "clients", None) or []:
                     pool._freeze_account_model(client.username, model_id, seconds, freeze_reason)
@@ -166,6 +171,10 @@ class ProviderLimitState:
             return
 
         # 池外兜底：仍尊重渠道「失败刷新冻结周期」——已冻结对象不覆盖 TTL。
+        # 账号状态对象的写入（条件态/禁用/永久冻结/强制可用）依赖 pool 的落库与广播通道，
+        # 池外没有这些设施，直写冻结会语义错乱（seconds=0 静默 no-op），故跳过。
+        if scope == "account_state":
+            return
         refresh = True
         try:
             if channel is not None and hasattr(channel, "freeze_refresh_on_failure"):

@@ -12,7 +12,7 @@ _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-from agent.mcp_client import MCPManager  # noqa: E402
+from agent_service_v2.mcp_client import MCPManager  # noqa: E402
 from mcp_sdk import CdpClient  # noqa: E402
 
 

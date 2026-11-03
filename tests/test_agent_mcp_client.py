@@ -16,9 +16,9 @@ _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-from agent.config import AgentConfig
-from agent.mcp_client import MCPManager, resolve_effective_services  # noqa: E402
-from agent.tools import ToolContext, ToolRegistry  # noqa: E402
+from agent_service_v2.config import AgentConfig
+from agent_service_v2.mcp_client import MCPManager, resolve_effective_services  # noqa: E402
+from agent_service_v2.tools import ToolContext, ToolRegistry  # noqa: E402
 import mcp_plugin_store as mps  # noqa: E402
 
 
@@ -195,7 +195,7 @@ async def test_available_mcp_hides_scene_reserved_services(monkeypatch):
     它们只由对应场景的对话临时获权（见 _collect_service_tokens 的 scene 门禁）；
     普通 Agent 能勾上就是越权入口，所以 available-mcp 直接不返回。
     """
-    from agent.api import list_available_mcp
+    from agent_service_v2.api import list_available_mcp
 
     monkeypatch.setattr(mps, "list_services", lambda: _coro([
         _svc("marketplace-status", builtin=True, svc_id=1),
@@ -223,7 +223,7 @@ async def test_ensure_tools_indexes_mcp_capabilities_not_first_class_tools(monke
     工具集固定为 10 个原子工具，MCP 方法通过 capability_call("<service>.<method>")
     调用——否则每绑一个服务就往每轮提示词里加一份 schema，正是 GA 要避免的膨胀。
     """
-    from agent.agent_main import GenericAgent
+    from agent_service_v2.agent_main import GenericAgent
 
     monkeypatch.setattr(mps, "list_services", lambda: _coro([
         _svc("cdp-bridge", builtin=True, svc_id=1, tools_cache=[
@@ -339,7 +339,7 @@ async def test_call_tool_missing_service_prefix_returns_error_toolresult():
 @pytest.mark.asyncio
 async def test_call_tool_sse_failure_returns_error_toolresult(monkeypatch):
     mgr = MCPManager()
-    from agent.mcp_client import MCPConnectionError
+    from agent_service_v2.mcp_client import MCPConnectionError
 
     async def boom(self, service, tool, args):
         raise MCPConnectionError("gateway 503")
@@ -380,7 +380,7 @@ async def test_call_tool_routes_through_in_process_gateway(monkeypatch):
 async def test_gateway_rpc_maps_jsonrpc_error_to_connection_error(monkeypatch):
     """网关返回 JSON-RPC error（如鉴权失败）→ _gateway_rpc 抛 MCPConnectionError。"""
     import mcp_runtime.sse_gateway as gw
-    from agent.mcp_client import MCPConnectionError
+    from agent_service_v2.mcp_client import MCPConnectionError
 
     async def fake_handle_rpc(service_name, payload, token):
         return {"jsonrpc": "2.0", "id": payload["id"],
@@ -395,7 +395,7 @@ async def test_gateway_rpc_maps_jsonrpc_error_to_connection_error(monkeypatch):
 @pytest.mark.asyncio
 async def test_collect_service_tokens_uses_bound_mcp_user_for_all_services(monkeypatch, tmp_path):
     """绑定 mcp_user_id 的 agent 对**所有**开启鉴权的服务固定用该用户 token（前提是已获授权）。"""
-    from agent.agent_main import GenericAgent
+    from agent_service_v2.agent_main import GenericAgent
 
     monkeypatch.setattr(mps, "get_mcp_user", lambda uid, mask_token=True: _coro({
         "id": uid,
@@ -425,7 +425,7 @@ async def test_collect_service_tokens_uses_bound_mcp_user_for_all_services(monke
 @pytest.mark.asyncio
 async def test_collect_service_tokens_skips_service_when_bound_user_unauthorized(monkeypatch, tmp_path):
     """绑定用户 token 不在服务 allowed_tokens 内 → 不任取，跳过该服务（避免跨用户串台）。"""
-    from agent.agent_main import GenericAgent
+    from agent_service_v2.agent_main import GenericAgent
 
     monkeypatch.setattr(mps, "get_mcp_user", lambda uid, mask_token=True: _coro({
         "id": uid,
@@ -456,8 +456,8 @@ async def test_marketplace_token_only_issued_in_marketplace_scene(monkeypatch, t
     普通 Agent 即使服务清单里还挂着 marketplace-status（历史配置遗留），也拿不到
     身份 token——adapter 拿不到可核验的管理员身份，调用必然失败。
     """
-    from agent.agent_main import GenericAgent
-    from agent.scene_context import MARKETPLACE_ADMIN, SceneSpec
+    from agent_service_v2.agent_main import GenericAgent
+    from agent_service_v2.scene_context import MARKETPLACE_ADMIN, SceneSpec
     import builtin_tool_store
 
     issued: list[tuple] = []
@@ -495,7 +495,7 @@ async def test_marketplace_token_only_issued_in_marketplace_scene(monkeypatch, t
 @pytest.mark.asyncio
 async def test_collect_service_tokens_never_falls_back_for_unbound_cdp(monkeypatch, tmp_path):
     """未绑定 MCP 用户时 cdp-bridge 禁止任取授权 token，避免跨用户串台。"""
-    from agent.agent_main import GenericAgent
+    from agent_service_v2.agent_main import GenericAgent
 
     monkeypatch.setattr(mps, "get_service_auth", lambda sid: _coro({
         "auth_enabled": True,
@@ -522,7 +522,7 @@ async def test_collect_service_tokens_ignores_auth_enabled_flag(monkeypatch, tmp
     「请提供 token」。修后 agent 不再看该开关，一律挂 identity token；授权
     与否由网关按 principal param / mcp_service_users 判。
     """
-    from agent.agent_main import GenericAgent
+    from agent_service_v2.agent_main import GenericAgent
     import builtin_tool_store
 
     async def fake_issue_token(kind, target_id, display_token=False, expires_at=None):

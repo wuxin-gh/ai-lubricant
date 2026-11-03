@@ -383,6 +383,35 @@ class TMWebDriver:
         if not result["success"]: raise Exception(result["data"])
         return {"data": result["data"], **({"newTabs": result["newTabs"]} if result.get("newTabs") else {})}
 
+    def send_client_command(self, cmd, timeout=15, token=None):
+        """把**浏览器级**命令直接投到该 client 的 WS 上，不解析、不依赖任何 page。
+
+        ``chrome.tabs.create`` / ``windows.create`` 这类命令是浏览器级的：扩展
+        background 收到 ``{id, code:{cmd,...}}`` 就 ``handleExtMessage`` 执行，
+        **不需要来源 tab**（background.js:2063-2071）。但 ``execute_js`` 那条路是
+        「先 resolve 一个 page，再用 page.ws_client 发」——page 只是用来拿那条浏览器
+        socket 的句柄。于是当某个 client 处于「WS 已连、但零 page」（tab 全关光 /
+        扩展刚连上还没注册页面）时，开第一个 tab 会撞 ``No browser tabs connected.``
+        ——「我有没有 tab」和「我能不能开 tab」本是无关的两件事，这里把它解耦：
+        直接取 ``ClientContext.ws_client`` 发帧，零 page 也能开 tab。
+        """
+        ctx = self.get_context(token)
+        cctx = ctx.clients.get(str(token)) if token is not None else None
+        ws_client = cctx.ws_client if cctx is not None else None
+        if ws_client is None:
+            raise ValueError(f"浏览器客户端 {token or ''} 未连接")
+        exec_id = str(uuid.uuid4())
+        ws_client.send_message(json.dumps({"id": exec_id, "code": cmd}, ensure_ascii=False))
+        start, acked = time.time(), False
+        while exec_id not in ctx.results:
+            time.sleep(.2)
+            if exec_id in ctx.acks: acked = True
+            if time.time() - start > timeout:
+                return {"result": f"No response data in {timeout}s ({'ACK received' if acked else 'no ACK'})"}
+        result = ctx.results.pop(exec_id); ctx.acks.pop(exec_id, None)
+        if not result["success"]: raise Exception(result["data"])
+        return {"data": result["data"]}
+
     def clean_sessions(self, token=None):
         self.get_context(token).clean_sessions()
 

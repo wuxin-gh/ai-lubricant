@@ -230,8 +230,8 @@ async def _require_node_access(node_id: str, user: User = Depends(get_current_us
     """User-surface gate: a granted node, in a state that supports host access.
 
     Same two checks the user terminal WebSocket makes (see
-    ``routes_nodes_terminal.user_node_terminal``): the caller must hold a
-    GroupNode grant for this node, and the node must be an approved, online,
+    ``routes_nodes_terminal.user_node_terminal``): the caller must own the
+    node (``NodeOwner``), and the node must be an approved, online,
     real client. A grouping container (``is_passive``) has no host to browse.
 
     Kept intentionally strict — unlike the admin surface, a user may not reach

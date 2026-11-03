@@ -12,8 +12,8 @@ _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-import agent.api as agent_api
-from agent.agent_main import GenericAgent
+import agent_service_v2.api as agent_api
+from agent_service_v2.agent_main import GenericAgent
 
 
 def make_client():

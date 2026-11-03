@@ -13,6 +13,8 @@ aiohttp==3.11.10
 # ChmlFrp panel SDK (user_platform/chmlfrp_sdk) uses httpx against cf-v2.uapis.cn
 # for account info / 定时签到 / 积分信息 / 隧道配置拉取.
 httpx>=0.27,<1
+# 微信 Bot 扫码接入：把 iLink 返回的二维码内容渲染成 PNG data URL（纯 Python 零依赖）。
+segno>=1.6,<2
 # protobuf runtime for the vendored agent-compose v2 message bindings
 # (node_server/proto). Generated with grpcio-tools (dev only).
 protobuf>=5.0
@@ -73,3 +75,8 @@ openpyxl>=3.1.2
 # 与既有 agent/workflow.py（无环 DAG 引擎）并存，只给 graph_workflow.py 用。
 langgraph==1.2.17
 langgraph-checkpoint-postgres==3.2.0
+# PG checkpointer 走 psycopg（同步 PostgresSaver）。只装纯 Python 的 psycopg 包
+# 在 Windows 上找不到 libpq → 工作流引擎每次建 checkpointer 都抛
+# "couldn't import psycopg 'c'/'binary'/'python' implementation"，
+# 定时工作流（如 duanyan 续票）全部失败。必须带 binary extra。
+psycopg[binary]==3.3.6

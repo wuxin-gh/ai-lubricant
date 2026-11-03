@@ -1480,18 +1480,13 @@ async def get_mcp_principal_usage_type(principal_id: int) -> str | None:
 # 三条任一成立即放行：自己的个人服务 / 所在分组被授权 / 显式 principal grant。
 
 async def _user_group_ids(user_id: str | None) -> list[str]:
-    """调用者所在分组 id（字符串列表）。复用 TeamGroupMember 的标准查询口径。"""
-    if not user_id:
-        return []
-    try:
-        from user_platform.models import TeamGroupMember
-    except Exception:  # noqa: BLE001 — compat 层未启用时无分组概念
-        return []
-    try:
-        ids = await TeamGroupMember.filter(user_id=str(user_id)).values_list("group_id", flat=True)
-    except Exception:  # noqa: BLE001
-        return []
-    return [str(g) for g in ids]
+    """调用者所在分组 id —— **已退役**（2026-11 权限收敛）。
+
+    分组概念删除后恒返回空列表：MCP 服务可用性只剩「自己的个人服务」与
+    「显式 principal grant」两条路（见 :func:`can_use_service`）。函数保留是
+    为了让既有调用点与测试注入点不改形状。
+    """
+    return []
 
 
 async def can_use_service(*, user_id: str | None, service_id: int, groups: list[str] | None = None) -> bool:

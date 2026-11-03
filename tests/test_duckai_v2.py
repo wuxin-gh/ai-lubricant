@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from fastapi import HTTPException
 
-_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "duckai_v2.py"
+_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "channels" / "duckai_v2.py"
 
 if not _SPEC_PATH.exists():
     pytest.skip("specs/duckai_v2.py 不存在（使用者自持）", allow_module_level=True)
@@ -575,3 +575,84 @@ def test_stream_emits_tool_call_from_schema_conformant_fence(mod):
     assert len(calls) == 1
     assert calls[0]["tool_calls"][0]["function"]["name"] == "ask_user"
     assert "tool_function" not in content
+
+
+# ==================== 收割单飞（并发只起一台浏览器） ====================
+
+
+@pytest.fixture(autouse=True)
+def _isolate_creds_and_flight(mod):
+    """收割缓存 + 单飞表按用例隔离（用例共用 cid，跨用例会串）。"""
+    from providers import singleflight as _sf
+    _sf._INFLIGHT.clear()
+    mod._CREDS.clear()
+    yield
+    mod._CREDS.clear()
+    _sf._INFLIGHT.clear()
+
+
+class _HarvestP:
+    """收割用 provider 替身：只带 login_client_id。"""
+
+    PROVIDER_NAME = "duckai-test"
+
+    def __init__(self, cid: str = "brA"):
+        self.login_client_id = cid
+
+
+def test_concurrent_get_creds_harvests_once(mod, monkeypatch):
+    """同 cid 并发取头 → 只真收割一次，等待方复用同一套头并各计一次使用。
+
+    收割 = 起真浏览器到页面真发一条（烧上游额度、可能互相覆盖 _CREDS），单飞去重是
+    正确性要求，不只是省一次往返。
+    """
+    harvests = []
+
+    async def fake_harvest(p, cid):
+        harvests.append(cid)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)   # 真挂起点：不 sleep 两路协程不会交错
+        mod._CREDS[cid] = {"vqd": "V-NEW", "fe_signals": "S", "ua": "U", "journey": "J",
+                           "fe_version": "", "client_id": cid,
+                           "expires_at": __import__("time").time() + 9999, "uses": 0}
+        return dict(mod._CREDS[cid])
+
+    monkeypatch.setattr(mod, "_harvest_headers", fake_harvest)
+
+    async def _both():
+        return await asyncio.gather(
+            mod._get_creds(_HarvestP("brA")),
+            mod._get_creds(_HarvestP("brA")),
+        )
+
+    e1, e2 = asyncio.run(_both())
+    assert harvests == ["brA"], f"并发取头必须只收割一次（实际 {len(harvests)} 次）"
+    assert e1["vqd"] == e2["vqd"] == "V-NEW"
+    # 两路各计一次使用（_get_creds 语义：触发本次收割的请求自己也算一次）。
+    assert mod._CREDS["brA"]["uses"] == 2
+
+
+def test_refresh_creds_now_and_get_creds_share_flight(mod, monkeypatch):
+    """定时强制取头与请求惰性取头同刻到达 → 共用同一飞，只起一台浏览器。"""
+    harvests = []
+
+    async def fake_harvest(p, cid):
+        harvests.append(cid)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        mod._CREDS[cid] = {"vqd": "V-REAL", "fe_signals": "S", "ua": "U", "journey": "J",
+                           "fe_version": "", "client_id": cid,
+                           "expires_at": __import__("time").time() + 9999, "uses": 0}
+        return dict(mod._CREDS[cid])
+
+    monkeypatch.setattr(mod, "_harvest_headers", fake_harvest)
+
+    async def _both():
+        return await asyncio.gather(
+            mod._refresh_creds_now(_HarvestP("brA")),
+            mod._get_creds(_HarvestP("brA")),
+        )
+
+    ent, got = asyncio.run(_both())
+    assert harvests == ["brA"], f"同刻到达必须只收割一次（实际 {len(harvests)} 次）"
+    assert ent["vqd"] == got["vqd"] == "V-REAL"

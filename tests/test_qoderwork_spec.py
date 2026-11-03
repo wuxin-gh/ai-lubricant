@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 
-SPEC_PATH = Path(__file__).resolve().parents[1] / "specs" / "qoderwork.py"
+SPEC_PATH = Path(__file__).resolve().parents[1] / "specs" / "channels" / "qoderwork.py"
 if not SPEC_PATH.exists():
     pytest.skip("local QoderWork spec source is not present", allow_module_level=True)
 
@@ -236,6 +236,8 @@ def test_qoder_channel_declares_login_refresh_and_readonly_status():
     schema = channel.account_schema()
     assert channel.SUPPORTS_TOKEN_AUTO_REFRESH is True
     assert channel.SCHEDULED_REFRESH is True
+    # 拆分：refresh_token = 纯换票钩子（admin 按钮走它）；refresh_auth = 复合兜底
+    assert hasattr(channel, "refresh_token") and hasattr(channel, "refresh_auth")
     assert channel.APPLY_CLIENT_PRESET is False
     assert schema["auth_start"] == {
         "enabled": True,
@@ -510,7 +512,7 @@ def test_refresh_auth_keeps_going_when_only_learning_expiry(monkeypatch):
     """学过期时间的刷新失败（drt 抖动/已失效）不该中断签到+积分同步。"""
     calls = []
 
-    async def _boom(p, *, force=False, persist=True, learn_expiry=False):  # noqa: ARG001
+    async def _boom(p, *, force=False, persist=True, learn_expiry=False, account=None):  # noqa: ARG001
         calls.append(learn_expiry)
         raise qoderwork.HTTPException(status_code=401, detail="drt 失效")
 
@@ -694,3 +696,175 @@ def test_qoderwork_declares_model_info_columns():
     cols = {c["key"]: c for c in schema.get("model_info_columns", [])}
     assert {"_model_name", "_model_desc", "cost_multiplier"} <= set(cols)
     assert cols["cost_multiplier"]["format"] == "multiplier"
+
+
+# ==================== 单飞刷新（run_singleflight，2026-11-02 定版）====================
+
+
+@pytest.fixture(autouse=True)
+def _isolate_singleflight():
+    """单飞在飞表按用例隔离（providers.singleflight 模块级存活，同账号用例会串）。"""
+    from providers import singleflight as _sf
+    _sf._INFLIGHT.clear()
+    yield
+    _sf._INFLIGHT.clear()
+
+
+def _sf_provider(**over):
+    """带持久化桩的 provider：记录 persist 调用，便于断言「谁落了库」。"""
+    p = SimpleNamespace(
+        PROVIDER_NAME="qoderwork-test", username="acct-sf",
+        access_token="dt-old", refresh_token="drt-old", password="drt-old",
+        access_token_expires_at_ms=0, pat="",
+        uid="uid-sf", nickname="n",
+        machine_id="m", machine_token="mt", machine_type="mty",
+        proxy=None, persisted=[],
+    )
+    p.__dict__.update(over)
+
+    async def _persist(fields):
+        p.persisted.append(dict(fields))
+        return True
+
+    p.persist_account_fields = _persist
+    return p
+
+
+def test_concurrent_refresh_mints_once_and_shares_rotated_token(monkeypatch):
+    """同账号两实例并发刷新 → 上游只打一次，两边拿到同一把轮换后的 dt/drt。"""
+    import time as _time
+    mints = {"n": 0}
+
+    async def _fake_refresh_dt(p, refresh_token):
+        mints["n"] += 1
+        n = mints["n"]
+        await asyncio.sleep(0)          # 真挂起点：不 sleep 两路协程不会交错
+        await asyncio.sleep(0)
+        p.access_token = f"dt-new-{n}"
+        p.refresh_token = f"drt-new-{n}"
+        p.access_token_expires_at_ms = int(_time.time() * 1000) + 86400_000
+        return True
+
+    monkeypatch.setattr(qoderwork, "_refresh_dt", _fake_refresh_dt)
+    monkeypatch.setattr(qoderwork, "_ensure_machine_fields", lambda _p: False)
+
+    # 两实例同账号：PROVIDER_NAME 缺省时 group 回落 "qoderwork"、ident 取 username，
+    # 两边必须落在同一个单飞 key 上（username 一致）。
+    p1 = _sf_provider()
+    p2 = _sf_provider()
+
+    async def both():
+        return await asyncio.gather(
+            qoderwork._ensure_dt(p1, persist=False, learn_expiry=True),
+            qoderwork._ensure_dt(p2, persist=False, learn_expiry=True),
+        )
+
+    asyncio.run(both())
+    assert mints["n"] == 1, f"并发刷新打了 {mints['n']} 次上游（drt rotating，第二次必作废）"
+    assert p1.access_token == p2.access_token == "dt-new-1"
+    assert p1.refresh_token == p2.refresh_token == "drt-new-1"
+
+
+def test_stale_account_snapshot_never_overwrites_live_credentials(monkeypatch):
+    """admin 快照是动作前旧值：work 必须实例优先，不能拿快照里的旧 drt 打上游。
+
+    旧实现先 _apply_account_fields(p, account) 再刷 —— 快照里的 drt-old 会把内存里
+    已轮换的 drt-live 覆盖掉，下一次刷新就烧作废票（审计残留口）。
+    """
+    import time as _time
+    used: list = []
+
+    async def _fake_refresh_dt(p, refresh_token):
+        used.append(refresh_token)
+        p.access_token = "dt-after"
+        p.refresh_token = "drt-rotated"
+        p.access_token_expires_at_ms = int(_time.time() * 1000) + 86400_000
+        return True
+
+    monkeypatch.setattr(qoderwork, "_refresh_dt", _fake_refresh_dt)
+    monkeypatch.setattr(qoderwork, "_ensure_machine_fields", lambda _p: False)
+
+    p = _sf_provider(access_token="dt-old", refresh_token="drt-live", password="drt-live")
+    stale = {"access_token": "dt-stale", "refresh_token": "drt-stale", "uid": "uid-sf"}
+    asyncio.run(qoderwork.QoderWorkChannel.refresh_token(p, stale))
+    assert used == ["drt-live"], "必须用实例上的活凭据，不能用 admin 旧快照"
+    assert p.refresh_token == "drt-rotated"
+
+
+def test_runtime_refresh_persists_rotated_token(monkeypatch):
+    """运行时自愈（_ensure_dt persist=True）必须自己落库：drt 每次轮换，
+    轮换结果丢了下次就作废（账号失联）。"""
+    import time as _time
+
+    async def _fake_refresh_dt(p, refresh_token):
+        p.access_token = "dt-persist"
+        p.refresh_token = "drt-persist"
+        p.access_token_expires_at_ms = int(_time.time() * 1000) + 86400_000
+        return True
+
+    monkeypatch.setattr(qoderwork, "_refresh_dt", _fake_refresh_dt)
+    monkeypatch.setattr(qoderwork, "_ensure_machine_fields", lambda _p: False)
+
+    p = _sf_provider()
+    asyncio.run(qoderwork._ensure_dt(p, persist=True, learn_expiry=True))
+    assert p.persisted and p.persisted[-1]["refresh_token"] == "drt-persist"
+    assert p.persisted[-1]["password"] == "drt-persist"
+
+
+def test_refresh_token_hook_persists_nothing(monkeypatch):
+    """refresh_token 钩子 = admin 路径：persist=False（落库由 admin 窄写返回值）。"""
+    import time as _time
+
+    async def _fake_refresh_dt(p, refresh_token):
+        p.access_token = "dt-hook"
+        p.refresh_token = "drt-hook"
+        p.access_token_expires_at_ms = int(_time.time() * 1000) + 86400_000
+        return True
+
+    monkeypatch.setattr(qoderwork, "_refresh_dt", _fake_refresh_dt)
+    monkeypatch.setattr(qoderwork, "_ensure_machine_fields", lambda _p: False)
+
+    p = _sf_provider()
+    out = asyncio.run(qoderwork.QoderWorkChannel.refresh_token(p, {}))
+    assert out["access_token"] == "dt-hook" and out["refresh_token"] == "drt-hook"
+    assert p.persisted == []
+
+
+def test_pat_mode_two_level_refresh_stays_inside_work(monkeypatch):
+    """PAT 模式两级续期保留在 work 内：job refresh 成功即止；死透才 re-exchange PAT。"""
+    import time as _time
+    calls = {"job": 0, "exchange": 0}
+
+    async def _job_ok(p, refresh_token):
+        calls["job"] += 1
+        p.access_token = "jt-new"
+        p.refresh_token = "jrt-new"
+        p.access_token_expires_at_ms = int(_time.time() * 1000) + 86400_000
+        return True
+
+    async def _job_dead(p, refresh_token):
+        calls["job"] += 1
+        return False
+
+    async def _exchange(p, pat):
+        calls["exchange"] += 1
+        p.access_token = "jt-from-pat"
+        p.refresh_token = "jrt-from-pat"
+        p.access_token_expires_at_ms = int(_time.time() * 1000) + 86400_000
+        return True
+
+    monkeypatch.setattr(qoderwork, "_ensure_machine_fields", lambda _p: False)
+
+    p = _sf_provider(pat="pt-abc", access_token="jt-old", refresh_token="jrt-old")
+    monkeypatch.setattr(qoderwork, "_refresh_job_token", _job_ok)
+    monkeypatch.setattr(qoderwork, "_exchange_pat", _exchange)
+    asyncio.run(qoderwork._ensure_dt(p, persist=False, force=True))
+    assert calls == {"job": 1, "exchange": 0}
+    assert p.access_token == "jt-new"
+
+    calls.update(job=0, exchange=0)
+    p2 = _sf_provider(pat="pt-abc", access_token="jt-old", refresh_token="jrt-dead")
+    monkeypatch.setattr(qoderwork, "_refresh_job_token", _job_dead)
+    asyncio.run(qoderwork._ensure_dt(p2, persist=False, force=True))
+    assert calls == {"job": 1, "exchange": 1}      # job refresh 死透 → re-exchange PAT
+    assert p2.access_token == "jt-from-pat"

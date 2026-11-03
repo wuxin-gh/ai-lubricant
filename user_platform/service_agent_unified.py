@@ -75,7 +75,7 @@ async def _fetch_agent_rows(caller: str | None, project_id: str | None) -> list[
     if caller is None:
         return out
     # 非管理员：owner 本人 / entire_workspace / specific_people 命中。
-    from agent.api import _resolve_team_id_safe  # 团队归属现算（mc_team_members）
+    from agent_service_v2.api import _resolve_team_id_safe  # 团队归属现算（mc_team_members）
 
     caller_uid = str(caller)
     visible: list[dict] = []
@@ -318,7 +318,7 @@ async def _agent_capability_state(row: dict) -> dict:
     """
     state: dict[str, Any] = {
         "platform": [], "mcp": [], "skills": [], "plugins": [],
-        "skill_refs": [], "memory_required": True,
+        "skill_refs": [], "tools": [], "memory_required": True,
     }
     principal_id = row.get("mcp_user_id")
     if principal_id:
@@ -332,10 +332,13 @@ async def _agent_capability_state(row: dict) -> dict:
             }
             state["platform"] = [i for i in service_ids if i in builtin_ids]
             state["mcp"] = [i for i in service_ids if i not in builtin_ids]
+            # 方法级授权（write/execute 工具），'service:tool' 形式回显。
+            tool_grants = await mcp_plugin_store.get_principal_tool_grants(int(principal_id))
+            state["tools"] = sorted(tool_grants.get(mcp_plugin_store.GRANT_TOOL_KEY, set()))
         except Exception as exc:  # noqa: BLE001
             logger.warning("[agent-unified] read agent grants failed: {}", exc)
     try:
-        from agent.sop_service import list_bound_sop_ids
+        from agent_service_v2.sop_service import list_bound_sop_ids
 
         state["skills"] = [str(s) for s in await list_bound_sop_ids(int(row["id"]))]
     except Exception as exc:  # noqa: BLE001
@@ -373,6 +376,7 @@ def _capabilities(r: dict, resources: dict[str, list[str]], state: dict | None =
         "instructions": r.get("instructions") or "",
         "platform": st.get("platform", []),
         "mcp_services": st.get("mcp", []),
+        "tools": st.get("tools", []),
         "skills": st.get("skills", []),
         "skill_refs": st.get("skill_refs", []),
         "plugins": st.get("plugins", []),
@@ -427,7 +431,7 @@ async def agent_detail(agent_ref: str, caller: str | None) -> dict | None:
         return None
     # 可见性：owner / entire_workspace / specific_people / 同团队。
     if caller is not None:
-        from agent.api import _resolve_team_id_safe
+        from agent_service_v2.api import _resolve_team_id_safe
 
         caller_uid = str(caller)
         owner = str(row.get("user_id") or "")

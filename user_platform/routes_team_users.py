@@ -1,6 +1,7 @@
-"""Team users / groups / audit routes (``/api/v1/teams``).
+"""Team users / audit routes (``/api/v1/teams``).
 
-Pure-CRUD team-admin surface: platform users, team groups and the audit log.
+Pure-CRUD team-admin surface: platform users and the audit log. 分组（groups）
+已于 2026-11 权限收敛批次退役。
 These endpoints mirror the upstream team handler contract so the ported
 frontend behaves identically. They never touch ``/admin/*`` or the ``/v1/*``
 model pipeline, and never run any VM/orchestration runtime.
@@ -18,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from .deps import client_meta as _client_meta, get_current_team_id, get_current_user
-from .models import TeamGroup, TeamGroupMember, TeamMember, User
+from .models import TeamMember, User
 from .models_project import Project
 from .models_task import Task
 from .session import USER_SESSION_COOKIE, session_store
@@ -213,23 +214,14 @@ async def dashboard(
         token_by_user[uid] += int(row.total_tokens or 0)
         requests_by_user[uid] += 1
 
-    groups = await TeamGroup.filter(team_id=team_id, is_deleted=False)
-    group_name_by_user: dict[str, str] = {}
-    if groups:
-        group_by_id = {str(g.id): g.name for g in groups}
-        links = await TeamGroupMember.filter(group_id__in=[g.id for g in groups])
-        for link in links:
-            uid = str(link.user_id)
-            if uid in user_id_set and uid not in group_name_by_user:
-                group_name_by_user[uid] = group_by_id.get(str(link.group_id), "")
-
     active_member_rows = sorted(
         (
             {
                 "user_id": uid,
                 "name": users_by_id[uid].name,
                 "email": users_by_id[uid].email,
-                "group_name": group_name_by_user.get(uid),
+                # 分组概念已退役（2026-11），字段保留为空以兼容前端表格列。
+                "group_name": None,
                 "task_count": task_count_by_user[uid],
                 "last_active_at": _unix(next((m.last_active_at for m in members if str(m.user_id) == uid), None)),
             }
@@ -343,7 +335,10 @@ async def create_users_with_password(
     user: User = Depends(get_current_user),
     team_id: str = Depends(get_current_team_id),
 ) -> dict:
-    """按邮箱批量创建带初始密码的用户，可指定分组，并记录创建审计。"""
+    """按邮箱批量创建带初始密码的用户，并记录创建审计。
+
+    ``group_id`` 已废弃（分组 2026-11 退役），字段保留仅为兼容旧调用点。
+    """
     result = await team_users_service.create_users_with_password(
         team_id, body.emails, body.group_id
     )
@@ -434,6 +429,40 @@ async def list_all_users(
     return await team_users_service.list_all_users(team_id)
 
 
+@router.get("/users/pending")
+async def list_pending_users(
+    user: User = Depends(require_team_admin),
+) -> dict:
+    """待审核注册池（仅平台 admin）：注册后处于禁用态、尚未启用的用户。"""
+    return await team_users_service.list_pending_users()
+
+
+@router.post("/users/{user_id}/approve")
+async def approve_user(
+    user_id: str,
+    request: Request,
+    user: User = Depends(require_team_admin),
+    team_id: str = Depends(get_current_team_id),
+) -> dict:
+    """审核通过注册用户：置为可用并挂入当前团队，并记录 user.approve 审计。
+
+    目标用户不存在返回 404，已处于可用状态返回 409。
+    """
+    try:
+        result = await team_users_service.approve_user(team_id, user_id)
+    except ValueError as exc:
+        reason = str(exc)
+        if reason == "already_active":
+            raise HTTPException(status_code=409, detail="该用户已是可用状态") from exc
+        raise HTTPException(status_code=404, detail="用户不存在") from exc
+    ip, ua = _client_meta(request)
+    await team_users_service.record_audit(
+        team_id, str(user.id), "user.approve",
+        request={"user_id": user_id}, response=result, source_ip=ip, user_agent=ua,
+    )
+    return result
+
+
 @router.post("/users")
 async def create_user(
     body: CreateUserReq,
@@ -508,173 +537,10 @@ async def update_user(
     return result
 
 
-# ── groups ────────────────────────────────────────────────────────────────────
-
-
-@router.get("/groups")
-async def list_groups(
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    """列出本团队的全部分组。"""
-    return await team_users_service.list_groups(team_id)
-
-
-@router.post("/groups")
-async def create_group(
-    body: GroupReq,
-    user: User = Depends(get_current_user),
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    """建分组，并把创建者加为成员。
-
-    加成员是关键：``nodes_service.list_my_nodes`` 按 ``TeamGroupMember`` 判定可见性，
-    不加成员的话用户建完分组也看不到自己在该分组下建的节点（「只能看到自己的」
-    这条要求会落空）。管理员建分组仍走管理端自己的流程，不受影响。
-    """
-    try:
-        group = await team_users_service.create_group(team_id, body.name)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="分组名称不能为空") from exc
-    try:
-        await team_users_service.add_group_member(str(group["id"]), str(user.id))
-    except Exception:
-        # 加成员失败不该让建分组回滚：分组已落库，管理员可后补成员。
-        from loguru import logger
-
-        logger.warning("[groups] add creator as member failed: group={}", group.get("id"), exc_info=True)
-    return group
-
-
-@router.put("/groups/{group_id}")
-async def rename_group(
-    group_id: str,
-    body: GroupReq,
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    """重命名分组；分组不存在返回 404，名称为空返回 400。"""
-    try:
-        return await team_users_service.rename_group(team_id, group_id, body.name)
-    except ValueError as exc:
-        reason = str(exc)
-        if reason == "group_not_found":
-            raise HTTPException(status_code=404, detail="分组不存在") from exc
-        raise HTTPException(status_code=400, detail="分组名称不能为空") from exc
-
-
-@router.delete("/groups/{group_id}")
-async def delete_group(
-    group_id: str,
-    request: Request,
-    user: User = Depends(get_current_user),
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    """删除团队分组，并记录 group.delete 审计。"""
-    result = await team_users_service.delete_group(team_id, group_id)
-    ip, ua = _client_meta(request)
-    await team_users_service.record_audit(
-        team_id, str(user.id), "group.delete",
-        request={"group_id": group_id}, response=result, source_ip=ip, user_agent=ua,
-    )
-    return result
-
-
-@router.put("/groups/{group_id}/users")
-async def set_group_users(
-    group_id: str,
-    body: SetGroupUsersReq,
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    """整体替换分组的成员集合（body.user_ids 即最终成员），分组不存在返回 404。"""
-    try:
-        return await team_users_service.set_group_users(team_id, group_id, body.user_ids)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail="分组不存在") from exc
-
-
-# ── group → API Key 授权（权限统一在分组侧配，不再从 key 侧配「适用分组」） ──────
+# ── 分组（groups）端点已于 2026-11 权限收敛批次删除 ──────────────────────────
 #
-# 语义：给一个分组勾选它能用哪些系统 Key。写入落到各 key 的 api_keys.group_ids
-# （key↔分组多对多），运行时仍由 resolve_system_api_key_for_user 按用户所属分组
-# 的并集解析。只增删本分组这一项，不动 key 上的其它分组。
-
-
-@router.get("/groups/{group_id}/api-keys")
-async def list_group_api_keys(
-    group_id: str,
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    """列出所有系统 Key（脱敏），标记哪些已绑定本分组。供分组配置页勾选。"""
-    from db import PostgresClient
-
-    # 归属校验：group 必须属于当前 team，否则传别团 group_id 能看到其 Key 绑定。
-    if await team_users_service._owned_group(team_id, group_id) is None:
-        raise HTTPException(status_code=404, detail="分组不存在或无权访问")
-    keys = await PostgresClient.list_api_keys_brief(group_id)
-    return {"keys": keys}
-
-
-@router.put("/groups/{group_id}/api-keys")
-async def set_group_api_keys(
-    group_id: str,
-    body: SetGroupApiKeysReq,
-    request: Request,
-    user: User = Depends(get_current_user),
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    """设置本分组能用的系统 Key 集合。只增删本分组这一项，不影响 key 的其它分组。"""
-    from db import PostgresClient
-    import config
-
-    if await team_users_service._owned_group(team_id, group_id) is None:
-        raise HTTPException(status_code=404, detail="分组不存在或无权访问")
-    await PostgresClient.set_group_api_keys(group_id, body.key_ids)
-    await config.Config.refresh_api_keys_cache()
-    ip, ua = _client_meta(request)
-    await team_users_service.record_audit(
-        team_id, str(user.id), "group.set_api_keys",
-        request={"group_id": group_id, "key_ids": body.key_ids},
-        response={"ok": True}, source_ip=ip, user_agent=ua,
-    )
-    return {"ok": True}
-
-
-# ── group → internal MCP service authorization ───────────────────────────────
-
-
-@router.get("/groups/{group_id}/mcp-services")
-async def list_group_mcp_services(
-    group_id: str,
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    """列出分组已授权的内部 MCP 服务；分组不存在或不属于本团队返回 404。"""
-    from mcp_plugin_store import list_services_for_group
-
-    if await team_users_service._owned_group(team_id, group_id) is None:
-        raise HTTPException(status_code=404, detail="分组不存在")
-    return {"services": await list_services_for_group(group_id)}
-
-
-@router.put("/groups/{group_id}/mcp-services")
-async def set_group_mcp_services(
-    group_id: str,
-    body: SetGroupMcpServicesReq,
-    request: Request,
-    user: User = Depends(get_current_user),
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    """设置分组可用的内部 MCP 服务集合（整体替换），并记录 group.set_mcp_services 审计。"""
-    from mcp_plugin_store import set_group_services
-
-    if await team_users_service._owned_group(team_id, group_id) is None:
-        raise HTTPException(status_code=404, detail="分组不存在")
-    await set_group_services(group_id, body.service_ids)
-    ip, ua = _client_meta(request)
-    await team_users_service.record_audit(
-        team_id, str(user.id), "group.set_mcp_services",
-        request={"group_id": group_id, "service_ids": body.service_ids},
-        response={"ok": True}, source_ip=ip, user_agent=ua,
-    )
-    return {"ok": True}
+# 分组不再承载任何授权：密钥按人（api_keys.user_id）、资源按归属
+# （resource_references.user_id）、节点按 NodeOwner。相关表与端点一并退役。
 
 
 # ── audits ────────────────────────────────────────────────────────────────────
@@ -682,42 +548,27 @@ async def set_group_mcp_services(
 
 @router.get("/skills")
 async def list_team_skills(team_id: str = Depends(get_current_team_id)) -> dict:
-    """列出本团队可用的技能。"""
-    return {"skills": await team_users_service.list_team_skills(team_id)}
+    """列出本团队可用的技能。
 
+    2026-11：技能按归属（``AgentSkill.team_id`` + 可见性规则）下发，不再有
+    分组授权表。这里返回团队全部技能元数据，管理端展示用。
+    """
+    from .models_team_admin import TeamSkill
 
-@router.get("/groups/{group_id}/skills")
-async def list_group_skills(
-    group_id: str,
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    """列出分组已授权的技能；分组不存在返回 404。"""
-    try:
-        return {"skills": await team_users_service.list_group_skills(team_id, group_id)}
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail="分组不存在") from exc
-
-
-@router.put("/groups/{group_id}/skills")
-async def set_group_skills(
-    group_id: str,
-    body: SetGroupSkillsReq,
-    request: Request,
-    user: User = Depends(get_current_user),
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    """设置分组可用的技能集合（整体替换），并记录 group.set_skills 审计；分组不存在返回 404。"""
-    try:
-        result = await team_users_service.set_group_skills(team_id, group_id, body.skill_ids)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail="分组不存在") from exc
-    ip, ua = _client_meta(request)
-    await team_users_service.record_audit(
-        team_id, str(user.id), "group.set_skills",
-        request={"group_id": group_id, "skill_ids": body.skill_ids},
-        response=result, source_ip=ip, user_agent=ua,
-    )
-    return result
+    rows = await TeamSkill.filter(team_id=team_id).order_by("name")
+    return {
+        "skills": [
+            {
+                "id": str(s.id),
+                "name": s.name,
+                "description": s.description,
+                "tags": list(s.tags or []),
+                "source_type": s.source_type,
+                "source_label": s.source_label,
+            }
+            for s in rows
+        ]
+    }
 
 
 @router.get("/audits")

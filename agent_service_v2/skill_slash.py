@@ -21,7 +21,7 @@ from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
 
-SkillKind = Literal["sop", "mcp", "pkg"]
+SkillKind = Literal["skill", "sop", "mcp", "pkg"]
 
 _MAX_SKILL_PROMOTIONS = 5
 # 每条激活技能注入当前消息的字符上限（基础信息，不灌正文）。
@@ -86,10 +86,33 @@ async def build_catalog(
 ) -> SkillCatalog:
     """Aggregate available skills for one Agent at runtime.
 
-    Conflict resolution: sop > mcp > pkg; first-seen wins within the same kind.
+    Conflict resolution: skill > sop > mcp > pkg; first-seen wins within the same kind.
     Built-in atomic tools (code_run, web, etc.) are explicitly excluded.
     """
     items: list[SkillItem] = []
+
+    # 0. Skill 库（SOP→Skill 接桥）：绑定 Skill 的物化文件在 memory/skill/<name>.md，
+    #    文件名即触发词。排在 SOP 前——同名触发词（browser 等）Skill 优先命中。
+    if agent_id:
+        try:
+            from agent_service_v2.skill_runtime import list_for_agent as list_skills_for_agent
+
+            skill_data = await list_skills_for_agent(int(agent_id))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[skill] list skills failed agent=%s: %s", agent_id, exc)
+            skill_data = {"available": []}
+        for row in skill_data.get("available", []):
+            name = str(row.get("name") or "").strip()
+            if not name:
+                continue
+            items.append(SkillItem(
+                kind="skill",
+                name=name,
+                display_name=name,
+                description=str(row.get("description") or ""),
+                sop_id=str(row.get("id") or ""),
+                location=str(row.get("location") or f"memory/skill/{name}.md"),
+            ))
 
     # 1. SOP catalog (builtin + bound + private distilled)
     try:

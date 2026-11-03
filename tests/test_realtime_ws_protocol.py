@@ -15,7 +15,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from agent import realtime
+from agent_service_v2 import realtime
 
 app = FastAPI()
 app.include_router(realtime.router)

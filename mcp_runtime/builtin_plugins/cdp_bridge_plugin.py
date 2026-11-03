@@ -367,8 +367,10 @@ _TOOLS: list[tuple[str, str, str, dict]] = [
     (
         "browser_open_tab",
         "browser_open_tab",
-        "Open a new tab, or a new browser window, at a URL. The new tab needs a moment "
-        "to register itself, so its ID may not appear in browser_get_tabs immediately.",
+        "Open a new tab, or a new browser window, at a URL. Browser-level command "
+        "that needs no source tab — works even when the connected browser has zero "
+        "tabs open. The new tab needs a moment to register itself, so its ID may not "
+        "appear in browser_get_tabs immediately.",
         {
             "type": "object",
             "properties": {

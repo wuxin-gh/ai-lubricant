@@ -790,7 +790,8 @@ async def _execute(
         result = {"status": "failed", "nodes": {}, "error": str(exc)}
 
     try:
-        await _fire_terminal(def_row, definition, run_id, result, owner_str)
+        await _fire_terminal(def_row, definition, run_id, result, owner_str,
+                             trigger=str(trigger or ""))
     except Exception:  # noqa: BLE001 — terminal side effects must never fail a finished run
         logger.exception("[workflow] terminal hook failed run=%s", run_id)
 
@@ -894,6 +895,7 @@ def schedule_resume(def_id: int, run_id: int, *, finish: bool = True) -> bool:
 
 async def _fire_terminal(
     def_row: dict, definition: dict, run_id: int, result: dict, owner_str: str | None,
+    trigger: str = "",
 ) -> None:
     """End notification / failure retry after a run reaches a terminal state.
 
@@ -922,6 +924,43 @@ async def _fire_terminal(
         await _dispatch_notify(owner_str, end["notify_channels"], text, run_id,
                                status, failed_node, failed_error,
                                extra_params=end.get("notify_params") or {})
+
+    # 平台级兜底：**定时触发**的 run 失败必须可见。
+    # def 自己没配 notify（如 duanyan 续票的 end 为空）时，定时空转 / 引擎崩溃
+    # 只能翻 workflow_runs 才知道——duanyan 续票静默失败 6 天、票全过期就是这么发生的
+    # （2026-11-02 复盘）。手动运行用户本来就在 UI 前看着结果，不打扰。
+    # 扇出（一个 trigger 拆多条 run）同时失败时按 def 去重，5 分钟内只发一条。
+    if is_failed and str(trigger or "").startswith("cron"):
+        try:
+            from user_platform.notify_core import emit_notification_background
+
+            name = str(def_row.get("label") or def_row.get("name") or def_row.get("id") or "")
+            emit_notification_background(
+                "workflow.run_failed",
+                params={
+                    "workflow_name": str(def_row.get("name") or ""),
+                    "workflow_label": name,
+                    "run_id": int(run_id),
+                    "trigger": str(trigger),
+                    "failed_node": failed_node,
+                    "error": str(failed_error or "")[:600],
+                    "severity": "error",
+                },
+                owner_type="user" if owner_str else "platform",
+                owner_id=owner_str if owner_str else None,
+                severity="error",
+                kind="workflow",
+                source="workflow_scheduler",
+                title=f"定时工作流「{name}」运行失败",
+                message=(f"run #{run_id}（{trigger}）失败"
+                         f"{f'，节点 {failed_node}' if failed_node else ''}："
+                         f"{str(failed_error or '未知错误')[:300]}"),
+                detail=str(failed_error or "")[:2000],
+                dedupe_key=f"workflow_run_failed:{def_row.get('id')}",
+                dedupe_window_seconds=300,
+            )
+        except Exception:  # noqa: BLE001 — 通知永远不能影响 run 的终态落库
+            logger.warning("[workflow] run_failed 通知发送失败 run=%s", run_id, exc_info=True)
 
     # Agent 重试：失败 + 配了重试 Agent → 把失败上下文交给它自行判断是否重跑。
     if is_failed and failure.get("agent_id"):
@@ -1340,6 +1379,32 @@ async def _task_status_for_spec(svc, spec: dict, task_id: str) -> str:
     return str(task.get("status") or "").lower() if task else ""
 
 
+async def _notify_system_timeout_if_system(row: dict) -> None:
+    """系统 def 的 run 因 wait 超时判 failed 时，best-effort 喊一声人。
+
+    30 天护栏超时只说明「这条图不打算再自动等下去了」，任务状态不动（multica
+    语义：图不改任务状态），但没人看着的挂单就此静默消失不合适——对 run args
+    里的 task_id 对应 issue 发一条 collab 活动通知。仅系统 def（is_system 列，
+    判定收口 workflow_store.is_system_def）；任何失败只记日志。"""
+    try:
+        def_row = await workflow_store.get_def(int(row.get("def_id") or 0))
+        if not workflow_store.is_system_def(def_row):
+            return
+        task_id = str(((row.get("args") or {}) or {}).get("task_id") or "")
+        if not task_id:
+            return
+        from user_platform.service_collab import activity_notify
+
+        await activity_notify(
+            task_id=task_id,
+            event_type="collab.status_changed",
+            title="任务超过 30 天无状态推进",
+            message="该任务的工作流等待已超时（30 天护栏），请人工跟进处理。",
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("[workflow-waker] system timeout notify failed", exc_info=True)
+
+
 async def wake_scan_once(*, limit: int = 200) -> int:
     """扫一轮 waiting run：条件达成的重新入队续跑，超时的判失败。返回处理的条数。
 
@@ -1373,6 +1438,7 @@ async def wake_scan_once(*, limit: int = 200) -> int:
         if verdict.get("__timeout__"):
             await workflow_store.finish_run(
                 run_id, "failed", error=f"wait timeout: {verdict.get('reason') or verdict.get('kind')}")
+            await _notify_system_timeout_if_system(row)
             handled += 1
             logger.info("[workflow-waker] run %s wait timed out", run_id)
             continue

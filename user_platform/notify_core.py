@@ -96,6 +96,8 @@ _EVENT_TITLES = {
     # ── 域名解析 ──
     "ddns.changed": "DDNS 解析变更",
     "ddns.failed": "DDNS 同步失败",
+    # ── 工作流 ──
+    "workflow.run_failed": "定时工作流运行失败",
 }
 
 _MAX_TEXT = 2000
@@ -106,6 +108,9 @@ _TOPUP_INTERVAL = 30  # seconds between pending re-scans (drain catch-up + crash
 # event binds a channel of this kind. Everything else is an outbound HTTP POST.
 NOTIFY_CENTER_KIND = "notify_center"
 MOBILE_PUSH_KIND = "mobile_push"
+# 微信 Bot：target_id = mc_wechat_bots.id。投递走 wechat_bot_service.deliver_notification
+# （iLink sendMessage 发给该 bot 最近对端，token/封存/失效处理都在那边）。
+WECHAT_BOT_KIND = "wechat_bot"
 
 _PENDING_BG: set[asyncio.Task] = set()
 
@@ -546,6 +551,30 @@ async def _consume_one(outbox_id: Any) -> None:
                 error = str(exc) or exc.__class__.__name__
                 logs.append((channel_id, "failed", error))
                 logger.info("[notify] outbox {} mobile push failed: {}", outbox_id, error)
+            continue
+        if kind == WECHAT_BOT_KIND:
+            # Per-bot WeChat push: target_id = wechat bot id; transport lives in
+            # wechat_bot_service. No peer yet / dead login = skipped/failed —
+            # send-log records it, other channels keep flowing.
+            try:
+                from .models_wechat_bot import WechatBot
+                from .wechat_bot_service import deliver_notification
+
+                bot = await WechatBot.get_or_none(id=str(ch.get("target_id") or ""))
+                if bot is None:
+                    logs.append((channel_id, "failed", "wechat bot not found (target_id 无效)"))
+                else:
+                    push_status, push_error = await deliver_notification(
+                        bot,
+                        title=str(envelope.get("title") or ""),
+                        message=text,
+                    )
+                    logs.append((channel_id, push_status, push_error))
+            except Exception as exc:  # noqa: BLE001
+                status = "failed"
+                error = str(exc) or exc.__class__.__name__
+                logs.append((channel_id, "failed", error))
+                logger.info("[notify] outbox {} wechat bot push failed: {}", outbox_id, error)
             continue
         if not webhook_url:
             logs.append((channel_id, "failed", "channel has no webhook_url"))

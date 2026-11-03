@@ -64,6 +64,10 @@ from channel import (
     resolve_upstream_stream,
 )
 
+# 哨兵：区分「渠道对象上根本没这个属性」与「属性值恰好是 None」。
+# _channel_get 靠它决定要不要回落到原始配置读自定义键。
+_MISSING = object()
+
 
 def _resolve_header_template_sync(template_id: str) -> dict | None:
     """同步读 header 模板缓存。模板库由 admin 写入 app_config 后失效缓存。
@@ -509,7 +513,18 @@ class CustomProvider(BaseProvider):
         channel = getattr(self, "_channel", None)
         if channel is None:
             return default
-        return getattr(channel, name, default)
+        # 先按属性取（固定字段：protocol / base_url / chat_path / timeout …）。
+        val = getattr(channel, name, _MISSING)
+        if val is not _MISSING:
+            return val
+        # 属性没有 → 回落渠道**原始配置**。spec 注册的自定义渠道变量（如 deploy_region、
+        # gateway_base_url）不在 ChannelState 的固定字段上，只存在于 _state.raw；
+        # Channel.__getattr__ 对未知键抛 AttributeError，不回落这一步就恒取默认值
+        # （实测踩过：自定义变量一直静默失效）。
+        try:
+            return channel.get(name, default)
+        except Exception:  # noqa: BLE001 - 非 Channel 形态的桩对象不支持 get
+            return default
 
     @property
     def protocol(self):

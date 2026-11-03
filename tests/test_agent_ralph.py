@@ -16,7 +16,7 @@ _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-from agent.ralph import (
+from agent_service_v2.ralph import (
     build_round_prompt,
     extract_json,
     format_round_outcome,

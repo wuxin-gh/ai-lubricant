@@ -25,7 +25,7 @@ if str(_PROJ) not in sys.path:
 if str(_PROJ / "server") not in sys.path:
     sys.path.insert(0, str(_PROJ / "server"))
 
-from agent.workflow_schema import (
+from agent_service_v2.workflow_schema import (
     AUTOPILOT_MODES,
     TRIGGER_KINDS,
     WorkflowDefError,
@@ -97,7 +97,7 @@ def test_autopilot_modes_declared():
 # ---------------------------------------------------------------------------
 def _sched_mod():
     """延迟 import：workflow_scheduler 顶层 import db，需 server/ 在 path 上。"""
-    import agent.workflow_scheduler as m
+    import agent_service_v2.workflow_scheduler as m
     return m
 
 

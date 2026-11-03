@@ -8,7 +8,7 @@ import asyncio
 
 import pytest
 
-from agent import conversation_hub
+from agent_service_v2 import conversation_hub
 
 
 @pytest.fixture(autouse=True)
@@ -89,7 +89,7 @@ async def test_events_response_snapshot_first_then_live_until_end(monkeypatch):
     end 收口后流关闭。断言快照内容来自 conversation_store.get_messages，事件
     序列与 hub 发布顺序一致，end 之后生成器 StopAsyncIteration。"""
     import json as _json
-    from agent import api as agent_api
+    from agent_service_v2 import api as agent_api
 
     conversation_hub.reset()
 

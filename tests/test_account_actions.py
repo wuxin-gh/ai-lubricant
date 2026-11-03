@@ -83,19 +83,32 @@ def test_interval_seconds():
 # ==================== _account_action_config（调度真相源 = spec default）====================
 
 def test_config_resolves_from_spec_default_only():
-    """生效配置只从 spec 的 default 解析；不再读用户覆盖（cfg 里没有 account_actions 概念）。"""
+    """生效配置从 spec 的 default 解析；没有 task_schedules 时与 default 一致（overridden=False）。"""
     action = {"id": "checkin", "default": {"enabled": True, "frequency_unit": "hours",
                                            "frequency_value": 12, "daily_time": "03:00"}}
     merged = admin._account_action_config(action)
     assert merged == {"enabled": True, "frequency_unit": "hours", "frequency_value": 12,
-                      "daily_time": "03:00", "accounts": []}
+                      "daily_time": "03:00", "accounts": [], "overridden": False}
 
 
 def test_config_defaults_when_spec_empty():
-    """spec 没给 default → 归一为 daily 10:00 / 全账号（与后端合成 refresh_auth 同口径）。"""
+    """spec 没给 default → 归一为 daily 10:00 / 全账号（与后端合成 refresh_token 同口径）。"""
     merged = admin._account_action_config({"id": "x", "default": {}})
     assert merged == {"enabled": True, "frequency_unit": "daily", "frequency_value": 1,
-                      "daily_time": "10:00", "accounts": []}
+                      "daily_time": "10:00", "accounts": [], "overridden": False}
+
+
+def test_config_task_schedules_overrides_time_only():
+    """task_schedules 只覆盖三个时间字段；enabled 与账号范围仍归 spec，overridden=True。"""
+    action = {"id": "checkin", "default": {"enabled": False, "frequency_unit": "hours",
+                                           "frequency_value": 12, "accounts": ["a"]}}
+    cfg = {"task_schedules": {"checkin": {"frequency_unit": "daily", "daily_time": "04:30"}}}
+    merged = admin._account_action_config(action, cfg)
+    assert merged["frequency_unit"] == "daily"
+    assert merged["daily_time"] == "04:30"
+    assert merged["enabled"] is False, "enabled 不接受用户覆盖"
+    assert merged["accounts"] == ["a"], "账号范围不接受用户覆盖"
+    assert merged["overridden"] is True
 
 
 def test_config_default_disabled_stays_disabled():
@@ -124,8 +137,11 @@ def test_meta_carries_resolved_config(monkeypatch):
     ]}
     _patch_meta(monkeypatch, schema, _NoRefreshProvider)
     metas = {m["id"]: m for m in admin._account_actions_meta("p", {})}
-    assert metas["checkin"]["config"] == {"enabled": True, "frequency_unit": "hours",
-                                          "frequency_value": 6, "daily_time": "10:00", "accounts": []}
+    cfg = metas["checkin"]["config"]
+    assert {k: v for k, v in cfg.items() if k != "overridden"} == {
+        "enabled": True, "frequency_unit": "hours",
+        "frequency_value": 6, "daily_time": "10:00", "accounts": []}
+    assert cfg["overridden"] is False
 
 
 # ==================== _account_actions_meta ====================
@@ -165,12 +181,13 @@ def test_meta_from_schema_and_refresh_synthesis(monkeypatch):
     ]}
     _patch_meta(monkeypatch, schema, _RefreshProvider)
     metas = {m["id"]: m for m in admin._account_actions_meta("p", {})}
-    assert set(metas) == {"checkin", "refresh_auth"}
+    # 刷新槽位统一规范成 refresh_token（旧 refresh_auth 是同一件事的别名）
+    assert set(metas) == {"checkin", "refresh_token"}
     assert metas["checkin"]["label"] == "每日签到"
     assert metas["checkin"]["manual"] is True
     assert metas["checkin"]["display"]["badge_field"] == "last_checkin"
-    # SCHEDULED_REFRESH 未声明 → refresh_auth 默认不启用（只留手动按钮）
-    assert metas["refresh_auth"]["default"]["enabled"] is False
+    # SCHEDULED_REFRESH 未声明 → refresh_token 默认不启用（只留手动按钮）
+    assert metas["refresh_token"]["default"]["enabled"] is False
 
 
 def test_meta_scheduled_refresh_enables_default(monkeypatch):
@@ -179,7 +196,7 @@ def test_meta_scheduled_refresh_enables_default(monkeypatch):
 
     _patch_meta(monkeypatch, {}, _Scheduled)
     metas = {m["id"]: m for m in admin._account_actions_meta("p", {})}
-    assert metas["refresh_auth"]["default"]["enabled"] is True
+    assert metas["refresh_token"]["default"]["enabled"] is True
 
 
 def test_meta_no_refresh_no_synthesis(monkeypatch):
@@ -267,13 +284,36 @@ def _patch_run(monkeypatch, provider=None, account=None):
 
 
 def test_run_refresh_auth(monkeypatch):
+    """旧 refresh_auth id 归一到 refresh_token：仍走复合刷新钩子（未迁移 spec），
+    结果按规范 id 记 last_result。"""
     _, account, persisted = _patch_run(monkeypatch)
     result = _run(admin._run_account_action_once("p", "refresh_auth", account))
     assert result["ok"] is True
     assert result["merged"]["password"] == "new-token"
     assert persisted and persisted[0]["password"] == "new-token"
-    run = admin._action_last_result[("p", "refresh_auth", "u1")]
+    run = admin._action_last_result[("p", "refresh_token", "u1")]
     assert run["ok"] is True and run["error"] == ""
+
+
+def test_run_refresh_token_prefers_pure_token_hook(monkeypatch):
+    """spec 声明了纯 refresh_token 钩子：走它（只换票），不走复合 refresh_account_auth。"""
+    class _PureToken(_ActionProvider):
+        calls: list[str] = []
+
+        async def refresh_account_auth(self, account, cfg=None):
+            type(self).calls.append("composite")
+            return {"password": "composite-token"}
+
+        async def refresh_account_token(self, account, cfg=None):
+            type(self).calls.append("token")
+            return {"password": "pure-token"}
+
+    _PureToken.calls = []
+    _, account, persisted = _patch_run(monkeypatch, provider=_PureToken(username="u1", password="old"))
+    result = _run(admin._run_account_action_once("p", "refresh_token", account))
+    assert result["ok"] is True
+    assert result["merged"]["password"] == "pure-token"
+    assert _PureToken.calls == ["token"], "纯 token 钩子在 → 不走复合刷新"
 
 
 def test_run_perform_action(monkeypatch):
@@ -527,3 +567,187 @@ def test_start_scheduler_sets_queue_and_pending(monkeypatch):
         admin._account_action_worker_task = _DoneTask()
         _run(admin.stop_account_action_scheduler())
     assert admin._account_action_queue is None
+
+
+# ==================== 定时任务注册表（「定时任务」tab 数据源）====================
+
+class _RegistrySpec:
+    """spec 替身：声明纯 token 钩子 + 渠道任务 + 清理钩子。"""
+    SCHEDULED_TASKS = [
+        {"id": "keepalive", "frequency_unit": "minutes", "frequency_value": 5,
+         "label": {"zh": "保活", "en": "Keepalive"}},
+    ]
+
+    @staticmethod
+    def keepalive(p):
+        return None
+
+    @staticmethod
+    async def clear_conversations(p, max_age_hours=2):
+        return 0
+
+
+class _RegistryProvider:
+    PROVIDER_NAME = "registry-demo"
+    spec = _RegistrySpec
+    SCHEDULED_REFRESH = True
+    _spec_hooks = {
+        "refresh_token": lambda *a: {},
+        "perform_action": lambda *a: {},
+        "clear_conversations": lambda *a: 0,
+        "check_auth": lambda *a: True,
+    }
+
+    @staticmethod
+    async def refresh_account_auth(self, account, cfg=None):
+        return {}
+
+
+def _registry(monkeypatch, cfg=None, schema=None):
+    monkeypatch.setattr(admin, "_get_provider_class", lambda name, cfg=None: _RegistryProvider)
+    monkeypatch.setattr(admin, "_provider_account_schema",
+                        lambda name, cfg: schema if schema is not None else {"account_actions": []})
+    return admin._channel_task_registry("registry-demo", cfg or {})
+
+
+def test_registry_merges_builtin_spec_and_framework(monkeypatch):
+    """注册表 = 内置 refresh_token + spec 动作 + spec 渠道任务 + 清理会话 + 框架两行。"""
+    schema = {"account_actions": [
+        {"id": "checkin", "label": "签到", "default": {"enabled": True, "frequency_unit": "daily"}},
+        {"id": "sync_quota", "label": "同步额度",
+         "default": {"enabled": True, "frequency_unit": "hours", "frequency_value": 6}},
+    ]}
+    rows = _registry(monkeypatch, schema=schema)
+    ids = [r["id"] for r in rows]
+    assert ids == ["refresh_token", "checkin", "sync_quota", "keepalive",
+                   "clear_conversations", "health_check", "scheduled_test"]
+    by_id = {r["id"]: r for r in rows}
+    assert by_id["refresh_token"]["source"] == "builtin"
+    assert by_id["checkin"]["source"] == "spec" and by_id["checkin"]["scope"] == "account"
+    assert by_id["keepalive"]["source"] == "spec" and by_id["keepalive"]["scope"] == "channel"
+    assert by_id["clear_conversations"]["method"] == "clear_conversations"
+    assert by_id["health_check"]["source"] == "framework"
+    assert by_id["scheduled_test"]["source"] == "framework"
+    for r in rows:
+        assert r["label"]["zh"] and r["label"]["en"], r["id"]
+
+
+def test_registry_does_not_surface_global_loops(monkeypatch):
+    """全局循环（模型目录刷新 / 响应日志清理）不进 tab。"""
+    ids = {r["id"] for r in _registry(monkeypatch)}
+    assert "model_refresh" not in ids
+    assert "clean_response" not in ids
+    assert "message_delete" not in ids
+
+
+def test_registry_tolerates_arbitrary_action_ids(monkeypatch):
+    """动作 id 不标准化：credit_checkin/sync_balance/streak/claim_trial… 全部照收。"""
+    schema = {"account_actions": [
+        {"id": aid, "label": aid, "default": {"frequency_unit": "daily"}}
+        for aid in ("credit_checkin", "sync_balance", "streak", "refresh_headers",
+                    "claim_trial", "claim_gift", "sync_plan")
+    ]}
+    ids = {r["id"] for r in _registry(monkeypatch, schema=schema)}
+    for aid in ("credit_checkin", "sync_balance", "streak", "refresh_headers",
+                "claim_trial", "claim_gift", "sync_plan"):
+        assert aid in ids
+
+
+def test_registry_canonicalizes_refresh_ids(monkeypatch):
+    """spec 声明的 refresh_auth 与框架 refresh_token 是同一槽位：只出现一次，id 规范成 refresh_token。"""
+    schema = {"account_actions": [
+        {"id": "refresh_auth", "label": "刷新授权（全部）",
+         "default": {"enabled": False, "frequency_unit": "daily", "daily_time": "10:00"}},
+    ]}
+    rows = _registry(monkeypatch, schema=schema)
+    refresh_rows = [r for r in rows if r["id"] in ("refresh_token", "refresh_auth")]
+    assert len(refresh_rows) == 1
+    assert refresh_rows[0]["id"] == "refresh_token"
+    assert refresh_rows[0]["config"]["enabled"] is False
+
+
+def test_registry_applies_task_schedules_time_override(monkeypatch):
+    """task_schedules 只改时间（unit/value/daily_time），enabled 仍归 spec，overridden 标记生效。"""
+    schema = {"account_actions": [
+        {"id": "checkin", "label": "签到",
+         "default": {"enabled": False, "frequency_unit": "daily", "daily_time": "10:00"}},
+    ]}
+    cfg = {"task_schedules": {"checkin": {"frequency_unit": "hours", "frequency_value": 3}}}
+    by_id = {r["id"]: r for r in _registry(monkeypatch, cfg=cfg, schema=schema)}
+    row = by_id["checkin"]
+    assert row["config"]["frequency_unit"] == "hours"
+    assert row["config"]["frequency_value"] == 3
+    assert row["config"]["enabled"] is False
+    assert row["overridden"] is True
+    assert by_id["keepalive"]["overridden"] is False
+
+
+def test_registry_clear_conversations_only_when_registered(monkeypatch):
+    """清理会话行只在 spec 注册了 clear_conversations 钩子时出现。"""
+    class _NoClear(_RegistryProvider):
+        _spec_hooks = {k: v for k, v in _RegistryProvider._spec_hooks.items() if k != "clear_conversations"}
+
+    monkeypatch.setattr(admin, "_get_provider_class", lambda name, cfg=None: _NoClear)
+    monkeypatch.setattr(admin, "_provider_account_schema", lambda name, cfg: {"account_actions": []})
+    ids = {r["id"] for r in admin._channel_task_registry("registry-demo", {})}
+    assert "clear_conversations" not in ids
+
+
+def test_registry_framework_rows_reflect_config(monkeypatch):
+    """框架两行频率来自渠道 health_check.interval_minutes / scheduled_test。"""
+    cfg = {
+        "health_check": {"enabled": True, "interval_minutes": 15},
+        "scheduled_test": {"enabled": True, "frequency_unit": "hours", "frequency_value": 4},
+    }
+    by_id = {r["id"]: r for r in _registry(monkeypatch, cfg=cfg)}
+    assert by_id["health_check"]["config"]["frequency_value"] == 15
+    assert by_id["health_check"]["config"]["frequency_unit"] == "minutes"
+    assert by_id["scheduled_test"]["config"]["frequency_unit"] == "hours"
+    assert by_id["scheduled_test"]["config"]["frequency_value"] == 4
+    assert by_id["scheduled_test"]["config"]["enabled"] is True
+
+
+# ==================== task_schedules 写入契约 ====================
+
+def test_normalize_task_schedules_accepts_valid():
+    out = admin._normalize_task_schedules({
+        "checkin": {"frequency_unit": "daily", "daily_time": "04:30"},
+        "sync": {"frequency_unit": "hours", "frequency_value": 6},
+    })
+    assert out == {"checkin": {"frequency_unit": "daily", "daily_time": "04:30"},
+                   "sync": {"frequency_unit": "hours", "frequency_value": 6}}
+
+
+def test_normalize_task_schedules_rejects_non_time_fields():
+    with pytest.raises(admin.HTTPException):
+        admin._normalize_task_schedules({"checkin": {"enabled": False}})
+
+
+def test_normalize_task_schedules_rejects_minutes_without_value():
+    with pytest.raises(admin.HTTPException):
+        admin._normalize_task_schedules({"checkin": {"frequency_unit": "minutes"}})
+
+
+def test_normalize_task_schedules_rejects_bad_daily_time():
+    with pytest.raises(admin.HTTPException):
+        admin._normalize_task_schedules({"checkin": {"daily_time": "25:99"}})
+
+
+def test_normalize_task_schedules_none_is_empty():
+    assert admin._normalize_task_schedules(None) == {}
+
+
+# ==================== 账号状态门控矩阵 ====================
+
+def test_account_task_allowed_matrix():
+    from rate_limiter import AccountState
+    A = admin._account_task_allowed_by_state
+    assert A(AccountState.DISABLED, "checkin") is False
+    assert A(AccountState.DISABLED, "refresh_token") is False
+    assert A(AccountState.CREDENTIAL_INVALID, "checkin") is False
+    assert A(AccountState.CREDENTIAL_INVALID, "refresh_token") is True
+    assert A(AccountState.CREDENTIAL_INVALID, "refresh_auth") is True
+    for st in (AccountState.AVAILABLE, AccountState.QUOTA_EXHAUSTED,
+               AccountState.FROZEN, AccountState.CHECKING):
+        assert A(st, "checkin") is True, st
+        assert A(st, "refresh_token") is True, st

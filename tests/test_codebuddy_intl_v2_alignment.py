@@ -30,19 +30,16 @@ import pytest
 
 from providers.code_loader import invalidate_cache, load_code_provider_class
 
-_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "codebuddy_code_channel.py"
+_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "channels" / "codebuddy_code_channel.py"
 _CHANNEL = "codebuddy-intl-v2-align-test"
 
 if not _SPEC_PATH.exists():
     pytest.skip(f"{_SPEC_PATH.name} 不存在（使用者自持）", allow_module_level=True)
 
-# 统一版默认 DEPLOY_REGION="cn"；本文件锁 intl 档案行为，加载前拧开关（行锚定替换）。
-import re as _re
-
+# 部署区域已改成渠道配置变量（channel_config.deploy_region）。intl 是缺省档案，源码原样
+# 加载即 intl 形态；_stub 挂 deploy_region="intl" 的渠道配置，显式锁定本文件测的 intl 档案。
 _RAW_SOURCE = _SPEC_PATH.read_text(encoding="utf-8")
-_SWITCH_RE = _re.compile(r'^DEPLOY_REGION = "cn"$', _re.M)
-assert _SWITCH_RE.search(_RAW_SOURCE), "统一版必须保留独立一行 DEPLOY_REGION = \"cn\""
-_SOURCE = _SWITCH_RE.sub('DEPLOY_REGION = "intl"', _RAW_SOURCE, count=1)
+_SOURCE = _RAW_SOURCE
 
 
 @pytest.fixture(scope="module")
@@ -328,8 +325,10 @@ def test_payload_cache_key_account_isolated_e2e(mod):
 
 
 def test_payload_cache_key_switch_off(mod, monkeypatch):
-    """开关 INJECT_PROMPT_CACHE_KEY=False → 不注入（独立模块 globals 可被 monkeypatch）。"""
-    monkeypatch.setattr(mod, "INJECT_PROMPT_CACHE_KEY", False)
+    """开关 inject_prompt_cache_key=False → 不注入（改 intl 档案对应键即生效）。"""
+    prof = dict(mod._PROFILE_TABLE["intl"])
+    prof["inject_prompt_cache_key"] = False
+    monkeypatch.setitem(mod._PROFILE_TABLE, "intl", prof)
     cls = mod.CodeBuddyIntlChannel
     base = {"model": "hy3", "messages": [{"role": "user", "content": "hi"}]}
     out = cls.payload(_stub(), "openai", "hy3", base["messages"], True,

@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -23,7 +24,7 @@ import pytest
 
 from providers.code_loader import load_code_provider_class, invalidate_cache
 
-_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "bailu.py"
+_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "channels" / "bailu.py"
 
 if not _SPEC_PATH.exists():
     pytest.skip("specs/bailu.py 不存在（使用者自持）", allow_module_level=True)
@@ -36,6 +37,15 @@ def channel_cls():
     cls = load_code_provider_class("bailu-test", _SOURCE)
     yield cls
     invalidate_cache("bailu-test")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_singleflight():
+    """单飞的进程内状态按用例隔离（单飞表在 providers.singleflight 模块级存活）。"""
+    from providers import singleflight as _sf
+    _sf._INFLIGHT.clear()
+    yield
+    _sf._INFLIGHT.clear()
 
 
 def _run(coro):
@@ -319,6 +329,129 @@ def test_refresh_auth_missing_token_is_400(channel_cls):
     with pytest.raises(HTTPException) as exc_info:
         _run(p.refresh_account_auth({}, None))
     assert exc_info.value.status_code == 400
+
+
+# ==================== 刷新单飞（并发去重）====================
+# 上游 refresh_token 轮换未确认；单飞的价值是**去重**——体检 / 聊天 401 强刷 / 定时动作 /
+# 手动刷新四路并发时，同账号只打一次 /oauth/token，其余协程共享同一份结果。
+# 回归锁：并发 → /oauth/token 只被打一次，两个实例都拿到同一份新票。
+
+
+def test_concurrent_refresh_posts_token_once(channel_cls):
+    """同一账号并发续期 → /oauth/token 只被打一次，两个实例拿到同一份新 token。"""
+    from providers import singleflight as _sf
+    _sf._INFLIGHT.clear()
+    hits = {"n": 0}
+
+    class _SlowTokenResponse:
+        status = 200
+
+        async def text(self):
+            hits["n"] += 1
+            n = hits["n"]
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            return json.dumps({"access_token": f"at-{n}", "expires_in": 3600})
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    class _SlowMeResponse:
+        status = 200
+
+        async def text(self):
+            return "{}"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    class _SlowSession:
+        def post(self, url, **kw):
+            return _SlowTokenResponse()
+
+        def get(self, url, **kw):
+            return _SlowMeResponse()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    async def _fake_persist(self, fields):
+        return True
+
+    p1 = channel_cls(username="acct-A", password="", refresh_token="rt-shared")
+    p2 = channel_cls(username="acct-A", password="", refresh_token="rt-shared")
+    type(p1)._make_session = lambda self, *a, **k: _SlowSession()
+    type(p1).persist_account_fields = _fake_persist
+
+    async def both():
+        # 走适配器方法 refresh_account_token（refresh_token 钩子的框架入口）——账号字段
+        # 同名会遮蔽 spec 类上的钩子，所以必须经适配器。
+        return await asyncio.gather(p1.refresh_account_token({"refresh_token": "rt-shared"}, None),
+                                    p2.refresh_account_token({"refresh_token": "rt-shared"}, None))
+
+    f1, f2 = _run(both())
+    assert hits["n"] == 1, f"并发刷新打了 {hits['n']} 次 /oauth/token（单飞去重失效）"
+    assert f1["access_token"] == f2["access_token"] == "at-1"
+    assert p1.access_token == p2.access_token == "at-1"    # 共享结果写回两个实例
+
+
+def test_refresh_token_hook_is_pure_token_only(channel_cls, monkeypatch):
+    """拆出的 refresh_token 钩子只换票，不打 /oauth/me。"""
+    captured: dict = {}
+    p = channel_cls(username="u", password="", access_token="old", refresh_token="rt-1")
+
+    class _TokenOnlySession:
+        def post(self, url, **kw):
+            captured["url"] = url
+            class _R:
+                status = 200
+                async def text(self):
+                    return json.dumps({"access_token": "at-new", "expires_in": 3600})
+                async def __aenter__(self):
+                    return self
+                async def __aexit__(self, *a):
+                    return False
+            return _R()
+
+        def get(self, url, **kw):
+            raise AssertionError("/oauth/me 不应在纯 token 刷新里被调用")
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    type(p)._make_session = lambda self, *a, **k: _TokenOnlySession()
+    fields = _run(p.refresh_account_token({"refresh_token": "rt-1"}, None))
+    assert fields["access_token"] == "at-new"
+    assert fields["refresh_token"] == "rt-1"   # 上游不回新票 → 沿用
+    assert "/oauth/token" in captured["url"]
+    assert not any(k in fields for k in ("user_id", "user_name", "user_email", "plan"))
+
+
+def test_refresh_auth_delegates_to_refresh_token(channel_cls, monkeypatch):
+    """复合入口 = 纯换票 + 资料（/oauth/me），字段面与拆分前一致。"""
+    captured: dict = {}
+    p = channel_cls(username="u", password="", access_token="old", refresh_token="rt-1")
+    type(p)._make_session = lambda self, *a, **k: _fake_session(
+        '{"access_token":"at-new","refresh_token":"rt-2","expires_in":7200}',
+        '{"id":"9","name":"n","email":"e@x.com","plan":"pro","status":"active"}',
+        captured)
+    fields = _run(p.refresh_account_auth({"refresh_token": "rt-1"}, None))
+    assert fields["access_token"] == "at-new"
+    assert fields["refresh_token"] == "rt-2"
+    assert fields["user_email"] == "e@x.com"
+    assert captured["token_body"]["grant_type"] == "refresh_token"
 
 
 # ==================== headers / 认证判定 ====================

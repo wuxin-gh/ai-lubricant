@@ -396,23 +396,27 @@ async def stop_auth_scanner():
     _auth_scanner_instances.clear()
 
 
-# ==================== refresh_auth 能力判定 ====================
+# ==================== 令牌刷新能力判定 ====================
 # 历史背景：内置 OAuth 渠道（copilot/codebuddy/atomcode/eaichat）已迁移为代码渠道 spec，
-# 它们在 spec 类上声明 SCHEDULED_REFRESH=True + refresh_auth 钩子。原本由「每日 10:00 定时
-# 刷新」直接遍历，现已并入下方**账号动作调度器**（refresh_auth 是自动合成的动作之一，频率
-# 由渠道「账号动作」面板配置）。检查登录态（不刷新）由 check_auth 在健康检测/定期
-# check_account 中完成，与刷新令牌职责分离。
+# 它们在 spec 类上声明 SCHEDULED_REFRESH=True + 刷新钩子。原本由「每日 10:00 定时刷新」直接
+# 遍历，现已并入下方**账号动作调度器**（令牌刷新是自动合成的任务之一，频率由「定时任务」
+# tab 的时间覆盖 / spec default 决定）。检查登录态（不刷新）由 check_auth 在健康检测/定期
+# check_account 中完成（纯探针，不换票），与刷新令牌职责分离。
 
 
 def _provider_supports_scheduled_refresh(provider_class) -> bool:
-    """渠道是否纳入每日定时刷新。
+    """渠道的令牌刷新任务是否默认纳入自动调度。
 
-    必须同时满足：显式声明 ``SCHEDULED_REFRESH=True``，且自己覆盖了 ``refresh_account_auth``
-    （≠ BaseProvider 的 501 桩）。后者排除纯 CustomProvider / 未声明 refresh_auth 钩子的代码
-    渠道——它们没有可刷新的令牌，调下去只会吃 501。
+    必须同时满足：显式声明 ``SCHEDULED_REFRESH=True``，且自己有刷新能力
+    （``refresh_token`` 纯钩子或覆盖了 ``refresh_account_auth`` ≠ BaseProvider 的 501 桩）。
+    后者排除纯 CustomProvider / 没有任何刷新钩子的代码渠道——它们没有可刷新的令牌，
+    调下去只会吃 501。
     """
     if not getattr(provider_class, "SCHEDULED_REFRESH", False):
         return False
+    hooks = getattr(provider_class, "_spec_hooks", None)
+    if isinstance(hooks, dict) and hooks.get("refresh_token") is not None:
+        return True
     return provider_class.refresh_account_auth is not BaseProvider.refresh_account_auth
 
 
@@ -458,14 +462,18 @@ _channel_task_instances: dict[str, object] = {}   # 渠道名 → 任务专用 p
 
 def _account_actions_meta(name: str, cfg: dict) -> list[dict]:
     """渠道可执行动作清单：spec 在 ``account_schema()["account_actions"]`` 声明的动作，
-    以及声明了 ``refresh_auth`` 钩子的渠道自动合成的 ``refresh_auth`` 动作。
+    以及声明了刷新钩子（``refresh_token`` 或旧复合 ``refresh_auth``）的渠道自动合成的刷新动作。
 
-    自动合成的 refresh_auth 与原每日 10:00 定时刷新对齐：``SCHEDULED_REFRESH=True`` 时
+    自动合成的刷新动作与原每日 10:00 定时刷新对齐：``SCHEDULED_REFRESH=True`` 时
     ``default.enabled=True``（纳入自动调度），否则只留手动按钮（spec 作者要手动刷新但
     不想被调度）。
 
-    **调度真相源是渠道代码（spec 的 ``default``）**：每条动作带一个解析好的 ``config``
-    （enabled/频率/daily_time/账号范围），供应商页只读展示 + 手动触发，不做用户覆盖。
+    **刷新槽位 id 统一成 ``refresh_token``**（refresh_auth 拆分定版）：spec 声明的
+    ``refresh_auth`` 与框架合成的都归这一个 id，调度器/注册表/手动触发只认
+    ``refresh_token``；``_run_account_action_once`` 两端 id 同义（旧端点与存量调用零改动）。
+
+    **调度真相源 = spec 的 ``default`` ∘ 渠道 ``task_schedules`` 时间覆盖**：每条动作带
+    解析好的 ``config``（enabled/频率/daily_time/账号范围），供应商页「定时任务」tab 只改时间。
     """
     try:
         schema = _provider_account_schema(name, cfg)
@@ -478,7 +486,11 @@ def _account_actions_meta(name: str, cfg: dict) -> list[dict]:
         if not isinstance(raw, dict):
             continue
         action_id = str(raw.get("id") or "").strip()
-        if not action_id or action_id in seen:
+        if not action_id:
+            continue
+        if _is_refresh_task_id(action_id):
+            action_id = _REFRESH_TASK_ID
+        if action_id in seen:
             continue
         seen.add(action_id)
         display = raw.get("display")
@@ -489,34 +501,48 @@ def _account_actions_meta(name: str, cfg: dict) -> list[dict]:
             "display": display if isinstance(display, dict) else {"format": "none"},
             "default": raw.get("default") if isinstance(raw.get("default"), dict) else {},
         }
-        action["config"] = _account_action_config(action)
+        action["config"] = _account_action_config(action, cfg)
         actions.append(action)
-    if "refresh_auth" not in seen:
+    if _REFRESH_TASK_ID not in seen:
         try:
             provider_class = _get_provider_class(name, cfg)
-            supported = provider_class.refresh_account_auth is not BaseProvider.refresh_account_auth
+            supported = _channel_supports_token_refresh(provider_class)
         except Exception:
             supported = False
         if supported:
             action = {
-                "id": "refresh_auth",
-                "label": "刷新授权",
+                "id": _REFRESH_TASK_ID,
+                "label": "刷新 token",
                 "manual": True,
-                "display": {"format": "none", "label": "刷新授权"},
+                "display": {"format": "none", "label": "刷新 token"},
                 "default": {"enabled": _provider_supports_scheduled_refresh(provider_class),
                             "frequency_unit": "daily", "frequency_value": 1,
                             "daily_time": "10:00"},  # 对齐原每日 10:00 定时刷新的语义
             }
-            action["config"] = _account_action_config(action)
+            action["config"] = _account_action_config(action, cfg)
             actions.append(action)
     return actions
 
 
-def _account_action_config(action: dict) -> dict:
-    """该动作的生效调度配置 = **spec 声明的 ``default``**（渠道代码定义，不做用户覆盖）。
+def _account_action_config(action: dict, cfg: dict | None = None) -> dict:
+    """该动作的生效调度配置 = **spec 声明的 ``default``** ∘ **渠道 ``task_schedules`` 时间覆盖**。
 
-    供应商页只读展示这份解析结果 + 手动触发；要改频率/时刻/账号范围改渠道源码里的
-    ``account_actions[].default``。缺省归一为 daily 10:00 / 全账号。
+    spec 的 ``account_actions[].default`` 是默认值真相源（渠道代码定义）；管理端「定时任务」
+    tab 允许用户**只改时间**（frequency_unit / frequency_value / daily_time），覆盖值落在
+    渠道配置 JSONB 的 ``task_schedules`` 键（见 ``_normalize_task_schedules``）。两者不斗：
+    时间三字段 task_schedules 赢，``enabled`` 与账号范围仍归 spec（用户不改开关）。
+    缺省归一为 daily 10:00 / 全账号。
+    """
+    # 用户时间覆盖（task_schedules）最后叠上：只有三个时间字段，enabled 不受影响。
+    return _apply_task_time_override(
+        _account_action_default_config(action), _task_schedule_of(cfg, action.get("id")))
+
+
+def _account_action_default_config(action: dict) -> dict:
+    """spec 声明的 ``default`` 解析结果（**不含** task_schedules 用户覆盖）。
+
+    注册表的 ``default`` 字段用它（前端「单行恢复默认」要拿到的正是 spec 原始兜底），
+    而 ``config`` 字段用 ``_account_action_config``（叠加用户时间覆盖后的生效值）。
     """
     base = {"enabled": True, "frequency_unit": "daily", "frequency_value": 1, "accounts": [], "daily_time": "10:00"}
     default = action.get("default") or {}
@@ -540,6 +566,418 @@ def _account_action_config(action: dict) -> dict:
     base["accounts"] = [u.strip() for u in (default.get("accounts") or [])
                         if isinstance(u, str) and u.strip()]
     return base
+
+
+# ==================== 渠道定时任务注册表（「定时任务」tab 数据源）====================
+#
+# 一个渠道的任务清单 = 内置任务（refresh_token / spec 声明的账号动作 checkin/sync_quota/…）
+#   + spec 声明的渠道任务（SCHEDULED_TASKS，含清理会话）+ 框架任务（health_check 体检 /
+#   scheduled_test 定时检测），合并成**一份**列表由 GET /admin/providers/{name}/base 下发。
+# 全局循环（模型目录刷新 refresh_models_loop / 响应日志清理 clean_response_loop）**不进
+# tab**——它们不属于任何渠道，进了会误导成「每渠道可配」。
+#
+# 任务 id 不标准化（credit_checkin / sync_balance / streak / refresh_headers / claim_trial
+# / claim_gift / sync_plan / …历史各异），注册表必须容忍任意 id：id 只作覆盖键与触发键，
+# 从不参与语义判断（唯一有语义的两个 id 是框架保留的 refresh_token / clear_conversations）。
+#
+# 用户只能改时间：frequency_unit / frequency_value / daily_time → 存渠道配置 JSONB 的
+# ``task_schedules`` = {task_id: {...}}；spec 声明的 default 是兜底。无 accounts 白名单，
+# 账号过滤按状态自动判定（见 ``_account_task_allowed_by_state``）。
+
+#: 框架保留任务 id → 双语标签（内置/框架行由框架供给；spec 声明的行用自己的 label）。
+_FRAMEWORK_TASK_LABELS: dict[str, dict[str, str]] = {
+    "refresh_token": {"zh": "刷新 token", "en": "Refresh token"},
+    "clear_conversations": {"zh": "清理会话", "en": "Clear conversations"},
+    "health_check": {"zh": "健康检查", "en": "Health check"},
+    "scheduled_test": {"zh": "定时模型检测", "en": "Scheduled model test"},
+}
+
+#: 令牌刷新的规范 id 与旧复合别名——同一件事（换票）的两个名字，注册表合成一行。
+_REFRESH_TASK_ID = "refresh_token"
+_LEGACY_REFRESH_IDS = ("refresh_token", "refresh_auth")
+
+
+def _task_bilingual_label(raw, task_id: str) -> dict[str, str]:
+    """任务说明归一为双语 ``{"zh","en"}``。
+
+    spec 可以写 ``label="每日签到"``（单串，中英同值）或 ``label={"zh":…,"en":…}``；
+    内置/框架行没声明时取框架词表；都没有就回落 id 字面量（注册表永不缺 label）。
+    """
+    zh = en = ""
+    if isinstance(raw, dict):
+        zh = str(raw.get("zh") or "").strip()
+        en = str(raw.get("en") or "").strip()
+    elif isinstance(raw, str):
+        zh = en = raw.strip()
+    if not zh and not en:
+        fw = _FRAMEWORK_TASK_LABELS.get(task_id) or {}
+        zh, en = fw.get("zh", ""), fw.get("en", "")
+    if not zh:
+        zh = en or task_id
+    if not en:
+        en = zh
+    return {"zh": zh, "en": en}
+
+
+def _normalize_task_schedules(raw) -> dict:
+    """校验并归一渠道配置里的 ``task_schedules``（PUT/创建入口用，非法即 400）。
+
+    形态 = ``{task_id: {"frequency_unit","frequency_value","daily_time"}}``：
+    - task_id 容忍任意字面量（与 spec 声明的 id / 动作 id 对齐，注册表不预先枚举）。
+    - 只收三个时间字段；``enabled`` / ``accounts`` 不接受（开关与范围归 spec）。
+    - frequency_unit ∈ daily|minutes|hours；minutes/hours 必带正整数 frequency_value
+      （对齐 ``validate_scheduled_tasks`` 的词汇口径），daily 必带合法 "HH:MM"。
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=400, detail="task_schedules 必须是对象")
+    out: dict[str, dict] = {}
+    for key, value in raw.items():
+        task_id = str(key or "").strip()
+        if not task_id or not task_id.replace("_", "").replace("-", "").isalnum():
+            raise HTTPException(status_code=400, detail=f"task_schedules 任务 id 非法：{key!r}")
+        if value is None:
+            continue
+        if not isinstance(value, dict):
+            raise HTTPException(status_code=400, detail=f"task_schedules.{task_id} 必须是对象")
+        unknown = set(value) - {"frequency_unit", "frequency_value", "daily_time"}
+        if unknown:
+            raise HTTPException(
+                status_code=400,
+                detail=f"task_schedules.{task_id} 只接受时间字段，收到：{sorted(unknown)}"
+            )
+        entry: dict[str, object] = {}
+        unit = value.get("frequency_unit")
+        if unit is not None:
+            unit = str(unit).strip().lower()
+            if unit not in ("daily", "minutes", "hours"):
+                raise HTTPException(status_code=400,
+                                    detail=f"task_schedules.{task_id}.frequency_unit 非法：{unit!r}")
+            entry["frequency_unit"] = unit
+        fv = value.get("frequency_value")
+        if fv is not None:
+            if isinstance(fv, bool):
+                raise HTTPException(status_code=400, detail=f"task_schedules.{task_id}.frequency_value 必须是正整数")
+            try:
+                fv = int(fv)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail=f"task_schedules.{task_id}.frequency_value 必须是正整数")
+            if fv <= 0:
+                raise HTTPException(status_code=400, detail=f"task_schedules.{task_id}.frequency_value 必须是正整数")
+            entry["frequency_value"] = fv
+        dt = value.get("daily_time")
+        if dt is not None:
+            hh, mm = _parse_daily_time(dt)
+            if str(dt).strip() != f"{hh:02d}:{mm:02d}" and not _daily_time_valid(dt):
+                raise HTTPException(status_code=400,
+                                    detail=f"task_schedules.{task_id}.daily_time 非法：{dt!r}（应为 \"HH:MM\"）")
+            entry["daily_time"] = f"{hh:02d}:{mm:02d}"
+        # minutes/hours 到点后要能算间隔：要么本次带上 frequency_value，
+        # 要么渠道已有既存覆盖/默认提供 —— 这里只保证「unit 与 value 不成对缺失」。
+        unit_final = entry.get("frequency_unit")
+        if unit_final in ("minutes", "hours") and "frequency_value" not in entry:
+            raise HTTPException(
+                status_code=400,
+                detail=f"task_schedules.{task_id} 使用 {unit_final} 时必须带 frequency_value"
+            )
+        out[task_id] = entry
+    return out
+
+
+def _daily_time_valid(raw) -> bool:
+    """严格判断 "HH:MM"（``_parse_daily_time`` 非法会回落 10:00，不能用来区分合法/非法）。"""
+    try:
+        hh_s, mm_s = str(raw).strip().split(":")[:2]
+        return 0 <= int(hh_s) <= 23 and 0 <= int(mm_s) <= 59
+    except (TypeError, ValueError):
+        return False
+
+
+def _task_schedule_of(cfg: dict | None, task_id) -> dict:
+    """该任务的用户时间覆盖（渠道配置 ``task_schedules`` 里的一条），没有返回 {}。
+
+    读取路径宽松：整段不是对象/单条不是对象都当没配（不抛）——写路径已校验，
+    读路径炸掉会把渠道详情接口/调度循环拖死。
+    """
+    if not isinstance(cfg, dict) or not task_id:
+        return {}
+    schedules = cfg.get("task_schedules")
+    if not isinstance(schedules, dict):
+        return {}
+    entry = schedules.get(str(task_id))
+    return dict(entry) if isinstance(entry, dict) else {}
+
+
+def _apply_task_time_override(base: dict, override: dict | None) -> dict:
+    """把时间覆盖叠到解析好的默认配置上：**只覆盖出现的三个时间字段**。
+
+    ``overridden`` 标记告诉前端这一行是不是被用户改过（展示「已自定义」+ 单行恢复默认）。
+    """
+    result = dict(base)
+    changed = False
+    if override:
+        unit = str(override.get("frequency_unit") or "").strip().lower()
+        if unit in ("daily", "minutes", "hours"):
+            result["frequency_unit"] = unit
+            changed = True
+        if override.get("frequency_value") is not None:
+            try:
+                fv = int(override["frequency_value"])
+                if fv > 0:
+                    result["frequency_value"] = fv
+                    changed = True
+            except (TypeError, ValueError):
+                pass
+        if override.get("daily_time"):
+            hh, mm = _parse_daily_time(override["daily_time"])
+            result["daily_time"] = f"{hh:02d}:{mm:02d}"
+            changed = True
+    # 单位换算一致性：daily 之外的单位不需要 daily_time，但保留值无妨（前端按 unit 取用）；
+    # minutes/hours 缺 frequency_value 时兜 1，防止到点判定拿到 0。
+    if result.get("frequency_unit") in ("minutes", "hours"):
+        try:
+            result["frequency_value"] = max(1, int(result.get("frequency_value") or 1))
+        except (TypeError, ValueError):
+            result["frequency_value"] = 1
+    result["overridden"] = changed
+    return result
+
+
+def _is_refresh_task_id(task_id) -> bool:
+    """令牌刷新槽位判定：规范 id ``refresh_token`` 与旧复合别名 ``refresh_auth`` 同一件事。"""
+    return str(task_id or "") in _LEGACY_REFRESH_IDS
+
+
+def _channel_supports_token_refresh(provider_class) -> bool:
+    """渠道能不能换票（注册表要不要列 refresh_token 行）。
+
+    三种形态任一即真：spec 声明了纯令牌钩子 ``refresh_token``（迁移后形态）、声明了旧复合
+    钩子 ``refresh_auth``（未迁移形态，回落用）、或类上覆盖了 ``refresh_account_auth``
+    （内置渠道/手写 Provider 类，≠ BaseProvider 的 501 桩）。
+    """
+    hooks = getattr(provider_class, "_spec_hooks", None)
+    if isinstance(hooks, dict):
+        if hooks.get("refresh_token") is not None or hooks.get("refresh_auth") is not None:
+            return True
+    try:
+        return provider_class.refresh_account_auth is not BaseProvider.refresh_account_auth
+    except Exception:  # noqa: BLE001 - 类取不到就当不支持
+        return False
+
+
+def _channel_token_refresh_method(provider_class) -> str:
+    """refresh_token 行显示的钩子名：有纯令牌钩子就是 refresh_token，否则旧复合 refresh_auth。"""
+    hooks = getattr(provider_class, "_spec_hooks", None)
+    if isinstance(hooks, dict) and hooks.get("refresh_token") is not None:
+        return "refresh_token"
+    return "refresh_auth"
+
+
+def _account_task_allowed_by_state(state, task_id) -> bool:
+    """账号状态门控（任务书定版矩阵，spec/调度侧共用）：
+
+    - **已停用（disabled）** → 什么都不跑。
+    - **凭证失效 / 未认证（credential_invalid，含 is_init()=False 的「未认证」）**
+      → 只跑「刷新 token」：refresh_token 是唯一恢复出口，其余任务拿死票打上游必失败还烧号。
+    - 其余（available / checking / **quota_exhausted** / **frozen**）→ 所有任务照跑。
+      额度耗尽只挡聊天选号，不挡后台任务——签到是耗尽号唯一的解冻通道，必须跑。
+    """
+    if state is None:
+        return True
+    if state is AccountState.DISABLED:
+        return False
+    if state is AccountState.CREDENTIAL_INVALID:
+        return _is_refresh_task_id(task_id)
+    return True
+
+
+def _task_last_run_at(name: str, task_id: str, source: str):
+    """该任务上次点火时刻（epoch 秒，内存态；进程重启即清，与既有调度器同口径，不建表）。"""
+    if source == "framework":
+        if task_id == "health_check":
+            return ModelClientPool.last_health_check_triggered_at(name)
+        if task_id == "scheduled_test":
+            return ModelClientPool.last_scheduled_test_triggered_at(name)
+        return None
+    return _action_last_run.get((name, task_id))
+
+
+def _task_last_result_summary(name: str, task_id: str) -> dict | None:
+    """该任务最近一次执行结果摘要（跨账号取最新一条；内存态，无记录返回 None）。
+
+    ``_action_last_result`` 的键是 (渠道, 动作, 账号)——账号级。注册表是渠道级一行，
+    所以这里聚合：取时间最新的一条，附带本轮成功/失败账号计数，供 tab 直接显示。
+    """
+    entries = [(key, value) for key, value in _action_last_result.items()
+               if key[0] == name and key[1] == task_id]
+    if not entries:
+        return None
+    latest = max(entries, key=lambda item: (item[1] or {}).get("at") or 0)[1] or {}
+    summary = {
+        "at": latest.get("at"),
+        "ok": bool(latest.get("ok")),
+        "error": str(latest.get("error") or ""),
+    }
+    if latest.get("status"):
+        summary["status"] = latest.get("status")
+        summary["detail"] = latest.get("detail")
+    ok_accounts = sum(1 for _, value in entries if (value or {}).get("ok"))
+    summary["accounts_total"] = len(entries)
+    summary["accounts_ok"] = ok_accounts
+    return summary
+
+
+def _channel_task_registry(name: str, cfg: dict, provider_class=None) -> list[dict]:
+    """渠道定时任务注册表（「定时任务」tab 的数据源）：内置 + spec 声明 + 框架，合并成一份。
+
+    每行字段：
+    - ``id`` 任务 id（覆盖键 + 触发键；令牌行规范成 ``refresh_token``）
+    - ``label`` 双语 ``{"zh","en"}``（spec 声明优先，内置/框架行用框架词表）
+    - ``method`` 实际调用的 spec 钩子 / 任务方法名
+    - ``source`` builtin（内置）/ spec（spec 声明的动作或渠道任务）/ framework（框架循环）
+    - ``scope`` account=逐账号执行（走账号动作分发）；channel=渠道级一次（走任务分发）；
+      framework=框架自有循环（管理端只展示与改时间，执行仍由自有 loop 驱动）
+    - ``default`` 默认频率（spec 声明的 default 解析结果，含 enabled 与 accounts）
+    - ``config`` 生效频率 = default ∘ task_schedules（时间三字段用户可改，其余不变）
+    - ``overridden`` 是否被用户改过时间
+    - ``last_run_at`` 上次点火（epoch 秒，内存态）
+    - ``last_result`` 最近一次执行结果摘要（账号动作类才有；框架行无统一记录则不给）
+
+    去重按 id 先到先得，顺序=令牌刷新 → 账号动作（spec 声明）→ 渠道任务（SCHEDULED_TASKS）
+    → 清理会话 → 框架两行。渠道禁用/非代码渠道照样能列（框架两行与配置无关）。
+    """
+    if provider_class is None:
+        try:
+            provider_class = _get_provider_class(name, cfg)
+        except Exception:  # noqa: BLE001 - 源码写挂时注册表只降级不报错
+            provider_class = None
+
+    rows: list[dict] = []
+    seen: set[str] = set()
+
+    def _row(task_id, label, method, source, scope, default) -> dict:
+        # default 是 spec 原始兜底（不含用户覆盖）；config = default ∘ task_schedules。
+        base_default = {k: v for k, v in dict(default).items() if k != "overridden"}
+        config = _apply_task_time_override(base_default, _task_schedule_of(cfg, task_id))
+        row = {
+            "id": task_id,
+            "label": _task_bilingual_label(label, task_id),
+            "method": method,
+            "source": source,
+            "scope": scope,
+            "default": base_default,
+            "config": config,
+            "overridden": bool(config.get("overridden")),
+            "last_run_at": _task_last_run_at(name, task_id, source),
+        }
+        if source != "framework":
+            summary = _task_last_result_summary(name, task_id)
+            if summary:
+                row["last_result"] = summary
+        return row
+
+    def _add(row: dict) -> None:
+        if row["id"] in seen:
+            return
+        seen.add(row["id"])
+        rows.append(row)
+
+    # ── 1. 内置：refresh_token（唯一有权碰 refresh_token 的任务）────────────
+    #    spec 若在 account_actions 里显式声明了 refresh_auth/refresh_token，
+    #    那份 default/label 就是这一行的配置（同一个刷新槽位，不另开一行、不双调度）。
+    declared_refresh: dict | None = None
+    for raw in (_provider_account_schema(name, cfg).get("account_actions") or []) if provider_class is not None else []:
+        if isinstance(raw, dict) and _is_refresh_task_id(raw.get("id")):
+            declared_refresh = raw
+            break
+    if provider_class is not None and _channel_supports_token_refresh(provider_class):
+        default = {
+            "enabled": _provider_supports_scheduled_refresh(provider_class),
+            "frequency_unit": "daily", "frequency_value": 1, "daily_time": "10:00", "accounts": [],
+        }
+        label = None
+        if declared_refresh is not None:
+            # spec 显式声明了刷新动作：用它的 default 解析结果覆盖框架兜底
+            default = _account_action_default_config({
+                "id": _REFRESH_TASK_ID,
+                "default": declared_refresh.get("default") if isinstance(declared_refresh.get("default"), dict) else {},
+            })
+            label = declared_refresh.get("label")
+        _add(_row(_REFRESH_TASK_ID, label, _channel_token_refresh_method(provider_class),
+                  "builtin", "account", default))
+
+    # ── 2. spec 声明的账号动作（id 不标准化，任意都收）─────────────────────
+    if provider_class is not None:
+        for meta in _account_actions_meta(name, cfg):
+            action_id = str(meta.get("id") or "")
+            if _is_refresh_task_id(action_id):
+                continue        # 已并进 refresh_token 行
+            # default 用 spec 原始兜底（meta 的 default 是 spec 声明本身），
+            # 用户时间覆盖由 _row 内部从 cfg.task_schedules 叠上。
+            _add(_row(action_id, meta.get("label"), "perform_action", "spec", "account",
+                      _account_action_default_config(meta)))
+
+    # ── 3. spec 声明的渠道定时任务（SCHEDULED_TASKS，原站点 register_task 的移植）──
+    for task in _channel_tasks_meta(provider_class):
+        default = _account_action_default_config({
+            "id": task["id"],
+            "default": {
+                "enabled": task.get("enabled", True),
+                "frequency_unit": task.get("frequency_unit"),
+                "frequency_value": task.get("frequency_value"),
+                "daily_time": task.get("daily_time"),
+            },
+        })
+        _add(_row(task["id"], task.get("label"), task["id"], "spec", "channel", default))
+
+    # ── 4. 内置：清理会话（仅 spec 注册了钩子且**没有**用 SCHEDULED_TASKS 自己接走）──
+    # 5 个有实现的 spec（eaichat/catpaw/duanyan/duckai/inkstone）已把清理搬进 SCHEDULED_TASKS
+    # （id 多为 cleanup_conversations）——那种形态上面第 3 步已给出行，这里不再合成第二行
+    # （否则同一件事两个入口双调度）。本行只兜「声明了钩子但忘了声明任务」的迁移中间态。
+    if provider_class is not None and "clear_conversations" not in seen \
+            and _channel_clear_conversations_registered(provider_class):
+        default = {"enabled": True, "frequency_unit": "daily", "frequency_value": 1,
+                   "daily_time": "03:00", "accounts": []}
+        _add(_row("clear_conversations", None, "clear_conversations", "builtin", "channel", default))
+
+    # ── 5. 框架：健康检查（check_account_loop）/ 定时检测（scheduled_test_loop）──
+    hc_cfg = cfg.get("health_check") if isinstance(cfg.get("health_check"), dict) else {}
+    try:
+        hc_minutes = max(1, int(hc_cfg.get("interval_minutes") or 30))
+    except (TypeError, ValueError):
+        hc_minutes = 30
+    _add(_row("health_check", None, "health_check", "framework", "framework",
+              {"enabled": hc_cfg.get("enabled", True) is not False,
+               "frequency_unit": "minutes", "frequency_value": hc_minutes,
+               "daily_time": "10:00", "accounts": []}))
+
+    st_cfg = cfg.get("scheduled_test") if isinstance(cfg.get("scheduled_test"), dict) else {}
+    st_unit = str(st_cfg.get("frequency_unit") or "minutes").lower()
+    if st_unit not in ("daily", "minutes", "hours"):
+        st_unit = "minutes"
+    try:
+        st_value = max(1, int(st_cfg.get("frequency_value") or 30))
+    except (TypeError, ValueError):
+        st_value = 30
+    hh, mm = _parse_daily_time(st_cfg.get("daily_time"))
+    _add(_row("scheduled_test", None, "scheduled_test", "framework", "framework",
+              {"enabled": bool(st_cfg.get("enabled")),
+               "frequency_unit": st_unit, "frequency_value": st_value,
+               "daily_time": f"{hh:02d}:{mm:02d}", "accounts": []}))
+
+    return rows
+
+
+def _channel_clear_conversations_registered(provider_class) -> bool:
+    """spec 有没有注册会话清理：按**钩子表**判定，不看方法在不在。
+
+    适配器 ``clear_conversations`` 已改 presence 注入，但未声明的渠道仍继承
+    ``BaseProvider.clear_conversations`` 的 0 空壳，hasattr 恒真会误报；只有
+    ``_spec_hooks`` 里的才是作者真写了实现。非代码渠道（内置）没有钩子表 → 不列。
+    """
+    hooks = getattr(provider_class, "_spec_hooks", None)
+    return isinstance(hooks, dict) and hooks.get("clear_conversations") is not None
 
 
 def _provider_instance_for_account(name: str, cfg: dict, account: dict):
@@ -596,16 +1034,31 @@ def _account_action_due(last_run: float, acfg: dict, now: float) -> bool:
 
 def _channel_tasks_meta(provider_class) -> list[dict]:
     """代码渠道声明的渠道定时任务（spec 的 ``SCHEDULED_TASKS``，原站点
-    ``register_task`` 的移植）。返回 spec 端规范化后的任务表（validate_scheduled_tasks
-    已校验）。内置/非代码渠道返回空。"""
+    ``register_task`` 的移植）。返回 spec 端**规范化**后的任务表（``validate_scheduled_tasks``
+    已校验：补默认单位/值、收口 enabled、透传 label/description）。内置/非代码渠道返回空。
+
+    规范化在加载期已跑过一次（``validate_spec``），这里再跑一次是幂等的——但**必须**跑：
+    消费方（任务注册表 / 调度器）依赖规范化后的 ``frequency_unit`` 兜底（spec 可只写
+    ``frequency_value`` 不写 unit），拿原始 dict 会到点判定拿到空 unit。
+    """
     if not getattr(provider_class, "is_custom_providers", False) and not getattr(
         provider_class, "PROVIDER_NAME", ""
     ):
         return []
-    tasks = getattr(provider_class, "SCHEDULED_TASKS", None)
+    spec = getattr(provider_class, "spec", None)
+    if spec is None:
+        return []
+    tasks = getattr(spec, "SCHEDULED_TASKS", None) or getattr(provider_class, "SCHEDULED_TASKS", None)
     if not tasks:
         return []
-    return list(tasks)
+    try:
+        from providers.code_spec import validate_scheduled_tasks
+        return validate_scheduled_tasks(
+            getattr(provider_class, "PROVIDER_NAME", "") or "channel", spec)
+    except Exception as exc:  # noqa: BLE001 - 校验已过加载期；这里炸了只降级不拖垮注册表
+        logger.warning(f"[channel-task] {getattr(provider_class, 'PROVIDER_NAME', '?')} "
+                       f"SCHEDULED_TASKS 规范化失败：{exc}")
+        return [dict(t) for t in tasks if isinstance(t, dict)]
 
 
 async def _run_channel_task(name: str, task: dict) -> None:
@@ -615,29 +1068,39 @@ async def _run_channel_task(name: str, task: dict) -> None:
     池外临时实例 + 兜底 Channel，能读 owner_user_id 等渠道级字段，浏览器门 p.run_js
     的 owner 收窄语义和正常渠道实例一致）。异常只 warning，不抛回调度循环
     （单任务失败不该炸循环，对齐原站点 tick_tasks 的语义）。
+
+    执行结果记进 ``_action_last_result``（渠道级任务用空串当账号位），任务注册表的
+    ``last_result`` 据此显示——账号动作有结果、渠道任务也有结果，tab 一份口径。
     """
     task_id = task["id"]
     try:
         cfg = await _read_provider_config(name)
         provider_class = _get_provider_class(name, cfg)
         spec = getattr(provider_class, "spec", None)
-        if spec is None:
-            logger.warning(f"[channel-task] {name}/{task_id}: 无 spec 类")
-            return
-        from providers.code_spec import _spec_plain_callable
-        fn = _spec_plain_callable(spec, task_id)
+        fn = None
+        if spec is not None:
+            from providers.code_spec import _spec_plain_callable
+            fn = _spec_plain_callable(spec, task_id)
         if fn is None:
-            logger.warning(f"[channel-task] {name}/{task_id}: 方法不存在")
-            return
+            # spec 没有（内置渠道 / 非任务方法名）→ 回落渠道实例方法（注册了会话清理的
+            # 代码渠道其实总走 spec 分支；这里给 clear_conversations 这类「钩子即任务」
+            # 留一条实例级通道，也兜住未来注册表新增的内置渠道级任务）。
+            fn = getattr(provider_class, task_id, None)
+            if fn is None or not callable(fn):
+                logger.warning(f"[channel-task] {name}/{task_id}: 方法不存在")
+                _record_account_action_result(name, task_id, "", False, f"spec 里没有方法 {task_id}")
+                return
         p = _build_scanner_instance(name, cfg)
         result = fn(p)
         if inspect.isawaitable(result):
             await result
         logger.info(f"[channel-task] {name}/{task_id} 完成")
+        _record_account_action_result(name, task_id, "", True)
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[channel-task] {name}/{task_id} 失败: {type(exc).__name__}: {exc}")
+        _record_account_action_result(name, task_id, "", False, f"{type(exc).__name__}: {exc}")
 
 
 def _parse_daily_time(raw) -> tuple[int, int]:
@@ -698,7 +1161,10 @@ async def _run_account_action_once(name: str, action_id: str, account: dict,
     """执行单账号单动作并窄写落库。返回 ``{ok, error, status, merged}``；不抛异常。
 
     分发：
-    - ``refresh_auth`` → ``provider.refresh_account_auth``（要求 spec 覆盖了该钩子）；
+    - ``refresh_token`` / 旧 ``refresh_auth``（**同一刷新槽位的两个 id**，见
+      ``_account_actions_meta`` 归一）→ 纯 token 优先：spec 声明了 ``refresh_token`` 钩子
+      就只换票（拆分定版，「刷新账号信息」按钮同此路径），没有才回落旧复合
+      ``refresh_auth``（令牌+签到+额度，迁移期兼容，全部 spec 迁完后删除）；
     - 其它 → 先过 ``checkin_condition`` 条件门（spec 声明才有）→ ``perform_account_action``。
 
     签到类动作的结构化契约（spec 按 ``_checkin_status``/``_checkin_detail`` 返回）：
@@ -713,6 +1179,10 @@ async def _run_account_action_once(name: str, action_id: str, account: dict,
     """
     cfg = cfg or await _read_provider_config(name)
     username = account.get("username") or ""
+    # 刷新槽位 id 归一：注册表/调度用规范 id，但手动端点与 _action_last_result 的存量键
+    # 仍可能是 refresh_auth —— 两处都认，结果记录统一写规范 id（避免同一动作两个 last_run 键）。
+    is_refresh = _is_refresh_task_id(action_id)
+    action_id = _REFRESH_TASK_ID if is_refresh else action_id
     ok = False
     error = ""
     status = 0
@@ -721,13 +1191,18 @@ async def _run_account_action_once(name: str, action_id: str, account: dict,
     merged = dict(account)
     try:
         provider = _provider_instance_for_account(name, cfg, account)
-        if action_id == "refresh_auth":
-            # 按类比对（实例访问会得到 bound method，`is` 恒不等），与
-            # _provider_supports_scheduled_refresh 同口径：没覆盖 refresh_account_auth
-            # 就是 BaseProvider 的 501 桩，调下去只会 501。
-            if type(provider).refresh_account_auth is BaseProvider.refresh_account_auth:
+        if is_refresh:
+            # 按类比对（实例访问会得到 bound method，`is` 恒不等）判「有没有实现刷新」。
+            # 纯 token 钩子在 → 走 refresh_account_token（只换票）；不在 → 回落复合
+            # refresh_account_auth（未迁移 spec）。适配器已在 refresh_account_auth 里做过
+            # 同序回落，这里显式分流是为了让「只声明 refresh_token 的 spec」也走得通。
+            token_fn = getattr(provider, "refresh_account_token", None)
+            if token_fn is not None:
+                updates = await token_fn(dict(account), cfg)
+            elif type(provider).refresh_account_auth is not BaseProvider.refresh_account_auth:
+                updates = await provider.refresh_account_auth(dict(account), cfg)
+            else:
                 raise HTTPException(status_code=400, detail="该渠道未实现刷新授权")
-            updates = await provider.refresh_account_auth(dict(account), cfg)
         else:
             fn = getattr(provider, "perform_account_action", None)
             if fn is None:
@@ -812,7 +1287,7 @@ async def _run_account_action_once(name: str, action_id: str, account: dict,
         # 刷新账号信息成功 = 重新换出新凭证：凭证失效条件态在此清除（唯一合法清点之一）。
         # 签到/额度同步成功只清 quota（上面 clear_runtime_freeze_on_success 已含），
         # 不在此误清 credential（refresh_token 可能仍死，只有真正换票成功才算复活）。
-        if action_id == "refresh_auth" and ok:
+        if is_refresh and ok:
             pool = ModelClientPool.get_provider_pool(name)
             if pool is not None and hasattr(pool, "clear_credential_condition"):
                 if pool.clear_credential_condition(username):
@@ -925,17 +1400,21 @@ async def _account_action_loop():
                     cfg = await _read_provider_config(name)
                 except Exception:
                     continue
-                # 渠道定时任务（spec SCHEDULED_TASKS，原站点 register_task 的移植）。
-                # 独立于账号动作：纯保活渠道（无账号动作、无账号）也要跑，故放在
-                # 账号动作分支的 continue 之前。任务体是分钟级浏览器操作，异步起跑
-                # 不阻塞调度循环；同一 (渠道, 任务) 在途去重。
+                # ── 渠道级任务（spec SCHEDULED_TASKS + 注册的会话清理）──────────────
+                # 调度真相源 = 任务注册表（与「定时任务」tab 同一份 _channel_task_registry）：
+                # tab 显示什么、循环就跑什么，不会出现「页面上有的任务后台不跑」。
+                # 只取 scope=channel 的行（framework 行由各自 loop 驱动，account 行走下面
+                # 账号动作分支）。独立于账号动作：纯保活渠道（无账号）也要跑。
+                # 任务体是分钟级浏览器操作，异步起跑不阻塞调度循环；同一 (渠道, 任务) 在途去重。
                 try:
-                    task_cls = _get_provider_class(name, cfg)
-                    for task in _channel_tasks_meta(task_cls):
-                        if task.get("enabled") is False:
+                    for row in _channel_task_registry(name, cfg):
+                        if row.get("scope") != "channel":
                             continue
-                        task_id = task["id"]
-                        if not _account_action_due(last_run.get((name, task_id), 0), task, now):
+                        task_id = row["id"]
+                        if row["config"].get("enabled") is False:
+                            continue
+                        if not _account_action_due(last_run.get((name, task_id), 0),
+                                                   row["config"], now):
                             continue
                         run_key = (name, task_id)
                         if run_key in _channel_task_running:
@@ -943,7 +1422,7 @@ async def _account_action_loop():
                         last_run[(name, task_id)] = now
                         _channel_task_running.add(run_key)
 
-                        async def _run_and_release(_name=name, _task=task, _key=run_key):
+                        async def _run_and_release(_name=name, _task=dict(row), _key=run_key):
                             try:
                                 await _run_channel_task(_name, _task)
                             finally:
@@ -963,8 +1442,8 @@ async def _account_action_loop():
                     continue
                 for meta in metas:
                     action_id = meta["id"]
-                    # config 已由 _account_actions_meta 解析（spec default，调度真相源）
-                    acfg = meta.get("config") or _account_action_config(meta)
+                    # config 已由 _account_actions_meta 解析（spec default ∘ task_schedules 时间覆盖）
+                    acfg = meta.get("config") or _account_action_config(meta, cfg)
                     if not acfg.get("enabled"):
                         continue
                     last = last_run.get((name, action_id), 0)
@@ -979,14 +1458,16 @@ async def _account_action_loop():
                         uname = (account.get("username") or "").strip()
                         if not uname or (scope and uname not in scope):
                             continue
-                        # 操作门控（自动调度路径）：消费类动作（签到/同步额度）在凭证失效态跳过——
-                        # refresh_token 已死，先换票必然失败、还烧号；唯一恢复出口是 refresh_auth。
-                        # quota_exhausted / frozen / cooling 都放行（凭证是好的，签到能成还能解冻）。
-                        if action_id != "refresh_auth":
-                            client = next((c for c in pool.clients if c.username == uname), None) if pool else None
-                            if client is not None and client.state() is AccountState.CREDENTIAL_INVALID:
-                                logger.info(f"[account-action] {name}/{uname} {action_id} 跳过：账号凭证失效")
-                                continue
+                        # 账号状态门控（任务书定版矩阵，见 _account_task_allowed_by_state）：
+                        # 已停用不跑（上面 switch 已滤）；凭证失效/未认证只跑刷新 token——
+                        # refresh_token 已死，签到/同步额度拿死票打上游必失败、还烧号；
+                        # quota_exhausted / frozen（时间冻结）都放行（凭证是好的，
+                        # 签到是耗尽号唯一的解冻通道，必须跑）。
+                        client = next((c for c in pool.clients if c.username == uname), None) if pool else None
+                        if client is not None and not _account_task_allowed_by_state(
+                                client.state(), action_id):
+                            logger.info(f"[account-action] {name}/{uname} {action_id} 跳过：账号状态 {client.state().value}")
+                            continue
                         key = (name, uname, action_id)
                         if key in _account_action_pending:
                             continue
@@ -1693,6 +2174,90 @@ async def _write_provider_base(name: str, cfg: dict, *, drop_accounts: bool = Fa
     """窄写渠道基础配置（只 UPSERT provider_configs 行，不碰 accounts 表）+ 广播 channel 事件。"""
     await CONFIG_STORE.write_provider_base_async(name, cfg, drop_accounts=drop_accounts)
     await _publish_channel_event(name)
+
+
+# ==================== 代码供应商源码更新记录 ====================
+
+def _code_fingerprint(code: str) -> str:
+    """源码指纹：比较「是否跟上次一样」只认指纹，不存第二份比较基准。
+
+    ``\\r\\n`` 统一成 ``\\n`` 再算——编辑器粘贴/换行差异不算内容变更，
+    否则「什么都没改点保存」也会记一条假记录。
+    """
+    normalized = (code or "").replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+async def _current_operator() -> tuple[str, str]:
+    """当前操作人 → ``(显示名, user_id)``。
+
+    C 端会话可解析时用 ``mc_users.name``（管理端审计里可读的名字）；应急 Bearer
+    admin token 或解析失败时回落 ``("admin", "")``——与 ``_log_operation`` 的
+    「管理员」口径一致，绝不把 token 片段当人名落库。
+    """
+    try:
+        cookie = _current_user_cookie.get()
+        if not cookie:
+            return ("admin", "")
+        from user_platform.config import settings as _compat_settings
+        if not _compat_settings.enabled:
+            return ("admin", "")
+        from user_platform.auth_service import auth_service
+        authed = await auth_service.resolve_session(cookie)
+        if authed is None:
+            return ("admin", "")
+        return (str(getattr(authed, "name", "") or "").strip() or "admin", str(authed.id))
+    except Exception:  # noqa: BLE001 — 解析失败按管理员兜底，不阻断保存
+        return ("admin", "")
+
+
+async def _record_code_revision_if_changed(name: str, old_code: str, new_code: str) -> bool:
+    """保存前调用：源码与上一版不同才把**旧源码**落一条历史。返回是否记录了。
+
+    旧源码为空（首次写入）不记——没有可回滚的内容，记一条空历史只是噪音。
+    失败只打日志、绝不阻断保存——历史记录是旁路能力，不能让它把渠道改坏。
+    """
+    if not (old_code or "").strip():
+        return False
+    if _code_fingerprint(old_code) == _code_fingerprint(new_code):
+        return False
+    try:
+        operator, operator_id = await _current_operator()
+        await PostgresClient.add_provider_code_revision(
+            name,
+            code=old_code or "",
+            code_hash=_code_fingerprint(old_code),
+            updated_by=operator,
+            updated_by_id=operator_id,
+        )
+        return True
+    except Exception:  # noqa: BLE001
+        logger.exception(f"[provider-code-revision] 记录渠道 {name} 源码历史失败（已忽略）")
+        return False
+
+
+@router.get("/providers/{name}/code-revisions")
+async def list_provider_code_revisions(name: str, token: str = Header(None, alias="Authorization")):
+    """源码更新记录列表（不含正文，正文走单条接口）。"""
+    user_id, is_admin = await _require_admin_or_user(token)
+    cfg = await _read_provider_base_config(name)
+    if not _provider_visible_to(cfg.get("owner_user_id"), user_id, is_admin):
+        raise HTTPException(status_code=404, detail="渠道不存在或无权访问")
+    rows = await PostgresClient.list_provider_code_revisions(name)
+    return {"ok": True, "provider": name, "revisions": rows}
+
+
+@router.get("/providers/{name}/code-revisions/{revision_id}")
+async def get_provider_code_revision(name: str, revision_id: int, token: str = Header(None, alias="Authorization")):
+    """单版源码详情（含正文），供前端查看/恢复前预览。"""
+    user_id, is_admin = await _require_admin_or_user(token)
+    cfg = await _read_provider_base_config(name)
+    if not _provider_visible_to(cfg.get("owner_user_id"), user_id, is_admin):
+        raise HTTPException(status_code=404, detail="渠道不存在或无权访问")
+    row = await PostgresClient.get_provider_code_revision(name, revision_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="该源码版本不存在")
+    return {"ok": True, "revision": row}
 
 
 async def _persist_account(name: str, account: dict):
@@ -2640,6 +3205,8 @@ _MAIN_CONFIG_PATCH_FIELDS = {
     "admin": {"session_duration_hours": None},
     "system": {"debug": None},
     "model_refresh": {"interval_minutes": None},
+    # message_delete 已退役（会话清理改由 spec SCHEDULED_TASKS 自管），此键不再被读取；
+    # 保留允许写只为兼容旧前端 payload，不会影响任何运行时行为。
     "message_delete": {"enabled": None, "interval_minutes": None},
     "log_retention": {"max_entries": None},
     "data_retention": {"log_days": None, "cleanup_hour": None},
@@ -3127,15 +3694,16 @@ async def update_model_refresh(interval_minutes: int = 30, token: str = Header(N
 
 
 @router.put("/config/main/message-delete")
-async def update_message_delete(enabled: bool, interval_minutes: int = 30, token: str = Header(None, alias="Authorization")):
-    """更新消息自动清理的开关与间隔（分钟）。"""
+async def update_message_delete(enabled: bool = False, interval_minutes: int = 30, token: str = Header(None, alias="Authorization")):
+    """【已退役】消息自动清理的全局开关与间隔。
+
+    旧框架循环（ModelClientPool.delete_message_loop / clean_message / 渠道 clear_conversation
+    键）整体退役，会话清理改由 spec 在 SCHEDULED_TASKS 声明任务自管（任务注册表 = 唯一通路）。
+    端点保留只为兼容旧前端：写入的 message_delete 段**不再被任何代码读取**，返回 200 不报错。
+    """
     await _require_admin(token)
-    cfg = _read_json(CONFIG_FILE)
-    cfg.setdefault("message_delete", {})["enabled"] = enabled
-    cfg["message_delete"]["interval_minutes"] = interval_minutes
-    _write_json(CONFIG_FILE, cfg)
-    await _log_operation(token, "update_message_delete", "main_config", "message_delete", None, {"enabled": enabled, "interval_minutes": interval_minutes})
-    return {"ok": True}
+    logger.info(f"[admin] message-delete 端点已退役，忽略写入 enabled={enabled} interval={interval_minutes}")
+    return {"ok": True, "deprecated": True}
 
 
 @router.put("/config/main/log-retention")
@@ -4220,6 +4788,53 @@ def _build_provider_models_map() -> dict[str, list[str]]:
     return mapping
 
 
+def _normalize_channel_config_values(name: str, cfg: dict, raw) -> dict:
+    """校验并归一用户提交的渠道配置变量值 → 扁平 ``{key: value}``。
+
+    - key 必须在 spec 声明的 ``account_schema().channel_config`` 里（未声明 = 400，
+      不做自由存储）；
+    - 类型按声明归一：bool → 真假值、int → 整数、string/select → 字符串（select
+      还要命中 options 之一）；
+    - 值为 None = 恢复声明 default（从字典里删键）。
+    """
+    declared = {}
+    try:
+        schema = _provider_account_schema(name, cfg)
+        for var in schema.get("channel_config") or []:
+            declared[str(var.get("key"))] = var
+    except Exception:  # noqa: BLE001 - spec 加载失败时无声明可校验，全部拒绝
+        declared = {}
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=400, detail="channel_config 必须是对象")
+    out: dict = {}
+    for key, value in raw.items():
+        key = str(key)
+        if key not in declared:
+            raise HTTPException(status_code=400, detail=f"channel_config 未声明的变量：{key!r}")
+        var = declared[key]
+        vtype = str(var.get("type") or "string")
+        if value is None:
+            continue  # None = 恢复默认 → 不落键
+        if vtype == "bool":
+            out[key] = bool(value) if not isinstance(value, str) else value.strip().lower() in ("1", "true", "yes", "on")
+        elif vtype == "int":
+            try:
+                out[key] = int(value)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail=f"channel_config[{key}] 必须是整数")
+        elif vtype == "select":
+            sval = str(value).strip()
+            allowed = {str(o.get("value")) for o in var.get("options") or []}
+            if allowed and sval not in allowed:
+                raise HTTPException(status_code=400, detail=f"channel_config[{key}] 取值不合法：{sval!r}")
+            out[key] = sval
+        else:
+            out[key] = str(value)
+    return out
+
+
 def _provider_base_response(name: str, cfg: dict) -> dict:
     chat_protocols = cfg.get("chat_protocols") or _normalize_chat_protocols(cfg)
     response = {
@@ -4228,7 +4843,8 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
         "enabled": cfg.get("enabled", True),
         "rate_limit": {"concurrent_per_account": 0, **(cfg.get("rate_limit", {}) or {})},
         "billing_mode": cfg.get("billing_mode", "token"),
-        "clear_conversation": cfg.get("clear_conversation", {}),
+        # clear_conversation 已退役（旧框架清理循环的渠道级开关，无消费者）；会话清理
+        # 现在由 spec 的 SCHEDULED_TASKS 声明任务自管，见 scheduled_tasks 注册表。
         "remark": cfg.get("remark", ""),
         "tags": _normalize_provider_tags(cfg.get("tags")),
         "website_url": cfg.get("website_url", ""),
@@ -4260,11 +4876,20 @@ def _provider_base_response(name: str, cfg: dict) -> dict:
         "health_check": cfg.get("health_check", {}),
         "scheduled_test": cfg.get("scheduled_test", {}),
         "last_scheduled_test_at": ModelClientPool.last_scheduled_test_triggered_at(name),
-        # 账号动作（签到 / 同步额度 / 刷新授权…）：spec 声明的动作清单 + 用户保存的频率/开关
-        # 覆盖 + 调度器上次点火时间。前端在「账号动作」面板按 meta.default 与 config 合并渲染。
-        # 账号动作（签到 / 同步额度 / 刷新授权…）：spec 声明的动作清单，每条带**解析好的
+        # ── 定时任务注册表（「定时任务」tab 的唯一数据源）──────────────────────
+        # 一个渠道的任务清单 = 内置（refresh_token / spec 动作 checkin/sync_quota/…）
+        #   + spec 声明（SCHEDULED_TASKS、清理会话）+ 框架（健康检查 / 定时检测），合并成
+        # 一份。全局循环（模型目录刷新 / 响应日志清理）不进表。
+        # 每行带 default（spec 兜底）与 config（叠了 task_schedules 用户时间覆盖后的生效值）。
+        # 用户只能改时间，写回 PUT /providers/{name}/custom 的 task_schedules 键。
+        "scheduled_tasks": _channel_task_registry(name, cfg),
+        "task_schedules": cfg.get("task_schedules") if isinstance(cfg.get("task_schedules"), dict) else {},
+        # 渠道配置变量的**用户已存值**（扁平 {key: value}）：前端基础配置 tab 据此回显
+        # 用户覆盖；声明清单走 account_schema().channel_config。值在 PUT custom 白名单校验。
+        "channel_config": cfg.get("channel_config") if isinstance(cfg.get("channel_config"), dict) else {},
+        # 账号动作（签到 / 同步额度 / 刷新 token…）：spec 声明的动作清单，每条带**解析好的
         # config**（enabled/频率/daily_time/账号范围）——调度配置由渠道代码定义，供应商页
-        # 只读展示 + 手动触发。另有调度器上次点火时间。
+        # 只读展示 + 手动触发。另有调度器上次点火时间。旧面板沿用这两个键，保留兼容。
         "account_actions_meta": _account_actions_meta(name, cfg),
         "account_action_last_runs": {
             action_id: ts for (provider_name, action_id), ts in _action_last_run.items()
@@ -5042,13 +5667,42 @@ def _normalize_account_schema(name: str, cfg: dict, schema: dict | None) -> dict
             "format": str(col.get("format") or ""),
         })
     base["model_info_columns"] = cols
-    # 渠道是否实现了 refresh_auth（覆盖 ≠ BaseProvider 的 501 桩）。前端据此显示/隐藏
-    # 「刷新授权」按钮——真相源是渠道代码，不能用 auth_start/add_methods 推断。
+    # 渠道配置变量声明：spec 在 account_schema()["channel_config"] 里声明渠道级变量
+    # （国内站/国际站开关这类），前端「基础配置」tab 据此渲染、用户可改，值落渠道
+    # 配置 JSONB 的 `channel_config` 键，spec 运行时 p._channel_get(key) 读取。
+    # 每项 {key, label(双语或串), type: bool|select|string|int, options?, default?, help?}。
+    # ⚠️ 声明真相源 = **spec 源码**（`schema` 形参），不吃 `cfg.account_schema` 存量快照的
+    # 覆盖——快照是保存时刻的序列化，spec 后加的变量会被旧快照静默抹掉（实测踩过：
+    # codebuddy 加了 deploy_region，存量快照没这份 → 前端永远看不到配置区）。
+    # cfg.account_schema 只给非 spec 渠道兜底声明用。
+    decl_source = (schema.get("channel_config") if isinstance(schema, dict) else None) \
+        or base.get("channel_config") or []
+    cvars = []
+    for var in decl_source:
+        if not isinstance(var, dict) or not var.get("key"):
+            continue
+        vtype = str(var.get("type") or "string").strip().lower()
+        if vtype not in ("bool", "select", "string", "int"):
+            vtype = "string"
+        options = []
+        if vtype == "select":
+            for opt in var.get("options") or []:
+                if isinstance(opt, dict) and "value" in opt:
+                    options.append({"value": opt["value"], "label": opt.get("label", opt["value"])})
+        cvars.append({
+            "key": str(var["key"]),
+            "label": var.get("label") or var["key"],
+            "type": vtype,
+            "options": options,
+            "default": var.get("default"),
+            "help": var.get("help", ""),
+        })
+    base["channel_config"] = cvars
+    # 渠道是否具备刷新能力（``refresh_token`` 纯钩子 或 覆盖 ≠ BaseProvider 的 501 桩）。
+    # 前端据此显示/隐藏「刷新账号信息」按钮——真相源是渠道代码，不能用 auth_start 推断。
     try:
         provider_class = _get_provider_class(name, cfg)
-        base["supports_refresh_auth"] = (
-            provider_class.refresh_account_auth is not BaseProvider.refresh_account_auth
-        )
+        base["supports_refresh_auth"] = _channel_supports_token_refresh(provider_class)
     except Exception:  # noqa: BLE001 - spec 加载失败时保守视为不支持，按钮不显示
         base["supports_refresh_auth"] = False
     return base
@@ -6529,7 +7183,12 @@ async def update_provider_account_auth_proxy(name: str, data: dict, token: str =
 
 @router.post("/providers/{name}/accounts/{username}/refresh-auth")
 async def refresh_provider_account_auth(name: str, username: str, token: str = Header(None, alias="Authorization")):
-    """手动刷新单账号 token（老端点保留；等价于执行 ``refresh_auth`` 账号动作）。"""
+    """手动刷新单账号 token（「刷新账号信息」按钮）。
+
+    走 ``refresh_token`` 刷新槽位：spec 声明了纯 token 钩子就**只换票**（拆分定版，
+    不再复合签到/同步额度）；只有旧复合 ``refresh_auth`` 的未迁移 spec 回落全刷。
+    （见 ``_run_account_action_once`` 的刷新分发与 401/403 归一口径。）
+    """
     admin_token = await _require_admin(token)
     cfg = await _read_provider_config(name)
     target = None
@@ -6539,7 +7198,7 @@ async def refresh_provider_account_auth(name: str, username: str, token: str = H
             break
     if target is None:
         raise HTTPException(status_code=404, detail=f"账号 '{username}' 不存在")
-    result = await _run_account_action_once(name, "refresh_auth", target, cfg)
+    result = await _run_account_action_once(name, _REFRESH_TASK_ID, target, cfg)
     if not result["ok"]:
         raise HTTPException(status_code=result.get("status") or 500, detail=result.get("error") or "刷新授权失败")
     merged = result["merged"]
@@ -6554,13 +7213,15 @@ async def run_provider_account_action(name: str, username: str, action_id: str,
     """手动执行单账号单动作（签到 / 同步额度 / 刷新授权…）。
 
     ``action_id`` 必须在渠道动作清单 ``_account_actions_meta`` 里（spec 声明或自动合成的
-    refresh_auth）；执行失败按 spec 抛出的 ``HTTPException`` 状态码回传（refresh_auth 路径
-    禁用 401/403——避免触发前端登录态踢出，见 memory admin-refresh-no-401-403）。
+    refresh_token；旧 ``refresh_auth`` 别名同义归一）；执行失败按 spec 抛出的 ``HTTPException``
+    状态码回传（刷新路径禁用 401/403——避免触发前端登录态踢出，见 memory admin-refresh-no-401-403）。
     """
     admin_token = await _require_admin(token)
     cfg = await _read_provider_config(name)
+    # 刷新槽位两个 id 同义：清单里规范成 refresh_token，但旧前端仍可能传 refresh_auth。
     known = {m["id"] for m in _account_actions_meta(name, cfg)}
-    if action_id not in known:
+    lookup_id = _REFRESH_TASK_ID if _is_refresh_task_id(action_id) else action_id
+    if lookup_id not in known:
         raise HTTPException(status_code=404, detail=f"渠道 '{name}' 未声明动作 '{action_id}'")
     target = None
     for account in cfg.get("accounts", []):
@@ -6589,8 +7250,10 @@ async def run_provider_account_actions_all(name: str, action_id: str,
     """
     admin_token = await _require_admin(token)
     cfg = await _read_provider_config(name)
+    # 刷新槽位两个 id 同义：清单规范成 refresh_token，旧前端传 refresh_auth 也照认。
     known = {m["id"] for m in _account_actions_meta(name, cfg)}
-    if action_id not in known:
+    lookup_id = _REFRESH_TASK_ID if _is_refresh_task_id(action_id) else action_id
+    if lookup_id not in known:
         raise HTTPException(status_code=404, detail=f"渠道 '{name}' 未声明动作 '{action_id}'")
     if _account_action_queue is None or _account_action_pending is None:
         raise HTTPException(status_code=503, detail="账号动作调度器未启动")
@@ -6620,6 +7283,51 @@ async def run_provider_account_actions_all(name: str, action_id: str,
     await _log_operation(admin_token, f"account_action:{action_id}", "provider", name,
                         None, {"action_id": action_id, "enqueued": enqueued, "skipped": skipped})
     return {"ok": True, "enqueued": enqueued, "skipped": skipped}
+
+
+@router.post("/providers/{name}/tasks/{task_id}/run-now")
+async def run_provider_task_now(name: str, task_id: str,
+                                token: str = Header(None, alias="Authorization")):
+    """立即执行任务注册表里的**任意**任务（定时任务 tab 每行的「立即执行」入口）。
+
+    按 scope 分发到各自的既有执行链路，不发明新执行器：
+    - account 动作（刷新 token / 签到 / 同步额度 / spec 自定义动作）→ 账号动作队列
+      （与 run-all 同一条入队链路，worker 串行消费）；
+    - channel 任务（spec 的 SCHEDULED_TASKS：清理会话 / keepalive / report_fingerprint…）
+      → ``_run_channel_task`` 后台直执行（与调度循环同一执行器，结果同样记
+      ``_action_last_result`` 供 last_result 列显示）；
+    - framework：scheduled_test → 检测队列；health_check → 逐账号纯探针（同步跑，
+      返回各账号结果）。
+    """
+    await _require_admin(token)
+    if not await _ensure_provider_runtime(name):
+        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 不存在")
+    cfg = await _read_provider_config(name)
+    rows = _channel_task_registry(name, cfg)
+    row = next((r for r in rows if r["id"] == task_id), None)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"渠道 '{name}' 没有任务 '{task_id}'")
+
+    scope = row.get("scope")
+    # ── account 动作：复用 run-all 的入队链路 ──
+    if scope == "account":
+        return await run_provider_account_actions_all(name, task_id, {}, token)
+    # ── framework：scheduled_test → 检测队列；health_check → 纯探针 ──
+    if task_id == "scheduled_test":
+        return await trigger_scheduled_test_now(name, {}, token)
+    if task_id == "health_check":
+        return await health_check_provider(name, token)
+
+    # ── channel 任务：后台直执行（不阻塞请求；结果记 last_result）──
+    task_row = {"id": task_id, "method": row.get("method") or task_id}
+    # _run_channel_task 需要规范化任务条目：从 spec 的 SCHEDULED_TASKS 原始声明补齐
+    for t in getattr(_get_provider_class(name, cfg), "SCHEDULED_TASKS", None) or []:
+        if isinstance(t, dict) and t.get("id") == task_id:
+            task_row = dict(t)
+            break
+    asyncio.create_task(_run_channel_task(name, task_row))
+    await _log_operation(token, f"task_run_now:{task_id}", "provider", name, None, {"task_id": task_id})
+    return {"ok": True, "enqueued": 1, "detail": "任务已在后台执行，结果稍后显示在「上次执行」"}
 
 
 @router.get("/providers/{name}/accounts")
@@ -7011,7 +7719,9 @@ def _custom_provider_config_from_payload(data: dict) -> dict:
         "rate_limit": data.get("rate_limit", {"rpm_per_account": 0, "tpm_per_account": 0, "tpm_per_model": 0}),
         "billing_mode": (str(data.get("billing_mode") or "token").lower()) if str(data.get("billing_mode") or "").lower() in ("token", "request") else "token",
         "accounts": [_normalize_account_proxy_ref(a, _read_proxies()) for a in data.get("accounts", []) if isinstance(a, dict)],
-        "clear_conversation": data.get("clear_conversation", {"enabled": False, "max_age_hours": 2}),
+        # 「定时任务」tab 的用户时间覆盖（只三字段，_normalize_task_schedules 校验）。
+        # 创建时可带，缺省空对象；spec 声明的 default 是兜底。
+        "task_schedules": _normalize_task_schedules(data.get("task_schedules")),
     }
     return cfg
 
@@ -7094,10 +7804,12 @@ async def _create_provider_from_config(
             "speech_path", "timeout", "retry_count", "extra_retry_status_codes", "rate_limit",
             "billing_mode", "auto_update_models", "model_id_rewrite_rules",
             "account_priority", "account_weight", "website_url", "icon",
-            "code",
+            "code", "task_schedules",
         ):
             if field in data:
                 cfg[field] = data[field]
+        if "task_schedules" in data:
+            cfg["task_schedules"] = _normalize_task_schedules(data.get("task_schedules"))
         if "chat_protocols" in data:
             rows = _normalize_chat_protocols(data)
             if not rows:
@@ -7691,6 +8403,10 @@ async def update_custom_provider_config(name: str, data: dict, token: str = Head
     各字段先过归一化校验（retry_count/tags/rewrite 规则等，非法 400）；account_actions
     不接受写入；改 base_url/code 会触发渠道地址必填校验，改 code（代码渠道）走完整重载
     换 Provider 类。保留 RPM/TPM 窗口、冷却等运行时状态。
+
+    ``task_schedules`` 是「定时任务」tab 的用户时间覆盖（只三字段，见
+    ``_normalize_task_schedules``）；它不触发渠道重载——调度循环每轮从 DB 现读配置，
+    写库即生效。
     """
     await _require_admin(token)
     try:
@@ -7722,12 +8438,21 @@ async def update_custom_provider_config(name: str, data: dict, token: str = Head
             data["icon"] = _normalize_provider_icon(data.get("icon"))
         # account_actions 不接受写入：调度真相源是渠道源码（spec 的 account_actions[].default），
         # 供应商页只读展示 + 手动触发；旧配置里可能残留的 cfg.account_actions 一并忽略。
+        # 用户唯一可写的是**时间**：task_schedules = {task_id: {frequency_unit/frequency_value/daily_time}}，
+        # 叠在 spec default 之上（见 _normalize_task_schedules），不碰 enabled/账号范围。
         data.pop("account_actions", None)
+        if "task_schedules" in data:
+            data["task_schedules"] = _normalize_task_schedules(data.get("task_schedules"))
+        # 渠道配置变量用户值：白名单校验（只收 spec 在 account_schema.channel_config 里
+        # 声明过的 key，类型按声明归一），落成扁平 {key: value}。未声明的键拒绝——防
+        # 前端漂移或恶意塞键把渠道配置变成自由存储。
+        if "channel_config" in data:
+            data["channel_config"] = _normalize_channel_config_values(name, cfg, data.get("channel_config"))
         for key in (
             "remark", "tags", "price_remark", "base_url", "models_path", "image_path", "video_path", "speech_path", "embeddings_path",
             "account_priority", "account_weight", "auto_update_models", "model_id_rewrite_rules",
             "timeout", "retry_count", "extra_retry_status_codes", "health_check", "scheduled_test", "chat_protocols", "rate_limit", "billing_mode", "balance",
-            "website_url", "icon", "code", "clear_conversation",
+            "website_url", "icon", "code", "task_schedules", "channel_config",
         ):
             if key in data:
                 cfg[key] = data[key]
@@ -7740,6 +8465,10 @@ async def update_custom_provider_config(name: str, data: dict, token: str = Head
         # 渠道地址必填校验：改了 base_url / code 都可能让渠道从「有地址」变「没地址」，写库前拦。
         if {"base_url", "code"} & changed_keys:
             _validate_provider_requires_base_url(name, cfg)
+        # 源码更新记录：内容真变了才把**旧源码**留一版（时间=本次保存，人=当前操作者）。
+        # 必须在写库之前取 old_cfg 的 code，写完就只剩新值了。只有代码供应商才有源码语义。
+        if "code" in changed_keys and cfg.get("builtin_type") == "code":
+            await _record_code_revision_if_changed(name, str(old_cfg.get("code") or ""), str(cfg.get("code") or ""))
         # 只改渠道基础字段，不碰 accounts 表——窄写 provider_configs 行。
         await _write_provider_base(name, cfg)
         if "billing_mode" in changed_keys:
@@ -9844,7 +10573,9 @@ async def get_global_channels_config(token: str = Header(None, alias="Authorizat
     if "max_tokens" not in message_split:
         message_split["max_tokens"] = config.DEFAULT_MESSAGE_SPLIT_MAX_TOKENS
     return {
-        "scheduled": {"model_refresh": dict(cfg.get("model_refresh") or {}), "message_delete": dict(cfg.get("message_delete") or {})},
+        # message_delete 段已退役（会话清理 = spec SCHEDULED_TASKS 自管）；仍回空对象
+        # 只为兼容旧前端读取路径，前端「会话清理」区块由前端 agent 一并下线。
+        "scheduled": {"model_refresh": dict(cfg.get("model_refresh") or {}), "message_delete": {}},
         "scheduled_test": {
             "concurrency": config.Config.scheduled_test_concurrency(),
             "skip_if_requested_within_seconds": config.Config.scheduled_test_skip_if_requested_within(),
@@ -9874,9 +10605,10 @@ async def update_global_channels_config(data: dict, token: str = Header(None, al
     cfg = await _read_json_async(CONFIG_FILE)
     if isinstance(data.get("scheduled"), dict):
         scheduled = data["scheduled"]
-        for key in ("model_refresh", "message_delete"):
-            if isinstance(scheduled.get(key), dict):
-                cfg[key] = dict(cfg.get(key) or {}) | scheduled[key]
+        # 只认 model_refresh；message_delete 段已退役（会话清理 = spec SCHEDULED_TASKS
+        # 自管），旧前端带来的该键静默忽略，不再写库、不再有消费者。
+        if isinstance(scheduled.get("model_refresh"), dict):
+            cfg["model_refresh"] = dict(cfg.get("model_refresh") or {}) | scheduled["model_refresh"]
     if isinstance(data.get("scheduled_test"), dict):
         # 定时检测的并发度与「最近请求过则跳过」是全局配置：一个消费者池给所有渠道共用，
         # 所以不落在任何渠道的 scheduled_test 里，只写顶层 config.json。
@@ -10369,7 +11101,7 @@ async def admin_list_agent_conversations(
 ):
     """管理端游标分页列出 Agent 对话（数据在 ClickHouse，未启用时 503）。"""
     await _require_admin(token)
-    from agent import conversation_store
+    from agent_service_v2 import conversation_store
     if not conversation_store.is_ready():
         raise HTTPException(status_code=503, detail="ClickHouse 未启用，Agent 对话不可用")
     return await conversation_store.list_conversations_admin(
@@ -10385,7 +11117,7 @@ async def admin_list_chat_conversations(
 ):
     """管理端游标分页列出聊天对话（数据在 ClickHouse，未启用时 503）。"""
     await _require_admin(token)
-    from agent import conversation_store
+    from agent_service_v2 import conversation_store
     if not conversation_store.is_ready():
         raise HTTPException(status_code=503, detail="ClickHouse 未启用，聊天对话不可用")
     return await conversation_store.list_conversations_admin(
@@ -10404,7 +11136,7 @@ async def admin_get_agent_conversation(
     会被按 user_id 过滤，读别人的对话会 404；这里用 admin token 直接读，不过滤。
     """
     await _require_admin(token)
-    from agent import conversation_store
+    from agent_service_v2 import conversation_store
     if not conversation_store.is_ready():
         raise HTTPException(status_code=503, detail="ClickHouse 未启用，Agent 对话不可用")
     conv = await conversation_store.get_conversation(conv_id)
@@ -10421,7 +11153,7 @@ async def admin_get_chat_conversation(
 ):
     """管理端跨用户读取单条聊天对话 + 消息（admin token 鉴权）。"""
     await _require_admin(token)
-    from agent import conversation_store
+    from agent_service_v2 import conversation_store
     if not conversation_store.is_ready():
         raise HTTPException(status_code=503, detail="ClickHouse 未启用，聊天对话不可用")
     conv = await conversation_store.get_conversation(conv_id)

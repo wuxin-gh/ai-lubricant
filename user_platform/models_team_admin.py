@@ -90,7 +90,11 @@ class Audit(Model):
 
 
 class TeamSkill(Model):
-    """Team skill metadata used by the group-permission binding surface."""
+    """Team skill metadata.
+
+    2026-11 起分组授权退役：技能可见性改按归属/团队，``group_ids`` 仅为
+    旧库兼容字段，新写入恒为空数组。
+    """
 
     id = fields.UUIDField(pk=True)
     team_id = fields.UUIDField()
@@ -101,6 +105,8 @@ class TeamSkill(Model):
     source_type = fields.CharField(max_length=16, default="text")
     source_label = fields.CharField(max_length=255, null=True)
     skill_md_path = fields.CharField(max_length=512, null=True)
+    # group_ids 列已于 2026-11 退役（分组不再参与资源授权）；字段保留以兼容
+    # 未迁移的旧库读取，写入路径不再使用。
     group_ids = fields.JSONField(default=list)
     created_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)
@@ -110,47 +116,10 @@ class TeamSkill(Model):
         indexes = (("team_id",),)
 
 
-class TeamModelGroup(Model):
-    model_id = fields.UUIDField()
-    group_id = fields.UUIDField()
-
-    class Meta:
-        table = "mc_team_model_groups"
-        unique_together = (("model_id", "group_id"),)
-        indexes = (("model_id",), ("group_id",))
-
-
-class GroupNode(Model):
-    """Bind an agent-compose node to a team group.
-
-    ``node_role`` is a snapshot of the role returned by agent-compose at bind
-    time (``execution`` or ``management``). The daemon remains authoritative
-    for live node status and ownership; this local row only grants the group's
-    members access to the selected node.
-
-    DEPRECATED（节点归属迁移到 :class:`NodeOwner`）：分组不再承载节点可见性，
-    节点直接归创建者。仅保留给资源授权（``mc_resource_grants``）与旧的绑定
-    管理端页面；节点可见性判定全部改走 NodeOwner。
-    """
-
-    id = fields.UUIDField(pk=True)
-    group_id = fields.UUIDField()
-    node_id = fields.CharField(max_length=128)
-    node_role = fields.CharField(max_length=16)
-    node_name = fields.CharField(max_length=255, null=True)
-    created_at = fields.DatetimeField(auto_now_add=True)
-
-    class Meta:
-        table = "mc_group_nodes"
-        unique_together = (("group_id", "node_id"),)
-        indexes = (("group_id",), ("node_id",))
-
-
 class NodeOwner(Model):
     """一台机器归哪个用户（节点直接归属创建者，不再经过分组）。
 
-    取代 ``GroupNode`` 的节点可见性职责：节点直连服务器，分组不复存在，机器
-    只有创建者能看到。一个节点一行（``node_id`` 唯一），不设「多创建者」——
+    节点直连服务器，分组不复存在，机器只有创建者能看到。一个节点一行（``node_id`` 唯一），不设「多创建者」——
     「创建者」就是建它的人。管理节点也是普通节点，同样在此登记一行。
 
     机器映射出的智能体（TaskEnvironment）可以由创建者授权给别人用，但**建

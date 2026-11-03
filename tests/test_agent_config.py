@@ -1,12 +1,12 @@
 import sys, os
 
 # Ensure the worktree root is on sys.path so that
-# ``from agent.config import AgentConfig`` resolves
+# ``from agent_service_v2.config import AgentConfig`` resolves
 _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-from agent.config import AgentConfig
+from agent_service_v2.config import AgentConfig
 
 
 def _assert_default_config(cfg: AgentConfig) -> None:

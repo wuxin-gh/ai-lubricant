@@ -94,7 +94,7 @@ async def _resolve_admin(websocket: WebSocket) -> User | None:
 
 
 # The admin route remains separate because it grants unrestricted platform shell access.
-# This route is user-scoped: the caller must have a GroupNode grant for the node.
+# This route is user-scoped: the caller must own the node (``NodeOwner``).
 @router.websocket("/api/v1/teams/my-nodes/{node_id}/terminal")
 async def user_node_terminal(websocket: WebSocket, node_id: str) -> None:
     """Interactive shell for a node the signed-in user is authorized to use."""

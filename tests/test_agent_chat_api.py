@@ -9,10 +9,10 @@ _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-import agent.api as agent_api
+import agent_service_v2.api as agent_api
 import db
 import model_catalog
-from agent import conversation_store as _real_conversation_store
+from agent_service_v2 import conversation_store as _real_conversation_store
 
 
 def make_client():
@@ -181,7 +181,7 @@ class FakeConversationStore:
 
 def install_fake(monkeypatch):
     FakeConversationStore.reset()
-    # agent.api 通过 `from agent import conversation_store` 引用模块；替换模块级函数指向 fake 类方法。
+    # agent.api 通过 `from agent_service_v2 import conversation_store` 引用模块；替换模块级函数指向 fake 类方法。
     for _fn in (
         "create_conversation", "list_conversations", "list_conversations_for_caller",
         "list_conversations_admin", "get_conversation", "get_conversation_owned",

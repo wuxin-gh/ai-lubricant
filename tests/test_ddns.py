@@ -1140,3 +1140,36 @@ async def test_ddns_reshape_migration(monkeypatch, columns, expect_drop):
     assert bool(drops) is expect_drop
     if expect_drop:
         assert "mc_ddns_records" in drops[0]
+
+
+# ── 通知归属：DDNS 是运维资源，只走平台桶（系统通知）─────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_ddns_notification_emits_platform_bucket_only(monkeypatch):
+    """ddns.changed / ddns.failed 只发 owner_type='platform' 一条。
+
+    个人收件箱不再接收 DDNS 事件（配置面归设置页运维分组的「系统通知」）。
+    """
+    from user_platform import notify_core
+
+    calls: list[dict] = []
+
+    async def fake_emit(event_type, **kwargs):
+        calls.append({"event_type": event_type, **kwargs})
+
+    monkeypatch.setattr(notify_core, "emit_notification", fake_emit)
+
+    class _Record:
+        id = "r1"
+        user_id = UID
+
+    await sync._emit(
+        "ddns.failed", _Record(),
+        severity="error", title="DDNS 同步失败", message="x",
+        params={"record_id": "r1"}, dedupe="ddns-failed:r1",
+    )
+
+    assert [c["event_type"] for c in calls] == ["ddns.failed"]
+    assert calls[0]["owner_type"] == "platform"
+    assert calls[0].get("owner_id") in (None, ""), "平台桶不应携带 user owner_id"

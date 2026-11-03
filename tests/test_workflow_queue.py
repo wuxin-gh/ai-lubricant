@@ -18,7 +18,7 @@ if str(PROJECT_ROOT) not in sys.path:
 if str(PROJECT_ROOT / "server") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "server"))
 
-from agent import workflow_service, workflow_store
+from agent_service_v2 import workflow_service, workflow_store
 from db import PostgresClient
 
 
@@ -466,7 +466,7 @@ def test_worker_bootstrap_restores_mcp_plugins(monkeypatch):
 
     顺带验证独立 worker 的启动收割用 target=None（只收无目标行，不抢定向 run）。
     """
-    from agent import workflow_worker
+    from agent_service_v2 import workflow_worker
 
     calls = {"restore": 0, "ensure": 0, "reap_targets": []}
 
@@ -517,7 +517,7 @@ def test_cancel_run_async_false_when_terminal(reset_pool, monkeypatch):
 def test_wait_spec_time_encodes_wake_and_deadline():
     """time 条件：wake_at=now+seconds、deadline=now+timeout_s（都 epoch 秒）。"""
     import time
-    from agent.workflow_exec import WorkflowStepExecutors
+    from agent_service_v2.workflow_exec import WorkflowStepExecutors
 
     spec = WorkflowStepExecutors._wait_spec("time", {"seconds": 30}, 100)
     assert spec["kind"] == "time"
@@ -613,7 +613,7 @@ def test_run_session_executor_param_flow(monkeypatch):
     runtime_target='main'（见 test_enqueue_run_sets_runtime_target_for_run_session）。
     这里 mock 掉 GenericAgent，验证执行器自己那层的参数透传与 _session_result 契约。
     """
-    from agent.workflow_exec import WorkflowStepExecutors
+    from agent_service_v2.workflow_exec import WorkflowStepExecutors
 
     ex = WorkflowStepExecutors(owner="u-1")
 
@@ -642,7 +642,7 @@ def test_run_session_executor_param_flow(monkeypatch):
             created["max_turns"] = max_turns
             return [{"result": "CURRENT_TASK_DONE", "data": "did it"}]
 
-    monkeypatch.setattr("agent.agent_main.GenericAgent", _FakeAgent)
+    monkeypatch.setattr("agent_service_v2.agent_main.GenericAgent", _FakeAgent)
 
     out = run(ex.run_session(
         {"kind": "run_session"}, None,
@@ -654,7 +654,7 @@ def test_run_session_executor_param_flow(monkeypatch):
 
 def test_run_session_rejects_missing_sop():
     """sop 缺失 → 明确报错（不静默跑空提示）。"""
-    from agent.workflow_exec import WorkflowStepExecutors
+    from agent_service_v2.workflow_exec import WorkflowStepExecutors
 
     ex = WorkflowStepExecutors(owner=None)
     with pytest.raises(RuntimeError, match="sop is required"):

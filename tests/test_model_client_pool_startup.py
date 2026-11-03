@@ -12,7 +12,6 @@ from rate_limiter import ModelClientPool
 _TASK_ATTRS = (
     "_account_init_task",
     "_refresh_task",
-    "_delete_task",
     "_clean_response_task",
     "_check_task",
     "_scheduled_test_task",
@@ -66,7 +65,6 @@ def test_initialize_orders_custom_before_builtin_without_blocking(monkeypatch):
         ModelClientPool._provider_pools = {"builtin": builtin, "custom": custom}
 
         monkeypatch.setattr(ModelClientPool, "restore_model_tpm_cooldowns", blocked_noop)
-        monkeypatch.setattr(ModelClientPool, "clean_message", blocked_noop)
         hydrate_calls = []
 
         async def hydrate_models(*, sync_upstream=True):
@@ -74,11 +72,9 @@ def test_initialize_orders_custom_before_builtin_without_blocking(monkeypatch):
 
         monkeypatch.setattr(ModelClientPool, "refresh_models", hydrate_models)
         monkeypatch.setattr(ModelClientPool, "refresh_models_loop", blocked_loop)
-        monkeypatch.setattr(ModelClientPool, "delete_message_loop", blocked_loop)
         monkeypatch.setattr(ModelClientPool, "clean_response_loop", blocked_loop)
         monkeypatch.setattr(ModelClientPool, "check_account_loop", blocked_loop)
         monkeypatch.setattr(ModelClientPool, "_hourly_stats_loop", blocked_loop)
-        monkeypatch.setattr(config.Config, "message_delete_enabled", staticmethod(lambda: False))
 
         await asyncio.wait_for(ModelClientPool.initialize(), timeout=0.1)
         await asyncio.wait_for(builtin_started.wait(), timeout=0.1)
@@ -105,7 +101,7 @@ def test_refresh_models_loop_runs_immediately_then_sleeps(monkeypatch):
     sleep_started = asyncio.Event()
     calls = 0
 
-    async def refresh_models():
+    async def refresh_models(*, notify_model_changes=False):
         nonlocal calls
         calls += 1
         refresh_called.set()
@@ -136,7 +132,7 @@ def test_refresh_models_loop_sleeps_after_failed_refresh(monkeypatch):
     sleep_started = asyncio.Event()
     calls = 0
 
-    async def refresh_models():
+    async def refresh_models(*, notify_model_changes=False):
         nonlocal calls
         calls += 1
         raise RuntimeError("upstream unavailable")

@@ -7,9 +7,9 @@ import asyncio
 
 import pytest
 
-from agent.config import AgentConfig
-from agent.file_write_approval import FileWriteApprovalBatch
-from agent.tools import ToolContext, ToolRegistry
+from agent_service_v2.config import AgentConfig
+from agent_service_v2.file_write_approval import FileWriteApprovalBatch
+from agent_service_v2.tools import ToolContext, ToolRegistry
 from user_platform.node_client.approvals import (
     ApprovalDenied,
     ApprovalTimeout,

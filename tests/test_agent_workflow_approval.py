@@ -8,9 +8,9 @@ import asyncio
 
 import pytest
 
-from agent.config import AgentConfig
-from agent.tools import ToolContext, ToolRegistry
-from agent.workflow_approval import WorkflowApprovalBatch, mutation_digest
+from agent_service_v2.config import AgentConfig
+from agent_service_v2.tools import ToolContext, ToolRegistry
+from agent_service_v2.workflow_approval import WorkflowApprovalBatch, mutation_digest
 from user_platform.node_client.approvals import (
     ApprovalDenied,
     ApprovalTimeout,
@@ -82,14 +82,14 @@ async def test_mutations_without_coordinator_are_denied(registry, monkeypatch):
             return {"id": 1}
         return _run
 
-    monkeypatch.setattr("agent.workflow_store.create_def", _bump("create"))
-    monkeypatch.setattr("agent.workflow_store.update_def", _bump("update"))
-    monkeypatch.setattr("agent.workflow_store.delete_def", _bump("delete"))
+    monkeypatch.setattr("agent_service_v2.workflow_store.create_def", _bump("create"))
+    monkeypatch.setattr("agent_service_v2.workflow_store.update_def", _bump("update"))
+    monkeypatch.setattr("agent_service_v2.workflow_store.delete_def", _bump("delete"))
 
     async def fake_get_def(def_id, version=None):
         return {"id": def_id, "user_id": "u1", "name": "daily_sweep", "version": 3}
 
-    monkeypatch.setattr("agent.workflow_store.get_def", fake_get_def)
+    monkeypatch.setattr("agent_service_v2.workflow_store.get_def", fake_get_def)
 
     for name, args in [
         ("workflow.create", _create_args()),
@@ -118,7 +118,7 @@ async def test_create_lands_after_allow(registry, monkeypatch):
                        user_id=user_id, label=label)
         return {"id": 101, "version": 1, "name": name, "label": label}
 
-    monkeypatch.setattr("agent.workflow_store.create_def", fake_create)
+    monkeypatch.setattr("agent_service_v2.workflow_store.create_def", fake_create)
 
     async def emit(event: dict) -> None:
         events.append(event)
@@ -223,7 +223,7 @@ async def test_auto_approve_lands_without_card(registry, monkeypatch):
         created["name"] = name
         return {"id": 5, "version": 1, "name": name, "label": label}
 
-    monkeypatch.setattr("agent.workflow_store.create_def", fake_create)
+    monkeypatch.setattr("agent_service_v2.workflow_store.create_def", fake_create)
 
     async def emit(event: dict) -> None:
         events.append(event)
@@ -287,7 +287,7 @@ def _stub_scheduler(monkeypatch):
             sched["removed"].append(def_id)
 
     monkeypatch.setattr(
-        "agent.workflow_scheduler.get_workflow_scheduler", lambda: _S(), raising=False
+        "agent_service_v2.workflow_scheduler.get_workflow_scheduler", lambda: _S(), raising=False
     )
     return sched
 
@@ -304,8 +304,8 @@ async def test_update_saves_new_version_and_reloads_scheduler(registry, monkeypa
         updated["definition"] = definition
         return {"id": def_id + 1, "version": 4, "name": "daily_sweep", "label": label or ""}
 
-    monkeypatch.setattr("agent.workflow_store.get_def", fake_get_def)
-    monkeypatch.setattr("agent.workflow_store.update_def", fake_update)
+    monkeypatch.setattr("agent_service_v2.workflow_store.get_def", fake_get_def)
+    monkeypatch.setattr("agent_service_v2.workflow_store.update_def", fake_update)
 
     async def emit(event: dict) -> None:
         if event.get("type") == "confirmation_required":
@@ -331,7 +331,7 @@ async def test_update_of_foreign_workflow_is_error(registry, monkeypatch):
     async def fake_get_def(def_id, version=None):
         return {"id": def_id, "user_id": "someone_else", "name": "other", "version": 1}
 
-    monkeypatch.setattr("agent.workflow_store.get_def", fake_get_def)
+    monkeypatch.setattr("agent_service_v2.workflow_store.get_def", fake_get_def)
 
     events: list[dict] = []
 
@@ -360,8 +360,8 @@ async def test_delete_removes_scheduler_jobs(registry, monkeypatch, _stub_schedu
         deleted["def_id"] = def_id
         return True
 
-    monkeypatch.setattr("agent.workflow_store.get_def", fake_get_def)
-    monkeypatch.setattr("agent.workflow_store.delete_def", fake_delete)
+    monkeypatch.setattr("agent_service_v2.workflow_store.get_def", fake_get_def)
+    monkeypatch.setattr("agent_service_v2.workflow_store.delete_def", fake_delete)
 
     async def emit(event: dict) -> None:
         if event.get("type") == "confirmation_required":
@@ -424,9 +424,9 @@ async def test_run_state_actions_run_without_card(registry, monkeypatch):
     async def fake_get_run(run_id, family_of=None):
         return {"id": run_id, "def_id": 12, "status": "running"}
 
-    monkeypatch.setattr("agent.workflow_store.get_def", fake_get_def)
-    monkeypatch.setattr("agent.workflow_store.list_runs", fake_list_runs)
-    monkeypatch.setattr("agent.workflow_store.get_run", fake_get_run)
+    monkeypatch.setattr("agent_service_v2.workflow_store.get_def", fake_get_def)
+    monkeypatch.setattr("agent_service_v2.workflow_store.list_runs", fake_list_runs)
+    monkeypatch.setattr("agent_service_v2.workflow_store.get_run", fake_get_run)
 
     runs = await registry.execute("capability_call", {"name": "workflow.runs", "args": {"def_id": 12}})
     status = await registry.execute("capability_call", {"name": "workflow.run_status", "args": {"run_id": 7}})

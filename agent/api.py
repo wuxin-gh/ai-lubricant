@@ -528,8 +528,8 @@ async def _create_agent_principal_for(owner: str | None, agent_id: int) -> int:
     """按 Agent 归属建 usage_type=agent 的 principal：平台 Agent 建平台级（owner=NULL），
     用户 Agent 建 user-owned。建 Agent 与启动对账共用这一条路径。
 
-    principal 名用 ``agent-<agent_id>`` 而不是 ``agent-<name>``：mcp_users 上有
-    (owner, name) 唯一索引，重名智能体会直接撞约束；agent id 是主键，天然唯一。
+    principal 名用 ``agent-<agent_id>``：名字只是展示标签，mcp_users 上不建
+    (owner, name) 唯一约束，重名不撞库；用 id 命名是为了人读时能对回 Agent。
     """
     import mcp_plugin_store
 
@@ -731,6 +731,13 @@ async def create_agent(request: CreateAgentRequest, caller: str | None = Depends
             )
     except Exception as exc:  # noqa: BLE001
         logger.warning("[agent] seed memory grant failed agent=%s: %s", agent_id, exc)
+    # 新建 Agent 预绑全部内置技能（能力面板可逐个取消）。
+    try:
+        from agent.sop_service import bind_default_skills_for_new_agent
+
+        await bind_default_skills_for_new_agent(int(agent_id))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[agent] seed default skills failed agent=%s: %s", agent_id, exc)
     # 回填后重读，让返回体带上 mcp_user_id。
     async with PostgresClient.pool.acquire() as conn:
         row = await conn.fetchrow("SELECT * FROM agents WHERE id=$1", agent_id)
@@ -888,8 +895,8 @@ async def get_agent_sops(agent_id: int, caller: str | None = Depends(get_agent_c
 
 
 class SetAgentSopsRequest(BaseModel):
-    # 要绑定到该 Agent 的自定义 SOP id 列表（全量替换：不在表内的旧绑定解绑）。
-    # 内置 SOP 自动生效、不进此表（bind_sop 会拒），传进来会被忽略。
+    # 要绑定到该 Agent 的技能 id 列表（全量替换：不在表内的旧绑定解绑）。
+    # 内置与自定义同一条绑定链路——都进这张绑定表，用户勾哪个就绑哪个。
     sop_ids: list[str] = []
 
 
@@ -897,15 +904,13 @@ class SetAgentSopsRequest(BaseModel):
 async def set_agent_sops(
     agent_id: int, request: SetAgentSopsRequest, caller: str | None = Depends(get_agent_caller),
 ) -> dict:
-    """把 Agent 绑定的自定义 SOP 设为 ``sop_ids`` 全集（向导/详情能力页保存用）。
+    """把 Agent 绑定的技能设为 ``sop_ids`` 全集（向导/详情能力页保存用）。
 
     全量替换语义：现绑定的、不在目标集合里的 → 解绑；目标集合里新增的 → 绑定。
-    owner 校验后执行，内置 SOP（自动生效）跳过绑定。
+    内置与自定义走同一条绑定链路（内置不再是全员自动生效）。
     """
     from db import PostgresClient
-    from agent.sop_service import (
-        bind_sop, list_bound_sop_ids, list_catalog, unbind_sop,
-    )
+    from agent.sop_service import bind_sop, list_bound_sop_ids, unbind_sop
 
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
@@ -923,21 +928,15 @@ async def set_agent_sops(
         try:
             await unbind_sop(agent_id, sop_id)
         except Exception as exc:  # noqa: BLE001 - best-effort per-item
-            logger.warning("[agent] unbind sop %s from %s failed: %s", sop_id, agent_id, exc)
+            logger.warning("[agent] unbind skill %s from %s failed: %s", sop_id, agent_id, exc)
     # 绑定：目标里有但现在没绑。
-    builtin_ids = {str(r.get("id")) for r in await list_catalog(include_disabled=False)
-                   if r.get("is_builtin")}
     for sop_id in target - current:
-        if sop_id in builtin_ids:
-            continue  # 内置自动生效，忽略显式绑定请求
         try:
             await bind_sop(agent_id, sop_id)
         except FileNotFoundError:
-            raise HTTPException(400, f"SOP 不存在：{sop_id}")
-        except ValueError:
-            continue  # bind_sop 对内置拒绑，这里跳过
+            raise HTTPException(400, f"技能不存在：{sop_id}")
         except Exception as exc:  # noqa: BLE001
-            raise HTTPException(400, f"绑定 SOP {sop_id} 失败：{exc}")
+            raise HTTPException(400, f"绑定技能 {sop_id} 失败：{exc}")
     return {"ok": True, "bound_ids": await list_bound_sop_ids(agent_id)}
 
 
@@ -1203,9 +1202,102 @@ async def update_agent(agent_id: int, request: UpdateAgentRequest, caller: str |
     return await _agent_row_to_dict(row)
 
 
+async def _delete_agent_cascade(agent_id: int, *, caller: str | None = None) -> dict:
+    """删除智能体的完整级联（单删与批量删共用）。
+
+    D6 后 agents 行 = 环境，所以删除要清的远不止一行：
+
+    1. 节点上的环境目录（``envs/<env_id>/``）——external 导入目录例外（那是操作者
+       自己的 checkout，删绑定不删目录，删了就是数据损失）。best-effort：节点不在线
+       只记日志继续，不阻断平台侧清理。
+    2. 环境资源行（mc_task_environment_resources）+ 节点清单（..._installed）。
+    3. agents 行本体。
+    4. 技能绑定（mc_agent_sop_bindings）。
+    5. MCP principal（usage_type=agent）——mcp_grants 由 DB 级联清。
+    6. agent 身份 token（builtin_tool_tokens，target_type='agent'）。
+    7. 本地工作目录 data/agents/<id>/（lubricant 记忆/工作区）。
+    """
+    from db import PostgresClient
+
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT id, env_id, node_id, user_id, mcp_user_id, external_path FROM agents WHERE id=$1",
+            agent_id,
+        )
+    if row is None:
+        raise HTTPException(404, f"Agent {agent_id} not found")
+    env_id = row.get("env_id")
+    node_id = str(row.get("node_id") or "").strip()
+    external_path = str(row.get("external_path") or "").strip()
+    warnings: list[str] = []
+
+    # 1) 节点环境目录（external 导入的目录是操作者的，绝不删）。
+    if node_id and env_id and not external_path:
+        try:
+            from user_platform.nodes_service import nodes_service
+
+            await nodes_service.manage_environment(node_id, str(env_id), "remove")
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"节点环境目录未删除（{exc}）；节点恢复后可手动清理")
+            logger.warning("[agent] node env dir remove failed agent=%s: %s", agent_id, exc)
+
+    async with PostgresClient.pool.acquire() as conn:
+        if env_id:
+            await conn.execute(
+                "DELETE FROM mc_task_environment_resources WHERE env_id=$1", env_id
+            )
+            await conn.execute(
+                "DELETE FROM mc_task_environment_installed WHERE env_id=$1", env_id
+            )
+        result = await conn.execute("DELETE FROM agents WHERE id=$1", agent_id)
+    if result.endswith("0"):
+        raise HTTPException(404, f"Agent {agent_id} not found")
+
+    # 4) 技能绑定。
+    try:
+        from user_platform.models_skill import AgentSopBinding
+
+        await AgentSopBinding.filter(agent_id=agent_id).delete()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[agent] delete skill bindings failed agent=%s: %s", agent_id, exc)
+
+    # 5) MCP principal（含 grants 级联）。
+    mcp_user_id = row.get("mcp_user_id")
+    if mcp_user_id:
+        try:
+            import mcp_plugin_store
+
+            await mcp_plugin_store.delete_mcp_principal(int(mcp_user_id))
+        except Exception as exc:  # noqa: BLE001
+            warnings.append("MCP principal 未删除，可在管理端手动清理")
+            logger.warning("[agent] delete principal failed agent=%s: %s", agent_id, exc)
+
+    # 6) agent 身份 token。
+    try:
+        import builtin_tool_store
+
+        token_id = await builtin_tool_store.get_token_by_target("agent", str(agent_id))
+        if token_id is not None:
+            await builtin_tool_store.delete_token(token_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[agent] delete identity token failed agent=%s: %s", agent_id, exc)
+
+    # 7) 本地工作目录。
+    try:
+        import shutil
+
+        from agent.file_memory import agent_root
+
+        shutil.rmtree(agent_root(agent_id), ignore_errors=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[agent] rmtree agent dir failed agent=%s: %s", agent_id, exc)
+
+    return {"ok": True, "id": agent_id, "warnings": warnings}
+
+
 @router.delete("/agents/{agent_id}")
 async def delete_agent(agent_id: int, caller: str | None = Depends(get_agent_caller)) -> dict:
-    """删除 Agent（级联清理 SOP 绑定等派生数据）。用户模式只能删自己创建的。"""
+    """删除智能体（级联清理：节点目录/环境资源/技能绑定/principal/token/本地目录）。"""
     from db import PostgresClient
     if not PostgresClient.pool:
         raise HTTPException(503, "Database not available")
@@ -1213,17 +1305,60 @@ async def delete_agent(agent_id: int, caller: str | None = Depends(get_agent_cal
     if caller is not None:
         if await PostgresClient.get_agent_owned(caller, agent_id) is None:
             raise HTTPException(404, f"Agent {agent_id} not found")
-    async with PostgresClient.pool.acquire() as conn:
-        result = await conn.execute("DELETE FROM agents WHERE id=$1", agent_id)
-    if result.endswith("0"):
-        raise HTTPException(404, f"Agent {agent_id} not found")
-    try:
-        from user_platform.models_skill import AgentSopBinding
+    return await _delete_agent_cascade(agent_id, caller=caller)
 
-        await AgentSopBinding.filter(agent_id=agent_id).delete()
-    except Exception as exc:  # noqa: BLE001 - main Agent deletion remains authoritative
-        logger.warning("[agent] delete SOP bindings failed agent=%s: %s", agent_id, exc)
-    return {"ok": True, "msg": f"Agent {agent_id} deleted"}
+
+class BatchDeleteAgentsRequest(BaseModel):
+    ids: list[int] = []
+
+
+@router.post("/agents/batch-delete")
+async def batch_delete_agents(
+    request: BatchDeleteAgentsRequest, caller: str | None = Depends(get_agent_caller),
+) -> dict:
+    """批量删除智能体：逐个走完整级联，单项失败不影响其余。
+
+    返回 ``deleted``（成功 id 列表）与 ``failed``（{id, error}），前端按此回显。
+    """
+    from db import PostgresClient
+    if not PostgresClient.pool:
+        raise HTTPException(503, "Database not available")
+    if not request.ids:
+        raise HTTPException(400, "未选择要删除的智能体")
+    deleted: list[int] = []
+    failed: list[dict] = []
+    all_warnings: list[str] = []
+    for raw in request.ids:
+        try:
+            agent_id = int(raw)
+        except (TypeError, ValueError):
+            failed.append({"id": raw, "error": "非法 id"})
+            continue
+        # 用户模式：只能删自己创建的 Agent。
+        if caller is not None:
+            try:
+                if await PostgresClient.get_agent_owned(caller, agent_id) is None:
+                    failed.append({"id": agent_id, "error": "智能体不存在或无权限"})
+                    continue
+            except Exception as exc:  # noqa: BLE001
+                failed.append({"id": agent_id, "error": str(exc)})
+                continue
+        try:
+            res = await _delete_agent_cascade(agent_id, caller=caller)
+            deleted.append(agent_id)
+            for w in res.get("warnings") or []:
+                all_warnings.append(f"#{agent_id}: {w}")
+        except HTTPException as exc:
+            failed.append({"id": agent_id, "error": exc.detail})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("[agent] batch delete failed agent=%s", agent_id)
+            failed.append({"id": agent_id, "error": str(exc)})
+    return {
+        "ok": not failed,
+        "deleted": deleted,
+        "failed": failed,
+        "warnings": all_warnings,
+    }
 
 
 @router.post("/agents/{agent_id}/toggle")
@@ -1349,12 +1484,16 @@ async def update_agent_env_vars(
 
 class AgentCapabilitiesPatchRequest(BaseModel):
     instructions: str | None = None
-    # 技能（SOP）绑定集（全量替换语义：不在表内的旧绑定解绑；内置跳过）。
+    # 技能绑定集（全量替换语义：不在表内的旧绑定解绑）。
     skills: list[str] | None = None
     # MCP / 平台能力：服务 id 全集（grant_key=service）。平台能力（内置服务）与
     # 扩展 MCP 同一条 grants 通道——运行时 resolve_effective_services 只挂有
     # grant 行的服务，所以「勾了才有」，两段在 UI 上分开只是分类，不是两套机制。
     mcp_services: list[str] | None = None
+    # 方法级授权（grant_key=tool，值 '<service>:<tool>'）：write/execute 类方法
+    # 需显式勾选才放行（read 随 service 行。网关 _tool_grant_allowed 同口径）。
+    # 全量替换语义；None = 不改。未勾选的服务其 tool 行由本端点一并清掉。
+    tools: list[str] | None = None
     # 插件：资源池引用 id 全集（写 mc_task_environment_resources(kind=plugin)，
     # 按 agent 的 env_id 键——节点同步链路吃它）。
     plugins: list[str] | None = None
@@ -1384,6 +1523,29 @@ async def get_capability_catalog(
     reserved_scene = {"marketplace-status", "issue-workflow", "review-result"}
     memory_service_name = "memory"
 
+    def _registry_tools(service_name: str) -> list[dict]:
+        """运行期 registry 投影该服务的方法目录（name/description/kind）。
+
+        与 mcp/api_principals._service_tools_for_grants 同源：网关判权就是按这些
+        kind（read 随服务放行；write/execute 需 tool 行）。registry 未加载返回空。
+        """
+        try:
+            from mcp_runtime.registry import registry
+
+            plugin = registry.get(service_name)
+        except Exception:  # noqa: BLE001 — registry 启动期不可用时退化为空目录
+            plugin = None
+        if plugin is None:
+            return []
+        return [
+            {
+                "name": t.name,
+                "description": t.description or "",
+                "kind": getattr(t, "kind", "read"),
+            }
+            for t in plugin.tools
+        ]
+
     async def _summary(svc: dict, source: str) -> dict:
         tools_cache = svc.get("tools_cache") or []
         return {
@@ -1397,6 +1559,7 @@ async def get_capability_catalog(
             "enabled": bool(svc.get("enabled")),
             "required_param": svc.get("required_param") or "",
             "category": svc.get("category") or "",
+            "tools": _registry_tools(str(svc.get("name") or "")),
         }
 
     try:
@@ -1434,6 +1597,7 @@ async def get_capability_catalog(
                 "name": row.get("name") or "",
                 "description": row.get("description") or "",
                 "filename": row.get("filename") or "",
+                "category": row.get("category") or "",
                 "is_builtin": bool(row.get("is_builtin")),
                 "enabled": bool(row.get("enabled", True)),
             })
@@ -1466,8 +1630,10 @@ async def get_capability_catalog(
         except Exception as exc:  # noqa: BLE001
             logger.warning("[agent] capability-catalog plugins failed: %s", exc)
 
-    selected = {"platform": [], "mcp": [], "skills": [], "plugins": []}
+    selected = {"platform": [], "mcp": [], "skills": [], "plugins": [], "tools": []}
     if agent_id is not None:
+        from db import PostgresClient
+
         try:
             async with PostgresClient.pool.acquire() as conn:
                 arow = await conn.fetchrow(
@@ -1481,6 +1647,13 @@ async def get_capability_catalog(
                     builtin_ids = {s["id"] for s in platform_items}
                     selected["platform"] = [i for i in ids if i in builtin_ids]
                     selected["mcp"] = [i for i in ids if i not in builtin_ids]
+                    # 方法级授权（write/execute 工具）：「service:tool」形式回显。
+                    tool_grants = await mcp_plugin_store.get_principal_tool_grants(
+                        int(arow["mcp_user_id"])
+                    )
+                    selected["tools"] = sorted(
+                        tool_grants.get(mcp_plugin_store.GRANT_TOOL_KEY, set())
+                    )
                 if arow.get("env_id"):
                     async with PostgresClient.pool.acquire() as conn:
                         prows = await conn.fetch(
@@ -1528,7 +1701,7 @@ async def update_agent_capabilities(
             raise HTTPException(404, f"Agent {agent_id} not found")
     if request.skills is not None:
         await set_agent_sops(agent_id, SetAgentSopsRequest(sop_ids=request.skills), caller)
-    if request.mcp_services is not None:
+    if request.mcp_services is not None or request.tools is not None:
         async with PostgresClient.pool.acquire() as conn:
             mrow = await conn.fetchrow(
                 "SELECT mcp_user_id, user_id FROM agents WHERE id=$1", agent_id,
@@ -1536,18 +1709,50 @@ async def update_agent_capabilities(
         mcp_user_id = int(mrow["mcp_user_id"]) if mrow and mrow["mcp_user_id"] else None
         if mcp_user_id:
             import mcp_plugin_store
-            service_ids = [str(v) for v in request.mcp_services]
-            # 记忆必选：没勾也补上（与运行时 _with_mandatory_services 同口径）。
-            try:
-                mem = await mcp_plugin_store.get_service_by_name("memory")
-                if mem and str(mem["id"]) not in service_ids:
-                    service_ids.append(str(mem["id"]))
-            except Exception:  # noqa: BLE001
-                logger.warning("[agent] mandatory memory grant lookup failed agent=%s", agent_id)
-            payload = [{"grant_key": "service", "grant_value": v} for v in service_ids]
+            owner_uid = str(mrow["user_id"]) if mrow and mrow["user_id"] else None
+            # 现有 grants：service / tool / tool_kind / param 全在一张表。set_principal_grants
+            # 是全量替换语义，所以必须把「不该动的行」显式回填，否则一次保存能力会把
+            # 实例绑定（cdp_client_id / mail_account_id / device_id）冲掉。
+            existing = await mcp_plugin_store.list_principal_grants(mcp_user_id)
+            param_rows = [
+                {"grant_key": g["grant_key"], "grant_value": g["grant_value"]}
+                for g in existing
+                if g.get("grant_key") not in (
+                    mcp_plugin_store.GRANT_SERVICE_KEY,
+                    mcp_plugin_store.GRANT_TOOL_KEY,
+                    mcp_plugin_store.GRANT_TOOL_KIND_KEY,
+                )
+            ]
+            # service 行：请求显式传了才改；没传保留现有。
+            if request.mcp_services is not None:
+                service_ids = [str(v) for v in request.mcp_services]
+                # 记忆必选：没勾也补上（与运行时 _with_mandatory_services 同口径）。
+                try:
+                    mem = await mcp_plugin_store.get_service_by_name("memory")
+                    if mem and str(mem["id"]) not in service_ids:
+                        service_ids.append(str(mem["id"]))
+                except Exception:  # noqa: BLE001
+                    logger.warning("[agent] mandatory memory grant lookup failed agent=%s", agent_id)
+            else:
+                service_ids = [
+                    str(g["grant_value"]) for g in existing
+                    if g.get("grant_key") == mcp_plugin_store.GRANT_SERVICE_KEY
+                ]
+            # tool 行：请求显式传了才改；没传保留现有。
+            if request.tools is not None:
+                tool_values = [str(v) for v in request.tools if str(v).strip()]
+            else:
+                tool_values = [
+                    str(g["grant_value"]) for g in existing
+                    if g.get("grant_key") == mcp_plugin_store.GRANT_TOOL_KEY
+                ]
+            payload = (
+                [{"grant_key": mcp_plugin_store.GRANT_SERVICE_KEY, "grant_value": v} for v in service_ids]
+                + [{"grant_key": mcp_plugin_store.GRANT_TOOL_KEY, "grant_value": v} for v in tool_values]
+                + param_rows
+            )
             await mcp_plugin_store.set_principal_grants(
-                mcp_user_id, payload,
-                owner_user_id=str(mrow["user_id"]) if mrow and mrow["user_id"] else None,
+                mcp_user_id, payload, owner_user_id=owner_uid,
             )
     if request.plugins is not None:
         await _set_agent_plugins(agent_id, request.plugins)
@@ -4001,16 +4206,21 @@ def _ensure_scheduler_running(requested_enabled: bool | None) -> None:
 # names its own resources (browser clients, MCP service, target agent).
 # ---------------------------------------------------------------------------
 
-async def _resolve_workflow_access(def_id: int, caller: str | None) -> dict:
+async def _resolve_workflow_access(
+    def_id: int, caller: str | None, *, allow_system: bool = False
+) -> dict:
     """Load a workflow def and verify the caller **owns** it.
 
     Ownership is the whole rule now (there is no owning agent to delegate to):
     the def is reachable by its ``user_id`` owner, and by an admin
     (caller=None). Someone else's workflow reads as 404 — no existence oracle.
 
-    系统 def（owner=哨兵 ``system:``）对任何调用方（含管理员）都 404：前端列表
-    与用户 API 永不 run/edit/delete 它——issue 生命周期那张图只由 service 层以
-    ``trigger='system'`` 直接入队。
+    系统 def（``workflow_defs.is_system=true``，user_id=NULL）默认对任何调用方
+    （含管理员）都 404：前端列表与用户 API 永不 run/edit/delete 它——issue
+    生命周期那张图只由 service 层以 ``trigger='system'`` 直接入队。
+    ``allow_system=True`` 仅为「临时只读查看」放行（GET 单个 def），且只对
+    管理员（caller=None）生效；写路径（PATCH/DELETE/run/export）一律不传，
+    保持 404。判定统一走 ``workflow_store.is_system_def``（is_system 列）。
     """
     from db import PostgresClient
 
@@ -4022,15 +4232,10 @@ async def _resolve_workflow_access(def_id: int, caller: str | None) -> dict:
         raise HTTPException(status_code=404, detail="workflow not found")
     d = dict(row)
     owner = d.get("user_id")
-    try:
-        from agent.system_workflows import SYSTEM_OWNER
+    from agent import workflow_store
 
-        if owner == SYSTEM_OWNER:
-            raise HTTPException(status_code=404, detail="workflow not found")
-    except HTTPException:
-        raise
-    except Exception:  # noqa: BLE001 — 哨兵模块不可用时不额外拦截（仍按归属判）
-        pass
+    if workflow_store.is_system_def(d) and not (allow_system and caller is None):
+        raise HTTPException(status_code=404, detail="workflow not found")
     if caller is not None and owner is not None and str(owner) != str(caller):
         raise HTTPException(status_code=404, detail="workflow not found")
     return d
@@ -4040,17 +4245,28 @@ async def _resolve_workflow_access(def_id: int, caller: str | None) -> dict:
 async def list_workflows(
     caller: str | None = Depends(get_agent_caller),
     project_id: str | None = None,
+    include_system: bool = False,
 ) -> list[dict]:
     """Workflows the caller owns (latest version each), with node counts.
 
     ``project_id`` 非空时只返回归属该项目的（工作流归项目，用户拍板）。
+    ``include_system=True`` 且调用方是管理员（caller=None）时，把平台自持的
+    系统 def（``is_system=true``）附进返回并打 ``"system": true`` 标记——临时
+    只读暴露，便于排障；普通用户带参也看不到。带 project_id 过滤时不附加。
     """
     from agent import workflow_store
 
     rows = await workflow_store.list_defs(caller, project_id=project_id or None)
+    if include_system and caller is None and not project_id:
+        try:
+            rows = list(rows) + await workflow_store.list_system_defs()
+        except Exception:  # noqa: BLE001 — 系统 def 查询失败时照常返回用户列表
+            pass
     out = []
     for r in rows:
         item = dict(r)
+        if workflow_store.is_system_def(item):
+            item["system"] = True
         defn = item.get("definition")
         if isinstance(defn, str):
             try:
@@ -4291,13 +4507,20 @@ async def workflow_notify_channels(caller: str | None = Depends(get_agent_caller
 
 @router.get("/workflows/{def_id}")
 async def get_workflow(def_id: int, version: int | None = None, caller: str | None = Depends(get_agent_caller)) -> dict:
-    """读取工作流定义；不传 version 取最新版，传了取指定历史版本。"""
+    """读取工作流定义；不传 version 取最新版，传了取指定历史版本。
+
+    对系统 def 放行只读（allow_system=True，且仅 caller=None 管理员）——临时
+    排障用，前端深链 ``/workflow?defId=<系统def_id>`` 可直读。写路径不放行。
+    """
     from agent import workflow_store
 
-    await _resolve_workflow_access(def_id, caller)
+    d = await _resolve_workflow_access(def_id, caller, allow_system=True)
     row = await workflow_store.get_def(def_id, version=version)
     if not row:
         raise HTTPException(status_code=404, detail="workflow version not found")
+    if workflow_store.is_system_def(d):
+        row = dict(row)
+        row["system"] = True
     return row
 
 

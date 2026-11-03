@@ -48,7 +48,7 @@ def _err(exc: Exception, *, code: str = "automation_error") -> MethodError:
     returns_schema={"type": "object", "properties": {"items": {"type": "array"}}},
 )
 async def automation_list(params: Mapping[str, Any]) -> dict[str, Any]:
-    from agent import workflow_store
+    from agent_service_v2 import workflow_store
 
     try:
         items = await workflow_store.list_defs(
@@ -76,7 +76,7 @@ async def automation_list(params: Mapping[str, Any]) -> dict[str, Any]:
     returns_schema={"type": "object"},
 )
 async def automation_get(params: Mapping[str, Any]) -> dict[str, Any]:
-    from agent import workflow_store
+    from agent_service_v2 import workflow_store
 
     row = await workflow_store.get_def(
         int(params["def_id"]),
@@ -99,8 +99,8 @@ async def automation_get(params: Mapping[str, Any]) -> dict[str, Any]:
     returns_schema={"type": "object", "properties": {"items": {"type": "array"}}},
 )
 async def automation_schedulable_triggers(params: Mapping[str, Any]) -> dict[str, Any]:
-    from agent import workflow_store
-    from agent.workflow_scheduler import _schedulable_triggers_of
+    from agent_service_v2 import workflow_store
+    from agent_service_v2.workflow_scheduler import _schedulable_triggers_of
 
     row = await workflow_store.get_def(int(params["def_id"]))
     if row is None:
@@ -123,7 +123,7 @@ async def automation_schedulable_triggers(params: Mapping[str, Any]) -> dict[str
     returns_schema={"type": "object", "properties": {"ok": {"type": "boolean"}}},
 )
 async def automation_fire_event(params: Mapping[str, Any]) -> dict[str, Any]:
-    from agent.workflow_scheduler import fire_event
+    from agent_service_v2.workflow_scheduler import fire_event
 
     try:
         await fire_event(int(params["def_id"]), str(params["trigger_id"]))
@@ -150,7 +150,7 @@ async def automation_fire_event(params: Mapping[str, Any]) -> dict[str, Any]:
     returns_schema={"type": "object", "properties": {"run_ids": {"type": "array"}}},
 )
 async def automation_run(params: Mapping[str, Any]) -> dict[str, Any]:
-    from agent import workflow_service
+    from agent_service_v2 import workflow_service
 
     try:
         run_ids = await workflow_service.start_and_run_multi(
@@ -186,7 +186,7 @@ async def automation_run(params: Mapping[str, Any]) -> dict[str, Any]:
     returns_schema={"type": "object"},
 )
 async def automation_create(params: Mapping[str, Any]) -> dict[str, Any]:
-    from agent import workflow_store
+    from agent_service_v2 import workflow_store
 
     try:
         return await workflow_store.create_def(
@@ -220,7 +220,7 @@ async def automation_create(params: Mapping[str, Any]) -> dict[str, Any]:
     returns_schema={"type": "object"},
 )
 async def automation_update(params: Mapping[str, Any]) -> dict[str, Any]:
-    from agent import workflow_store
+    from agent_service_v2 import workflow_store
 
     try:
         return await workflow_store.update_def(
@@ -246,8 +246,8 @@ async def automation_update(params: Mapping[str, Any]) -> dict[str, Any]:
     returns_schema={"type": "object", "properties": {"ok": {"type": "boolean"}}},
 )
 async def automation_delete(params: Mapping[str, Any]) -> dict[str, Any]:
-    from agent import workflow_store
-    from agent.workflow_scheduler import get_workflow_scheduler
+    from agent_service_v2 import workflow_store
+    from agent_service_v2.workflow_scheduler import get_workflow_scheduler
 
     ok = await workflow_store.delete_def(int(params["def_id"]))
     if ok:
@@ -275,7 +275,7 @@ async def automation_delete(params: Mapping[str, Any]) -> dict[str, Any]:
     returns_schema={"type": "object", "properties": {"items": {"type": "array"}}},
 )
 async def automation_runs(params: Mapping[str, Any]) -> dict[str, Any]:
-    from agent import workflow_store
+    from agent_service_v2 import workflow_store
 
     items = await workflow_store.list_runs(int(params["def_id"]), limit=int(params.get("limit", 50)))
     return {"items": items}
@@ -296,7 +296,7 @@ async def automation_runs(params: Mapping[str, Any]) -> dict[str, Any]:
     returns_schema={"type": "object"},
 )
 async def automation_run_status(params: Mapping[str, Any]) -> dict[str, Any]:
-    from agent import workflow_store
+    from agent_service_v2 import workflow_store
 
     row = await workflow_store.get_run(
         int(params["run_id"]),
@@ -319,7 +319,7 @@ async def automation_run_status(params: Mapping[str, Any]) -> dict[str, Any]:
     returns_schema={"type": "object", "properties": {"ok": {"type": "boolean"}}},
 )
 async def automation_cancel(params: Mapping[str, Any]) -> dict[str, Any]:
-    from agent import workflow_store
+    from agent_service_v2 import workflow_store
 
     ok = await workflow_store.request_cancel(int(params["run_id"]))
     return {"ok": bool(ok)}

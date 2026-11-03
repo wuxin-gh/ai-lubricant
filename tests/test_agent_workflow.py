@@ -10,7 +10,7 @@ _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-from agent.workflow_schema import (
+from agent_service_v2.workflow_schema import (
     NodeExecutors,
     NodeResult,
     WorkflowContext,
@@ -249,7 +249,7 @@ def test_validate_def_inputs_table():
 
 def test_validate_def_inputs_types():
     """入参类型声明：type 必须 ∈ INPUT_TYPES；缺省 = string；回写规范形状。"""
-    from agent.workflow_schema import validate_inputs, INPUT_TYPES
+    from agent_service_v2.workflow_schema import validate_inputs, INPUT_TYPES
 
     defn = _def([{"id": "a", "kind": "cache", "action": "get", "key": "wf:k"}])
     defn["inputs"] = [
@@ -300,7 +300,7 @@ def test_validate_def_inputs_types():
 
 def test_coerce_inputs_types():
     """类型矫正：字符串数字/布尔按声明还原，array 必须真的是数组，未声明键透传。"""
-    from agent.workflow_schema import coerce_inputs
+    from agent_service_v2.workflow_schema import coerce_inputs
 
     defn = {"nodes": [{"id": "a", "kind": "cache", "action": "get", "key": "wf:k"}],
             "edges": [],
@@ -339,7 +339,7 @@ def test_coerce_inputs_types():
 
 def test_validate_inputs_attributes():
     """入参属性：options（可选项）/default（默认值）/required（必填）。"""
-    from agent.workflow_schema import validate_inputs, WorkflowDefError
+    from agent_service_v2.workflow_schema import validate_inputs, WorkflowDefError
 
     defn = _def([{"id": "a", "kind": "cache", "action": "get", "key": "wf:k"}])
     defn["inputs"] = [
@@ -385,7 +385,7 @@ def test_validate_inputs_attributes():
 
 def test_coerce_inputs_options():
     """coerce 时值必须命中 options（选择项）。"""
-    from agent.workflow_schema import coerce_inputs, WorkflowDefError
+    from agent_service_v2.workflow_schema import coerce_inputs, WorkflowDefError
 
     defn = {"nodes": [{"id": "a", "kind": "cache", "action": "get", "key": "wf:k"}], "edges": [],
             "inputs": [{"key": "env", "options": ["dev", "prod"]}]}
@@ -396,7 +396,7 @@ def test_coerce_inputs_options():
 
 def test_apply_input_defaults():
     """default 补缺 + required 校验：跑之前就定论，别拖到图里报 missing field。"""
-    from agent.workflow_schema import apply_input_defaults, WorkflowDefError
+    from agent_service_v2.workflow_schema import apply_input_defaults, WorkflowDefError
 
     defn = {"nodes": [{"id": "a", "kind": "cache", "action": "get", "key": "wf:k"}], "edges": [],
             "inputs": [
@@ -424,7 +424,7 @@ def test_apply_input_defaults():
 
 def test_validate_def_triggers_table():
     """启动方式：只有 cron 是声明式的（手动/Agent 隐式常显）；params 供值。"""
-    from agent.workflow_schema import validate_triggers
+    from agent_service_v2.workflow_schema import validate_triggers
     defn = _def(
         [{"id": "a", "kind": "cache", "action": "get", "key": "wf:k"}],
     )
@@ -472,7 +472,7 @@ def test_validate_def_end_and_failure():
                 "notify_when": "always", "notify_params": {"env": "prod"}}
     d["failure"] = {"agent_id": 3}
     validate_def(d)
-    end, failure = __import__("agent.workflow_schema", fromlist=["validate_end_failure"]).validate_end_failure(d)
+    end, failure = __import__("agent_service_v2.workflow_schema", fromlist=["validate_end_failure"]).validate_end_failure(d)
     assert end["notify_when"] == "always"
     assert failure == {"agent_id": 3}
 
@@ -564,7 +564,7 @@ def test_validate_def_edge_when_refs():
 # ── execution (graph engine, in-memory checkpointer) ─────────────────────────
 import pytest
 
-from agent import graph_workflow
+from agent_service_v2 import graph_workflow
 from langgraph.checkpoint.memory import InMemorySaver
 from unittest.mock import AsyncMock
 
@@ -615,7 +615,7 @@ class FakeExecutors(NodeExecutors):
 
     async def run_select(self, node, ctx, params):
         # 与真执行器同判定：按序取第一个 when 命中的 set，无命中用 default。
-        from agent.workflow_schema import eval_predicate
+        from agent_service_v2.workflow_schema import eval_predicate
         for i, case in enumerate(node.get("cases") or []):
             when = str((case or {}).get("when") or "").strip()
             try:

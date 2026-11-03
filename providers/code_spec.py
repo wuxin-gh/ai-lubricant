@@ -32,7 +32,13 @@ HOOK_ALIASES: dict[str, str] = {
     "check_auth": "校验登录态 (p) -> bool",
     "is_init": "凭据是否就绪 (p) -> bool",
     "health_check": "健康检查 (p) -> bool",
-    "refresh_auth": "刷新令牌并写回 (p, account, cfg) -> dict",
+    # refresh_token = **纯令牌刷新**（任务注册表里的 refresh_token 任务，也是「刷新账号信息」
+    # 按钮的首选实现）：只换票，返回要窄写回账号的凭据字段，绝不签到、绝不同步额度。
+    # refresh_auth = 旧「复合刷新」别名，保留兼容未迁移 spec：历史上它被实现成
+    # 令牌+签到+额度一次做完。分发口径：admin 刷新槽位优先调 refresh_account_token
+    # （=本钩子），只有没声明 refresh_token 的 spec 才回落 refresh_account_auth 复合刷新。
+    "refresh_token": "纯令牌刷新 (p, account, cfg) -> dict（只含凭据字段，不含签到/额度）",
+    "refresh_auth": "刷新令牌并写回 (p, account, cfg) -> dict（旧复合刷新别名，逐步退役）",
     # 聊天
     "stream_chat": "流式聊天 async def (p, model_id, messages, **kw) yield 帧",
     "non_stream_chat": "非流式聊天 (p, model_id, messages, **kw) -> OpenAI 响应体",
@@ -89,6 +95,10 @@ CLASS_FLAGS = (
     "SUPPORTS_MULTI_MESSAGES",
     "NEEDS_STREAM_TOOL_FALLBACK",
     "SCHEDULED_REFRESH",
+    # SSE 请求是否用 chunked 编码发 body（默认 True，对齐历史行为）。个别上游
+    # （Intern InkStone /api/orbit/v1/chat）无法解析 chunked 的 JSON body，回
+    # 400 "field xxx is not set"；spec 写 SSE_CHUNKED = False 关掉。
+    "SSE_CHUNKED",
     # tools-as-prompt：上游不认 OpenAI function calling，或上游有自己的服务端工具集。
     # spec 写 TOOLS_AS_PROMPT = True 即可让框架统一：payload 不带 tools（用
     # p.tools_for_payload(kwargs.get("tools")) 取值）、工具说明进 system、历史轮
@@ -224,6 +234,17 @@ def validate_scheduled_tasks(name: str, spec: type) -> list[dict]:
             normalized["frequency_value"] = int(task.get("frequency_value") or 1)
         if "enabled" in task:
             normalized["enabled"] = bool(task["enabled"])
+        # 双语说明透传：spec 可写 label="清理会话" 或 label={"zh": "清理会话", "en": "Cleanup"}，
+        # 任务注册表（GET /providers/{name}/base 的 scheduled_tasks）直接取这份 label 展示；
+        # 没声明的注册表按 id 兜底。校验层不改写内容、只做类型收口。
+        label = task.get("label")
+        if isinstance(label, str) and label.strip():
+            normalized["label"] = label.strip()
+        elif isinstance(label, dict):
+            cleaned = {k: str(v).strip() for k, v in label.items()
+                       if k in ("zh", "en") and isinstance(v, (str, int, float)) and str(v).strip()}
+            if cleaned:
+                normalized["label"] = cleaned
         out.append(normalized)
     return out
 
@@ -658,7 +679,30 @@ async def _adapter_handle_loopback_callback(self, params: dict, poll_params: dic
 
 
 async def _adapter_refresh_account_auth(self, account: dict, cfg: dict | None = None) -> dict:
-    hook = self._spec_hooks["refresh_auth"]  # 仅在声明时注入
+    """复合刷新入口（旧 ``refresh_auth`` 语义）。
+
+    拆分后 spec 有三种形态，这里都要走得通：
+    - 只写 ``refresh_auth``（未迁移）：按老语义复合刷新（令牌+签到+额度一次做完）。
+    - 同时写了 ``refresh_auth`` 与 ``refresh_token``：**显式声明的复合优先**——账号动作
+      id ``refresh_auth``（如 zcode「刷新授权（全部）」）语义就是全刷，不能被静默降级成
+      纯换票。「刷新账号信息」按钮与 refresh_token 任务另有入口
+      （``refresh_account_token``），admin 优先走它，不经过这里。
+    - 只写 ``refresh_token``（迁移完成）：没有复合钩子，回落纯换票，保证老调用点
+      （按 ``refresh_account_auth`` 探测/分发的路径）零改动可用。
+    """
+    hook = self._spec_hooks.get("refresh_auth") or self._spec_hooks["refresh_token"]
+    return await _maybe_await(hook(self, account, cfg))
+
+
+async def _adapter_refresh_account_token(self, account: dict, cfg: dict | None = None) -> dict:
+    """纯令牌刷新（``refresh_token`` 钩子）分发。仅在 spec 声明 refresh_token 时注入。
+
+    与 ``refresh_account_auth`` 的关系：refresh_token 是**拆分后的独立任务**（只换票，
+    不签到、不同步额度），refresh_auth 是旧的复合刷新别名（正在退役）。admin 的
+    「刷新账号信息」按钮与 refresh_token 任务都走这里；注册表用
+    ``cls.refresh_account_token is not BaseProvider.refresh_account_token`` 判存在性。
+    """
+    hook = self._spec_hooks["refresh_token"]  # 仅在声明时注入
     return await _maybe_await(hook(self, account, cfg))
 
 
@@ -738,10 +782,16 @@ def _adapter_on_channel_attached(self) -> None:
 
 
 async def _adapter_clear_conversations(self, max_age_hours: int = 2):
-    hook = self._spec_hooks.get("clear_conversations")
-    if hook is not None:
-        return await _maybe_await(hook(self, max_age_hours))
-    return await CustomProvider.clear_conversations(self, max_age_hours)
+    """spec 声明了 clear_conversations 才注入（presence 探测型）。
+
+    旧会话清理循环（rate_limiter clean_message / message_delete 配置）已退役，清理改由
+    spec 在 SCHEDULED_TASKS 里声明任务并自己实现。注册表靠「钩子在不在」区分
+    「注册了清理任务」与「no-op」，always 常驻的空壳兜底（CustomProvider 返回 0）会把
+    两者搅成一样，所以这里改成 **仅在声明时注入**：未声明的渠道不再挂该方法，
+    admin 注册表探测 getattr(cls, 'clear_conversations', None) 即得真实口径。
+    """
+    hook = self._spec_hooks["clear_conversations"]  # 仅在声明时注入
+    return await _maybe_await(hook(self, max_age_hours))
 
 
 async def _adapter_close(self):
@@ -861,13 +911,20 @@ _INSTANCE_BINDINGS = (
     (_adapter_check_message_with_reason, "check_message_with_reason", True),
     (_adapter_record_message, "record_message", True),
     (_adapter_on_channel_attached, "_on_channel_attached", True),
-    (_adapter_clear_conversations, "clear_conversations", True),
     (_adapter_close, "close", True),
     # 能力探测型：仅在声明时注入
     (_adapter_begin_device_flow, "begin_device_flow", False),
     (_adapter_poll_device_flow, "poll_device_flow", False),
     (_adapter_handle_loopback_callback, "handle_loopback_callback", False),
     (_adapter_refresh_account_auth, "refresh_account_auth", False),
+    # 纯令牌刷新（refresh_token 钩子）的专用实例方法：任务注册表与 admin「刷新账号
+    # 信息」按钮按 ``cls.refresh_account_token is not BaseProvider.refresh_account_token``
+    # 判「该渠道有没有独立 token 刷新任务」，优先走它、没有才回落复合 refresh_auth。
+    (_adapter_refresh_account_token, "refresh_account_token", False),
+    # 会话清理：原 always=True 常驻（回落 CustomProvider 的 0 空壳）。旧框架清理循环
+    # 退役后改 presence 探测——注册表要区分「spec 注册了清理」与「压根没清理」，
+    # 常驻空壳会让两者长得一样。
+    (_adapter_clear_conversations, "clear_conversations", False),
     (_adapter_perform_account_action, "perform_account_action", False),
     (_adapter_checkin_condition, "checkin_condition", False),
     (_adapter_begin_step_auth, "begin_step_auth", False),
@@ -883,7 +940,13 @@ _PRESENCE_TRIGGER = {
     "begin_device_flow": "begin_device_flow",
     "poll_device_flow": "poll_device_flow",
     "handle_loopback_callback": "handle_loopback_callback",
-    "refresh_account_auth": "refresh_auth",
+    # refresh_account_auth 由两个钩子任一触发：声明复合 refresh_auth 的未迁移 spec，
+    # 与只声明纯 refresh_token 的已迁移 spec，都要能走老调用点（admin 按
+    # refresh_account_auth 探测/分发）。分发次序见 _adapter_refresh_account_auth。
+    "refresh_account_auth": ("refresh_auth", "refresh_token"),
+    # refresh_account_token 只由 refresh_token 钩子触发注入；只声明 refresh_auth 的
+    # spec（未迁移）不注入该方法 → 存在性探测自然回落复合刷新。
+    "refresh_account_token": "refresh_token",
     "perform_account_action": "perform_action",
     "checkin_condition": "checkin_condition",
     "begin_step_auth": "begin_step_auth",
@@ -892,6 +955,7 @@ _PRESENCE_TRIGGER = {
     "generate_image": "generate_image",
     "generate_video": "generate_video",
     "generate_speech": "generate_speech",
+    "clear_conversations": "clear_conversations",
 }
 
 
@@ -920,7 +984,10 @@ def build_adapter_class(name: str, spec: type) -> type:
             namespace[method_name] = fn
         else:
             trigger = _PRESENCE_TRIGGER.get(method_name, method_name)
-            if trigger in hooks:
+            # 一个实例方法可由多个钩子别名触发（如 refresh_account_auth 由 refresh_auth
+            # 或 refresh_token 任一触发：复合刷新与纯换票两种 spec 形态都要能分发到）。
+            triggers = trigger if isinstance(trigger, (tuple, list)) else (trigger,)
+            if any(t in hooks for t in triggers):
                 namespace[method_name] = fn
 
     # base_url 是 property，不能走 _INSTANCE_BINDINGS（那里挂的是普通函数）。

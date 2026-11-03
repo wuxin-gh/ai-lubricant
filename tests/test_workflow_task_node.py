@@ -61,7 +61,7 @@ class _StubWorkTaskService:
 
 def test_task_node_schema_validation():
     """Schema: required params + assignee_type/wait_for validation."""
-    from agent.workflow_schema import validate_def, WorkflowDefError
+    from agent_service_v2.workflow_schema import validate_def, WorkflowDefError
 
     base_node = {"id": "t1", "name": "Create Task", "kind": "task"}
 
@@ -106,7 +106,7 @@ def test_task_node_schema_validation():
 @pytest.mark.asyncio
 async def test_run_task_create_and_dispatch():
     """run_task creates the task, then dispatch_existing builds a session."""
-    from agent.workflow_exec import WorkflowStepExecutors
+    from agent_service_v2.workflow_exec import WorkflowStepExecutors
 
     service = _StubWorkTaskService()
     owner = "user-123"
@@ -148,7 +148,7 @@ async def test_run_task_create_and_dispatch():
 @pytest.mark.asyncio
 async def test_run_task_no_assignee_does_not_dispatch():
     """No assignee → dispatch is skipped entirely (no dispatch_existing call)."""
-    from agent.workflow_exec import WorkflowStepExecutors
+    from agent_service_v2.workflow_exec import WorkflowStepExecutors
 
     service = _StubWorkTaskService()
     owner = "user-123"
@@ -174,7 +174,7 @@ async def test_run_task_no_assignee_does_not_dispatch():
 @pytest.mark.asyncio
 async def test_run_task_dispatch_failure_is_recorded_not_fatal():
     """dispatch_existing raising TaskError → recorded as dispatch_failed, task kept."""
-    from agent.workflow_exec import WorkflowStepExecutors
+    from agent_service_v2.workflow_exec import WorkflowStepExecutors
     from user_platform.service_work_task import TaskError
 
     service = _StubWorkTaskService()
@@ -201,7 +201,7 @@ async def test_run_task_dispatch_failure_is_recorded_not_fatal():
 @pytest.mark.asyncio
 async def test_run_task_wait_for_reached():
     """run_task waits for target status and succeeds when reached."""
-    from agent.workflow_exec import WorkflowStepExecutors
+    from agent_service_v2.workflow_exec import WorkflowStepExecutors
 
     service = _StubWorkTaskService()
     owner = "user-123"
@@ -251,7 +251,7 @@ async def test_run_task_wait_for_reached():
 @pytest.mark.asyncio
 async def test_run_task_wait_timeout():
     """run_task times out waiting for target status."""
-    from agent.workflow_exec import WorkflowStepExecutors
+    from agent_service_v2.workflow_exec import WorkflowStepExecutors
 
     service = _StubWorkTaskService()
     owner = "user-123"
@@ -294,9 +294,9 @@ async def test_run_task_wait_timeout():
 @pytest.mark.asyncio
 async def test_task_node_in_graph_engine():
     """End-to-end: task node runs in LangGraph engine."""
-    from agent.workflow_schema import validate_def
-    from agent.graph_workflow import compile_definition, _EXECUTOR_METHODS
-    from agent.workflow_service import _build_executors
+    from agent_service_v2.workflow_schema import validate_def
+    from agent_service_v2.graph_workflow import compile_definition, _EXECUTOR_METHODS
+    from agent_service_v2.workflow_service import _build_executors
 
     # Define a minimal workflow with task node
     defn = {

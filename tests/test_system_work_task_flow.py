@@ -37,15 +37,15 @@ if str(_PROJECT / "server") not in sys.path:
 
 from tortoise import Tortoise  # noqa: E402
 
-import agent.system_workflows as syswf  # noqa: E402
-from agent.system_workflows import (  # noqa: E402
+import agent_service_v2.system_workflows as syswf  # noqa: E402
+from agent_service_v2.system_workflows import (  # noqa: E402
+    SYSTEM_DEF_CATEGORY,
     SYSTEM_DEF_NAME,
-    SYSTEM_OWNER,
     build_definition,
     dispatch_task_for_issue,
     retire_runs_for_task,
 )
-from agent.workflow_schema import validate_def  # noqa: E402
+from agent_service_v2.workflow_schema import validate_def  # noqa: E402
 from db import PostgresClient  # noqa: E402
 from user_platform.models_work_task import WorkTask  # noqa: E402
 from user_platform.service_work_task import (  # noqa: E402
@@ -142,8 +142,8 @@ def test_system_def_passes_validate_def():
 
 
 def test_system_def_kinds_registered():
-    from agent.graph_workflow import _EXECUTOR_METHODS
-    from agent.workflow_schema import NODE_KINDS, _KIND_MIN_PARAMS, _WAIT_CONDITIONS
+    from agent_service_v2.graph_workflow import _EXECUTOR_METHODS
+    from agent_service_v2.workflow_schema import NODE_KINDS, _KIND_MIN_PARAMS, _WAIT_CONDITIONS
 
     assert "dispatch_task" in NODE_KINDS
     assert _KIND_MIN_PARAMS["dispatch_task"] == ("task_id",)
@@ -154,7 +154,7 @@ def test_system_def_kinds_registered():
 def test_system_def_compiles_and_loops():
     """图可编译；dispatch/wait/gate/notify 构成状态机循环节（唤醒后按状态
     重新判派或回到 wait 再停车）。"""
-    from agent.graph_workflow import compile_definition
+    from agent_service_v2.graph_workflow import compile_definition
 
     compiled = compile_definition(build_definition())
     assert compiled.cyclic_nodes == {
@@ -177,10 +177,13 @@ def test_system_def_inputs_declared():
 
 @pytest.mark.asyncio
 async def test_ensure_system_def_creates_once_then_reuses(monkeypatch):
-    created = {"n": 0}
+    created: list[dict] = []
 
-    async def fake_create(name, description, definition, *, user_id=None, label="", retry_on_reboot=True, project_id=None):
-        created["n"] += 1
+    async def fake_create(name, description, definition, *, user_id=None, label="",
+                          retry_on_reboot=True, project_id=None, is_system=False,
+                          category=None):
+        created.append({"name": name, "user_id": user_id, "is_system": is_system,
+                        "category": category})
         return {"id": 101, "version": 1}
 
     monkeypatch.setattr(syswf.workflow_store, "create_def", fake_create)
@@ -191,7 +194,10 @@ async def test_ensure_system_def_creates_once_then_reuses(monkeypatch):
     monkeypatch.setattr(syswf, "_load_latest", no_row)
     first = await syswf.ensure_system_def()
     assert first == 101
-    assert created["n"] == 1
+    # 新口径：user_id=NULL + is_system=true + category='task_lifecycle'
+    assert created[0]["user_id"] is None
+    assert created[0]["is_system"] is True
+    assert created[0]["category"] == SYSTEM_DEF_CATEGORY == "task_lifecycle"
 
     # 第二次（定义一致）：复用，不再 create
     async def same_row():
@@ -200,7 +206,7 @@ async def test_ensure_system_def_creates_once_then_reuses(monkeypatch):
     monkeypatch.setattr(syswf, "_load_latest", same_row)
     again = await syswf.ensure_system_def()
     assert again == 101
-    assert created["n"] == 1
+    assert len(created) == 1
 
 
 @pytest.mark.asyncio
@@ -381,7 +387,7 @@ async def test_state_change_wait_does_not_self_wake(wt_db):
 
     这就是「同一 run 被 wake 后重新走到 wait 再停车即收敛」的证据：parked 时
     pending_status == 当前状态，只有外部 transition 才能让它醒来。"""
-    from agent.workflow_service import _eval_wait_spec
+    from agent_service_v2.workflow_service import _eval_wait_spec
 
     svc = WorkTaskService()
     uid = str(uuid.uuid4())
@@ -406,14 +412,17 @@ def test_retire_runs_targets_system_family_only(reset_pool):
     n = run(retire_runs_for_task("task-abc"))
     assert n == 3
     sql = conn.execute.await_args.args[0]
-    # 只动系统 def 家族 + args.task_id 命中 + 允许的活状态集合
-    assert "workflow_defs WHERE user_id=$1 AND name=$2" in sql
-    assert "args @> $3::jsonb" in sql
+    # 只动系统 def 家族（is_system 列，不再按 user_id 哨兵）+ args.task_id 命中
+    # + 允许的活状态集合
+    assert "workflow_defs" in sql
+    assert "is_system = TRUE" in sql
+    assert "name=$1" in sql
+    assert "args @> $2::jsonb" in sql
     assert "status='cancelled'" in sql
     params = conn.execute.await_args.args[1:]
-    assert params[0] == SYSTEM_OWNER and params[1] == SYSTEM_DEF_NAME
-    assert json.loads(params[2]) == {"task_id": "task-abc"}
-    assert set(params[3]) <= {"queued", "dispatched", "running", "waiting"}
+    assert params[0] == SYSTEM_DEF_NAME
+    assert json.loads(params[1]) == {"task_id": "task-abc"}
+    assert set(params[2]) <= {"queued", "dispatched", "running", "waiting"}
 
 
 def test_retire_runs_zero_when_nothing_matched(reset_pool):
@@ -435,7 +444,7 @@ def test_retire_runs_without_pool_is_noop(reset_pool):
 async def test_create_starts_lifecycle_run_not_session(wt_db, monkeypatch):
     """routes 删手写派发后：create 起系统 run，不再直接建会话。"""
     import user_platform.routes_work_task as routes
-    from agent import workflow_service
+    from agent_service_v2 import workflow_service
 
     assert getattr(routes, "_maybe_dispatch_session", None) is None, "手写派发必须已删"
 
@@ -458,7 +467,7 @@ async def test_create_starts_lifecycle_run_not_session(wt_db, monkeypatch):
 async def test_transition_wakes_then_terminal_retires(wt_db, monkeypatch):
     """非终态 → 唤醒同一 parked run（不起第二条）；终态 → 收口。"""
     import user_platform.routes_work_task as routes
-    from agent import workflow_service
+    from agent_service_v2 import workflow_service
 
     svc = WorkTaskService()
     uid = str(uuid.uuid4())
@@ -534,7 +543,7 @@ async def test_start_lifecycle_run_uses_system_trigger(monkeypatch):
     pool = MagicMock()
     PostgresClient.pool = pool
     try:
-        from agent import workflow_service
+        from agent_service_v2 import workflow_service
 
         calls: dict = {}
 
@@ -563,3 +572,411 @@ async def test_start_lifecycle_run_skips_when_no_def(wt_db, monkeypatch):
 
     monkeypatch.setattr(syswf, "get_system_def_id", none_def)
     assert await syswf.start_lifecycle_run("t", "created") is None
+
+
+# ── 7. 异常路径：分档 / 回写 / 超时善后 / 列表宽进 / 系统def只读闸 ─────────────
+
+
+def test_classify_dispatch_error_waitable():
+    """节点侧暂时不可达 → waitable（自动重试可恢复）。"""
+    from user_platform.node_client import NodeServerUnavailable, RPCError
+    from user_platform.node_client.errors import Code
+
+    from agent_service_v2.system_workflows import (
+        DISPATCH_WAITABLE,
+        classify_dispatch_error,
+    )
+
+    # 直接异常
+    assert classify_dispatch_error(NodeServerUnavailable("offline")) == DISPATCH_WAITABLE
+    assert classify_dispatch_error(RPCError(Code.UNAVAILABLE, "heartbeat stale")) == DISPATCH_WAITABLE
+    assert classify_dispatch_error(ValueError("node_server_unavailable")) == DISPATCH_WAITABLE
+    # dispatch_existing 把传输异常包进 TaskError（cause 链上）——不能塌成 blocked
+    wrapped = TaskError("派发会话失败")
+    wrapped.__cause__ = NodeServerUnavailable("offline")
+    assert classify_dispatch_error(wrapped) == DISPATCH_WAITABLE
+
+
+def test_classify_dispatch_error_blocked():
+    """校验类/永久拒绝/未知异常 → blocked（需人介入）。"""
+    from agent_service_v2.system_workflows import (
+        DISPATCH_BLOCKED,
+        classify_dispatch_error,
+    )
+
+    assert classify_dispatch_error(ValueError("parent_api_key_required")) == DISPATCH_BLOCKED
+    assert classify_dispatch_error(RuntimeError("anything")) == DISPATCH_BLOCKED
+    assert classify_dispatch_error(TaskError("派发会话失败")) == DISPATCH_BLOCKED
+
+
+@pytest.mark.asyncio
+async def test_dispatch_failed_carries_dispatch_status():
+    """dispatch_failed 节点输出带 dispatch_status（图输出可见），且不覆盖 issue
+    状态键 ``status``。"""
+    from agent_service_v2.system_workflows import (
+        DISPATCH_BLOCKED,
+        DISPATCH_WAITABLE,
+        classify_dispatch_error,
+    )
+
+    assert classify_dispatch_error(ValueError("x")) == DISPATCH_BLOCKED  # sanity
+
+    uid = str(uuid.uuid4())
+    tid = str(uuid.uuid4())
+
+    async def offline(*, user_id, task_id):
+        from user_platform.node_client import NodeServerUnavailable
+
+        raise NodeServerUnavailable("node offline")
+
+    svc = _StubService({tid: {"id": tid, "user_id": uid, "status": "todo",
+                              "assignee_type": "agent", "assignee_id": "42",
+                              "title": "t", "description": "", "custom_props": {}}})
+    svc.dispatch_existing = offline  # type: ignore[assignment]
+    out = await dispatch_task_for_issue(task_id=tid, service=svc)
+    assert out["action"] == "dispatch_failed"
+    assert out["dispatch_status"] == DISPATCH_WAITABLE
+    assert out["status"] == "todo"  # issue 状态键未被分档键覆盖
+
+    async def rejected(*, user_id, task_id):
+        raise ValueError("parent_api_key_required")
+
+    svc2 = _StubService({tid: {"id": tid, "user_id": uid, "status": "todo",
+                               "assignee_type": "agent", "assignee_id": "42",
+                               "title": "t", "description": "", "custom_props": {}}})
+    svc2.dispatch_existing = rejected  # type: ignore[assignment]
+    out2 = await dispatch_task_for_issue(task_id=tid, service=svc2)
+    assert out2["dispatch_status"] == DISPATCH_BLOCKED
+
+
+def _mk_dispatch_stub_task(issue_id, *, status="pending", workspace_state="pending"):
+    """_mark_dispatch_failed 的最小 Task stub（不连库；save/record 全 stub）。"""
+    from unittest.mock import AsyncMock
+
+    stub = SimpleNamespace(
+        id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        status=status,
+        workspace_state=workspace_state,
+        config_snapshot={},
+        api_key_id=None,   # _park_task_api_key 直接 return
+        issue_id=issue_id,
+        save=AsyncMock(return_value=None),
+    )
+    return stub
+
+
+@pytest.mark.asyncio
+async def test_writeback_issue_dispatch_error(wt_db, monkeypatch):
+    """会话域派发失败 → 合并回 issue 行 custom_props.system_dispatch.last_error：
+    terminal=blocked / 可重试=waitable；assignee 指纹保留；无 issue_id 不动。"""
+    from user_platform.task_service import TaskService
+
+    notified: list[dict] = []
+
+    async def fake_notify(*, task_id, event_type, title, message, **kw):
+        notified.append({"task_id": str(task_id), "event_type": event_type,
+                         "title": title, "message": message})
+        return 1
+
+    import user_platform.service_collab as sc
+
+    monkeypatch.setattr(sc, "activity_notify", fake_notify)
+
+    svc = WorkTaskService()
+    uid = str(uuid.uuid4())
+    issue = await _mk(svc, uid, title="回写锚点", assignee_type="agent", assignee_id="42")
+    iid = issue["id"]
+    # 既有指派指纹（record_dispatch 盖的）——回写必须保留
+    await WorkTask.filter(id=uuid.UUID(iid)).update(
+        custom_props={"system_dispatch": {"assignee": "agent:42", "session_id": "sess-1"}}
+    )
+
+    ts = TaskService()
+    stub = _mk_dispatch_stub_task(uuid.UUID(iid))
+    await ts._writeback_issue_dispatch_error(stub, "节点离线：heartbeat stale", terminal=False)
+
+    row = await WorkTask.get(id=uuid.UUID(iid))
+    sd = row.custom_props["system_dispatch"]
+    assert sd["assignee"] == "agent:42" and sd["session_id"] == "sess-1"  # 指纹保留
+    le = sd["last_error"]
+    assert le["status"] == "waitable" and le["reason"] == "dispatch_retryable"
+    assert "heartbeat stale" in le["error"] and le["at"]
+    assert notified == []  # 可重试不打扰人
+
+    await ts._writeback_issue_dispatch_error(stub, "agent 已禁用", terminal=True)
+    row = await WorkTask.get(id=uuid.UUID(iid))
+    sd = row.custom_props["system_dispatch"]
+    assert sd["assignee"] == "agent:42"  # 指纹仍保留
+    assert sd["last_error"]["status"] == "blocked"
+    assert sd["last_error"]["reason"] == "dispatch_terminal_rejected"
+    assert len(notified) == 1 and notified[0]["task_id"] == iid
+    assert notified[0]["event_type"] == "collab.status_changed"
+
+    # 无 issue_id（自由会话）→ 回写是 no-op
+    free = _mk_dispatch_stub_task(None)
+    before = dict(row.custom_props)
+    await ts._writeback_issue_dispatch_error(free, "x", terminal=True)
+    row2 = await WorkTask.get(id=uuid.UUID(iid))
+    assert row2.custom_props == before and len(notified) == 1
+
+    # issue 行不存在（CAS 读不到行）→ 静默放弃，不抛
+    ghost = _mk_dispatch_stub_task(uuid.uuid4())
+    await ts._writeback_issue_dispatch_error(ghost, "x", terminal=True)
+    assert len(notified) == 1
+
+
+@pytest.mark.asyncio
+async def test_mark_dispatch_failed_wires_writeback(wt_db, monkeypatch):
+    """_mark_dispatch_failed 尾部接线：terminal/可重试都会调回写 hook（带同一
+    terminal 标志）；无 issue_id 的旧任务路径完全不进 hook（透明）。"""
+    from user_platform.task_service import TaskService
+
+    svc = WorkTaskService()
+    uid = str(uuid.uuid4())
+    issue = await _mk(svc, uid, title="接线锚点")
+    iid = uuid.UUID(issue["id"])
+
+    ts = TaskService()
+    monkeypatch.setattr(ts, "_record_status_transition", AsyncMock())
+    monkeypatch.setattr(ts, "_park_task_api_key", AsyncMock())
+    calls: list[tuple] = []
+
+    async def spy_writeback(task, message, *, terminal):
+        calls.append((getattr(task, "issue_id", None), message, terminal))
+
+    monkeypatch.setattr(ts, "_writeback_issue_dispatch_error", spy_writeback)
+
+    stub = _mk_dispatch_stub_task(iid)
+    await ts._mark_dispatch_failed(stub, "节点离线", terminal=False)
+    assert calls == [(iid, "节点离线", False)]
+
+    await ts._mark_dispatch_failed(stub, "永久拒绝", terminal=True)
+    assert calls[-1] == (iid, "永久拒绝", True)
+
+    # terminal 走 _park_task_api_key（真实分支：api_key_id 非空才 park；这里 stub）
+    free = _mk_dispatch_stub_task(None)
+    await ts._mark_dispatch_failed(free, "x", terminal=True)
+    assert calls[-1] == (None, "x", True)  # hook 收到 issue_id=None，内部自查 no-op
+
+
+@pytest.mark.asyncio
+async def test_wait_timeout_finishes_and_notifies_system_only(monkeypatch):
+    """超时善后：系统 def 的 waiting run 超时 → finish_run(failed) + 对 issue 发
+    collab 活动通知；用户 def 同样超时只 finish，不打扰。任务状态不动（无断言
+    之外的状态写路径即证明——helper 只发通知）。"""
+    from agent_service_v2 import workflow_service
+
+    sys_row = {"id": 11, "def_id": 100, "wait_spec": {"kind": "task_state_change"},
+               "args": {"task_id": "sys-task"}, "wait_reason": None}
+    user_row = {"id": 12, "def_id": 200, "wait_spec": {"kind": "time"},
+                "args": {"task_id": "user-task"}, "wait_reason": None}
+
+    async def fake_list_waiting(limit=200):
+        return [sys_row, user_row]
+
+    async def fake_eval(spec):
+        return {"__timeout__": True, "reason": "deadline passed"}
+
+    async def fake_get_def(def_id, version=None):
+        if def_id == 100:
+            return {"id": 100, "user_id": None, "is_system": True}
+        return {"id": 200, "user_id": "user-1"}
+
+    finished: list[tuple[int, str]] = []
+
+    async def fake_finish(run_id, status, error=None):
+        finished.append((run_id, status))
+
+    notified: list[str] = []
+
+    async def fake_notify(*, task_id, event_type, title, message, **kw):
+        notified.append(str(task_id))
+        return 1
+
+    monkeypatch.setattr(workflow_service.workflow_store, "list_waiting_runs", fake_list_waiting)
+    monkeypatch.setattr(workflow_service, "_eval_wait_spec", fake_eval)
+    monkeypatch.setattr(workflow_service.workflow_store, "get_def", fake_get_def)
+    monkeypatch.setattr(workflow_service.workflow_store, "finish_run", fake_finish)
+    import user_platform.service_collab as sc
+
+    monkeypatch.setattr(sc, "activity_notify", fake_notify)
+
+    handled = await workflow_service.wake_scan_once(limit=10)
+    assert handled == 2
+    assert finished == [(11, "failed"), (12, "failed")]  # 都收口
+    assert notified == ["sys-task"]  # 只有系统 def 喊人
+
+    # 直接断言 helper 的通知文案（护栏语义）
+    from agent_service_v2.workflow_service import _notify_system_timeout_if_system
+
+    captured: list[dict] = []
+
+    async def capture_notify(**kw):
+        captured.append(kw)
+        return 1
+
+    monkeypatch.setattr(sc, "activity_notify", capture_notify)
+    await _notify_system_timeout_if_system(sys_row)
+    await _notify_system_timeout_if_system(user_row)
+    assert [c["task_id"] for c in captured] == ["sys-task"]
+    assert "30 天" in captured[0]["title"]
+
+
+def test_maybe_uuid_lenient_parsing():
+    """_maybe_uuid：空串/非法 → None（当没传）；合法（含带空白）→ UUID。"""
+    from user_platform.service_work_task import _maybe_uuid
+
+    assert _maybe_uuid(None) is None
+    assert _maybe_uuid("") is None
+    assert _maybe_uuid("   ") is None
+    assert _maybe_uuid("not-a-uuid") is None
+    good = str(uuid.uuid4())
+    assert _maybe_uuid(good) == uuid.UUID(good)
+    assert _maybe_uuid(f"  {good}  ") == uuid.UUID(good)
+
+
+@pytest.mark.asyncio
+async def test_list_with_bad_uuid_params_no_500(wt_db):
+    """列表 500 修复：垃圾/空 UUID 查询参数当没传（宽进），不抛不 500。"""
+    svc = WorkTaskService()
+    uid = str(uuid.uuid4())
+    t1 = await _mk(svc, uid, title="宽进1")
+    await _mk(svc, uid, title="宽进2", parent_task_id=t1["id"])
+
+    # 垃圾参数 → 当没传 → 全量（含子任务合表）
+    out = await svc.list(user_id=uid, project_id="garbage", team_id="%%%",
+                         created_by="not-uuid", version_id="zz")
+    assert {i["title"] for i in out["items"]} >= {"宽进1", "宽进2"}
+    # 空串 → 同样当没传
+    out2 = await svc.list(user_id=uid, project_id="", team_id="", parent_task_id="")
+    assert out2["total"] == 2
+    # 合法参数照常过滤（parent 命中子任务：include_subtasks 默认 True）
+    out3 = await svc.list(user_id=uid, parent_task_id=t1["id"], include_subtasks=False)
+    assert [i["title"] for i in out3["items"]] == ["宽进2"]
+    # include_subtasks=False + 垃圾 parent → 顶层过滤仍生效
+    out4 = await svc.list(user_id=uid, parent_task_id="garbage", include_subtasks=False)
+    assert out4["total"] == 1 and out4["items"][0]["title"] == "宽进1"
+
+
+def test_resolve_workflow_access_system_gate(reset_pool):
+    """系统 def 只读闸：_resolve_workflow_access 默认 404（管理员也不放行）；
+    allow_system=True 仅对管理员放行；普通用户带参也 404。非系统 def 归属不变。
+    判定走 is_system 数据列（is_system_def helper），旧哨兵 user_id 兜底。"""
+    from fastapi import HTTPException
+
+    from agent_service_v2.api import _resolve_workflow_access
+
+    pool, conn = _fake_pool()
+    sys_def = {"id": 999, "user_id": None, "is_system": True, "name": SYSTEM_DEF_NAME}
+    conn.fetchrow = AsyncMock(return_value=sys_def)
+    PostgresClient.pool = pool
+
+    # 默认：管理员也 404（写路径/列表等一切未放行入口）
+    with pytest.raises(HTTPException) as e1:
+        run(_resolve_workflow_access(999, None))
+    assert e1.value.status_code == 404
+
+    # allow_system + 管理员 → 放行
+    d = run(_resolve_workflow_access(999, None, allow_system=True))
+    assert d["id"] == 999
+
+    # allow_system + 普通用户 → 仍 404
+    with pytest.raises(HTTPException):
+        run(_resolve_workflow_access(999, "user-1", allow_system=True))
+
+    # 旧哨兵口径行（迁移没跑到）：同样被 is_system_def 兜底识别
+    conn.fetchrow = AsyncMock(return_value={"id": 998, "user_id": "__system__"})
+    with pytest.raises(HTTPException):
+        run(_resolve_workflow_access(998, None))
+
+    # 非 owner 用户访问非系统 def → 404（原归属规则不变）
+    conn.fetchrow = AsyncMock(return_value={"id": 7, "user_id": "user-2"})
+    with pytest.raises(HTTPException):
+        run(_resolve_workflow_access(7, "user-1"))
+    # owner 本人 → 放行
+    assert run(_resolve_workflow_access(7, "user-2"))["id"] == 7
+
+
+def test_workflow_endpoints_system_readonly_gate(monkeypatch):
+    """端点层：GET 单个对系统 def 放行（admin only，回包带 system:true 且不改
+    definition 内容）；列表 include_system 只对 admin 附加标记；PATCH 不带
+    allow_system（系统 def 仍 404）。"""
+    from fastapi import HTTPException
+
+    from agent_service_v2 import api
+    from agent_service_v2 import workflow_store as wstore
+
+    sys_def = {"id": 999, "user_id": None, "is_system": True, "name": SYSTEM_DEF_NAME,
+               "definition": {"nodes": [], "inputs": []}}
+    user_def = {"id": 7, "user_id": "user-1", "definition": {"nodes": [], "inputs": []}}
+
+    async def fake_list_system_defs(limit=100):
+        return [sys_def]
+
+    async def fake_list_defs(owner, project_id=None, **kw):
+        return [user_def]
+
+    monkeypatch.setattr(wstore, "list_defs", fake_list_defs)
+    monkeypatch.setattr(wstore, "list_system_defs", fake_list_system_defs)
+
+    # 列表：admin + include_system → 附加系统 def（system:true）
+    admin_rows = run(api.list_workflows(caller=None, include_system=True))
+    sys_items = [r for r in admin_rows if r.get("system")]
+    assert len(sys_items) == 1 and sys_items[0]["id"] == 999
+    assert len([r for r in admin_rows if not r.get("system")]) == 1  # 用户 def 也在
+
+    # 列表：admin 不带 include_system → 只有用户 def
+    plain_rows = run(api.list_workflows(caller=None, include_system=False))
+    assert not any(r.get("system") for r in plain_rows) and plain_rows[0]["id"] == 7
+
+    # 列表：普通用户带 include_system → 不附加（闸是 caller is None）
+    user_rows = run(api.list_workflows(caller="user-1", include_system=True))
+    assert not any(r.get("system") for r in user_rows) and len(user_rows) == 1
+
+    # GET 单个：管理员读系统 def → 放行 + system:true
+    async def fake_get_def(def_id, version=None):
+        return dict(sys_def) if def_id == 999 else dict(user_def)
+
+    monkeypatch.setattr(wstore, "get_def", fake_get_def)
+    # _resolve 用 fake 池（PostgresClient.pool 在本文件默认无池，真闸单独有测试）
+    pool, conn = _fake_pool()
+    conn.fetchrow = AsyncMock(return_value=dict(sys_def))
+    PostgresClient.pool = pool
+    try:
+        row = run(api.get_workflow(999, caller=None))
+        assert row["system"] is True
+
+        # GET 单个：普通用户读系统 def → 404（_resolve 默认闸）
+        with pytest.raises(HTTPException) as e2:
+            run(api.get_workflow(999, caller="user-1"))
+        assert e2.value.status_code == 404
+    finally:
+        PostgresClient.pool = None
+
+    # PATCH：不带 allow_system —— 捕获调用 kwargs 证明
+    seen: list[dict] = []
+
+    async def fake_resolve(def_id, caller, **kw):
+        seen.append(dict(kw))
+        if not kw.get("allow_system"):
+            raise HTTPException(status_code=404, detail="workflow not found")
+        return dict(sys_def)
+
+    monkeypatch.setattr(api, "_resolve_workflow_access", fake_resolve)
+    req = api.WorkflowUpdateRequest(definition={"nodes": [], "inputs": []})
+    with pytest.raises(HTTPException) as e3:
+        run(api.update_workflow(999, req, caller=None))
+    assert e3.value.status_code == 404
+    assert seen == [{}]  # PATCH 没带 allow_system → 真实实现对系统 def 仍 404
+
+    # 对照：GET 单个确实带 allow_system=True
+    seen.clear()
+
+    async def fake_get_def2(def_id, version=None):
+        return dict(sys_def)
+
+    monkeypatch.setattr(wstore, "get_def", fake_get_def2)
+    run(api.get_workflow(999, caller=None))
+    assert seen == [{"allow_system": True}]
+

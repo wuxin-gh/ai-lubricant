@@ -21,7 +21,7 @@ import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from agent import workflow_scheduler  # noqa: E402
+from agent_service_v2 import workflow_scheduler  # noqa: E402
 from user_platform import service_work_task as workflow_scheduler_service_work_task  # noqa: E402
 
 
@@ -118,7 +118,7 @@ async def test_create_issue_service_failure_propagates_to_fire_fallback():
 async def test_fire_falls_back_to_run_only_when_owner_missing(monkeypatch):
     """端到端语义：owner 缺失时 _fire 不中断，落回 run-only 路径。
 
-    _fire 在函数体内 ``from agent import workflow_service, workflow_store``，
+    _fire 在函数体内 ``from agent_service_v2 import workflow_service, workflow_store``，
     所以打桩要打在**真实模块**上；``PostgresClient.pool`` 为空会提前 return，
     也要补一个真值。
     """
@@ -139,8 +139,8 @@ async def test_fire_falls_back_to_run_only_when_owner_missing(monkeypatch):
     async def fake_validate_ok(*args, **kwargs):
         return [TRIGGER]
 
-    import agent.workflow_service as wfs
-    import agent.workflow_store as store
+    import agent_service_v2.workflow_service as wfs
+    import agent_service_v2.workflow_store as store
     from db import PostgresClient
 
     monkeypatch.setattr(store, "get_def", _FakeStore.get_def, raising=False)

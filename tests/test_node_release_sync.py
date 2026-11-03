@@ -69,7 +69,7 @@ async def test_same_target_retry_is_not_a_switch(downloader, monkeypatch):
     """正在下 v1，catalog 仍是 v1 → 继续下 v1（这是重试，不是新版本）。"""
     calls = []
 
-    async def fake_download(version, assets):
+    async def fake_download(version, assets, *, force=False):
         calls.append(version)
         raise RuntimeError("transient network failure")
 
@@ -92,7 +92,7 @@ async def test_newer_version_switches_target(downloader, monkeypatch):
     """正在下 v1，catalog 变成 v2（更新）→ 切换目标到 v2。"""
     downloaded = []
 
-    async def fake_download(version, assets):
+    async def fake_download(version, assets, *, force=False):
         downloaded.append(version)
         if version == "20261022-1842":
             raise RuntimeError("fail v1")
@@ -113,7 +113,7 @@ async def test_newer_version_switches_target(downloader, monkeypatch):
 @pytest.mark.asyncio
 async def test_older_catalog_does_not_interrupt(downloader, monkeypatch):
     """正在下 v2，catalog 回退到 v1（旧）→ 不打断，继续 v2。"""
-    async def fake_download(version, assets):
+    async def fake_download(version, assets, *, force=False):
         raise RuntimeError("keep failing")
 
     monkeypatch.setattr(downloader, "download_version", fake_download)
@@ -129,7 +129,7 @@ async def test_older_catalog_does_not_interrupt(downloader, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_success_resets_backoff(downloader, monkeypatch):
-    async def ok_download(version, assets):
+    async def ok_download(version, assets, force=False):
         return None
 
     monkeypatch.setattr(downloader, "download_version", ok_download)
@@ -139,6 +139,55 @@ async def test_success_resets_backoff(downloader, monkeypatch):
     r = await downloader.run_once()
     assert r["action"] == "downloaded"
     assert downloader.failures == 0
+
+
+# ── 2b. 管理员「立即缓存」= force：跳过「已完整就 up-to-date」的短路 ──────────────
+
+@pytest.mark.asyncio
+async def test_force_redownloads_even_when_complete(downloader, monkeypatch):
+    """目标版本已完整落盘（自动循环会直接返回 up-to-date），但 force=True
+    （管理员手动点「立即缓存」）时必须**仍然重新下载覆盖**，而不是回一句
+    「已就绪」什么都不做——这正是用户实测反馈的 bug。"""
+    calls: list[tuple[str, bool]] = []
+
+    async def fake_download(version, assets, force=False):
+        calls.append((version, force))
+
+    monkeypatch.setattr(downloader, "download_version", fake_download)
+    monkeypatch.setattr(downloader, "_prune_async", _noop)
+    _stub_catalog(monkeypatch, ["20261102-0914", "20261102-0914"])
+    # 伪造「已完成」短路。
+    monkeypatch.setattr(downloader, "_version_complete", lambda v: True)
+
+    # 非 force：命中短路，压根不调用 download。
+    r1 = await downloader.run_once()
+    assert r1["action"] == "up-to-date"
+    assert calls == []
+
+    # force：必须绕过短路，且 force=True 透传给 download_version。
+    r2 = await downloader.run_once(force=True)
+    assert r2["action"] == "downloaded"
+    assert calls == [("20261102-0914", True)]
+
+
+@pytest.mark.asyncio
+async def test_force_targets_latest_ignoring_sticky_target(downloader, monkeypatch):
+    """force 语义「要市场当前版本」：即使 sticky target 落后，也切到最新并 force 下载。"""
+    seen: list[tuple[str, bool]] = []
+
+    async def fake_download(version, assets, force=False):
+        seen.append((version, force))
+
+    monkeypatch.setattr(downloader, "download_version", fake_download)
+    monkeypatch.setattr(downloader, "_prune_async", _noop)
+    # 当前目标停在旧版（模拟下载中的状态）。
+    downloader.target_version = "20261022-1842"
+    downloader.target_assets = _fake_catalog("20261022-1842")["assets"]
+    _stub_catalog(monkeypatch, ["20261102-0914"])
+
+    r = await downloader.run_once(force=True)
+    assert r["action"] == "downloaded"
+    assert seen == [("20261102-0914", True)]
 
 
 # ── 3. 清理保留策略 ──────────────────────────────────────────────────────────

@@ -18,7 +18,7 @@ import pytest
 
 from providers.code_loader import load_code_provider_class, invalidate_cache
 
-_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "codearts_code_channel.py"
+_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "channels" / "codearts_code_channel.py"
 
 if not _SPEC_PATH.exists():
     pytest.skip("specs/codearts_code_channel.py 不存在（使用者自持）", allow_module_level=True)
@@ -31,6 +31,20 @@ def channel_cls():
     cls = load_code_provider_class("codearts-test", _SOURCE)
     yield cls
     invalidate_cache("codearts-test")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_refresh_state(channel_cls):
+    """单飞的进程内状态按用例隔离。
+
+    run_singleflight 的 in-flight 表在 providers.singleflight 模块级存活；用例都用
+    acct-A/acct-B 这类同名账号，理论上每个 _run 都会跑完整轮不留残飞，但清一下保
+    确定性 —— 与 _BENEFIT_CATALOG 同款「测试间手动清」纪律。
+    """
+    from providers import singleflight as _sf
+    _sf._INFLIGHT.clear()
+    yield
+    _sf._INFLIGHT.clear()
 
 
 def _run(coro):
@@ -1028,6 +1042,139 @@ def test_init_auth_gives_up_after_one_refresh_attempt(channel_cls, monkeypatch):
     assert _run(p.init_auth(True)) is False
     # 只试一次续期，不循环
     assert len(seen.get("posts", [])) == 1
+
+
+# ==================== 刷新单飞（并发不烧单次有效的 refresh_token） ====================
+# 华为 STS 的 refresh_token 单次有效、两路并发各拿同一把旧 token 打 STS 时后到的必
+# has been used（账号只能重新授权）。回归锁：N 个协程同时抢刷新 → 只打一次 STS。
+
+def test_concurrent_refresh_mints_once(channel_cls, monkeypatch):
+    """同一账号并发 _ensure_token → STS 只被 mint 一次，所有协程都拿到同一份新凭证。
+
+    这是「token 自动失效」事故的核心回归：体检循环 + 聊天 401 强刷 + 定时动作 +
+    手动刷新授权四路并发，旧实现各打各的 STS，先到的轮换掉 refresh_token、后到的
+    直接 has been used 烧号。"""
+    g = _spec_globals(channel_cls)
+    mints = {"n": 0}
+
+    class FakeResponse:
+        status = 200
+
+        async def text(self):
+            mints["n"] += 1
+            n = mints["n"]
+            # 真挂起点：不 sleep 的话协程一路跑完、两路根本不会交错，测不出竞态。
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            import json as _json
+            return _json.dumps({
+                "refresh_token": f"rt-new-{n}",
+                "credentials": {"access_key_id": "AK-NEW", "secret_access_key": "SK-NEW",
+                                "security_token": f"ST-NEW-{n}",
+                                "expiration": "2030-01-01T00:00:00Z"},
+            })
+
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_a): return False
+
+    class FakeSession:
+        def post(self, url, headers=None, data=None, **_kw):
+            return FakeResponse()
+
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_a): return False
+
+    async def fake_persist(self, fields):
+        return True
+
+    # 两把实例（模拟池内多实例 / admin 现造实例），同一账号名 —— 竞态的关键形态。
+    p1 = channel_cls(username="acct-A", password="",
+                     access_key_id="AK", secret_access_key="SK", security_token="ST-OLD",
+                     refresh_token="rt-shared", code_verifier="verifier",
+                     security_token_expires_at_ms=1)   # 已过期 → 都会想刷
+    p2 = channel_cls(username="acct-A", password="",
+                     access_key_id="AK", secret_access_key="SK", security_token="ST-OLD",
+                     refresh_token="rt-shared", code_verifier="verifier",
+                     security_token_expires_at_ms=1)
+    monkeypatch.setattr(type(p1), "_make_session", lambda self, *a, **k: FakeSession())
+    monkeypatch.setattr(type(p1), "persist_account_fields", fake_persist)
+
+    # 两个实例共享同一把 rt-shared：并发各自进 _ensure_token，单飞必须让 STS 只被打一次。
+    async def both():
+        return await asyncio.gather(g["_ensure_token"](p1), g["_ensure_token"](p2))
+
+    _run(both())
+
+    assert mints["n"] == 1, f"并发刷新竟打了 {mints['n']} 次 STS（旧竞态复现：第二次必 has been used）"
+    # 两边实例都被写回同一份新凭证（rotate 后的 refresh_token 必须两侧一致）
+    assert p1.security_token == p2.security_token == "ST-NEW-1"
+    assert p1.refresh_token == p2.refresh_token == "rt-new-1"
+
+
+def test_force_during_inflight_shares_result_no_second_burn(channel_cls, monkeypatch):
+    """非 force 在飞期间，聊天 401 的 force 到达 → 共享同一份结果，不重打 STS。
+
+    单飞语义（用户定版）：并发时后来者等 Future、拿 leader 的同一份结果。这里 leader
+    是体检的临期续期（p1），force 是聊天 401（p2，池内另一实例、手里旧 STS）。
+    force 不再靠「时间窗复用」，而是并发去重——leader 没跑完时 p2 等着，跑完直接拿新票。
+    """
+    g = _spec_globals(channel_cls)
+    mints = {"n": 0}
+    release = asyncio.Event()
+
+    class FakeResponse:
+        status = 200
+
+        async def text(self):
+            mints["n"] += 1
+            n = mints["n"]
+            # leader 卡在 STS 里，直到测试放行——期间 force 必须只能等，不能另起一飞。
+            await release.wait()
+            import json as _json
+            return _json.dumps({
+                "credentials": {"access_key_id": "AK-NEW", "secret_access_key": "SK-NEW",
+                                "security_token": f"ST-NEW-{n}",
+                                "expiration": "2030-01-01T00:00:00Z"},
+            })
+
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_a): return False
+
+    class FakeSession:
+        def post(self, url, headers=None, data=None, **_kw):
+            return FakeResponse()
+
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_a): return False
+
+    async def fake_persist(self, fields):
+        return True
+
+    p1 = channel_cls(username="acct-A", password="",
+                     access_key_id="AK", secret_access_key="SK", security_token="ST-OLD",
+                     refresh_token="rt-live", code_verifier="verifier",
+                     security_token_expires_at_ms=1)
+    p2 = channel_cls(username="acct-A", password="",
+                     access_key_id="AK", secret_access_key="SK", security_token="ST-OLD",
+                     refresh_token="rt-live", code_verifier="verifier",
+                     security_token_expires_at_ms=1)
+    monkeypatch.setattr(type(p1), "_make_session", lambda self, *a, **k: FakeSession())
+    monkeypatch.setattr(type(p1), "persist_account_fields", fake_persist)
+
+    async def scenario():
+        leader = asyncio.create_task(g["_ensure_token"](p1))   # 体检临期续期，卡在 STS
+        await asyncio.sleep(0)                                  # 让 leader 进到 work
+        assert mints["n"] == 1, "leader 应已开始打 STS"
+        follower = asyncio.create_task(g["_ensure_token"](p2, force=True))  # 聊天 401
+        await asyncio.sleep(0)                                  # follower 应挂在同一 Future
+        assert mints["n"] == 1, "force 到达时不得另起一飞（第二次必 has been used）"
+        release.set()                                           # 放行 leader
+        await asyncio.gather(leader, follower)
+        return mints["n"]
+
+    n = _run(scenario())
+    assert n == 1, f"并发只该打一次 STS，实际 {n}"
+    assert p2.security_token == "ST-NEW-1", "force 方必须拿到 leader 刷出的新票"
 
 
 # ==================== 边缘 WAF 拦截 ≠ 凭证失效（防烧号） ====================

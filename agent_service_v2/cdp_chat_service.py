@@ -370,7 +370,7 @@ async def _run_cdp_conversation_turn(
             from agent_service_v2.agent_main import GenericAgent
             from agent_service_v2.agent_loop import agent_runner_loop, BaseHandler as _BH
 
-            agent_system_prompt = agent.get("system_prompt") or ""
+            agent_system_prompt = agent.get("instructions") or ""
             # Agent LLM 只走网关。配置注入（Phase 2.1）：agent 行已由 _require_client_agent
             # 读过（SELECT *），传 agent_row 让 _ensure_config 直接派生 config（含
             # main_api_key_id/main_model），不再每轮重复 SELECT。owner/网关列齐全。
@@ -392,7 +392,7 @@ async def _run_cdp_conversation_turn(
             eff_max_turns = max_turns or config.max_turns
 
             # 场景段建会话时已写进 conv.system_prompt，这里直接读，不再每轮重拼。
-            effective_system_prompt = (conv.get("system_prompt") or "").strip() or agent_system_prompt or ""
+            effective_system_prompt = (conv.get("instructions") or "").strip() or agent_system_prompt or ""
 
             # 历史重建走 rebuild_history_messages：把落库的展示态 tool_calls
             # 归一成 OpenAI 线形状并补出配对的 role=tool，与在途轮次同形。

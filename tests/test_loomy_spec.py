@@ -6,7 +6,7 @@ specs/ 是可复制的本地源料目录，在干净部署中可能不存在；�
 import importlib.util
 from pathlib import Path
 
-SPEC_PATH = Path(__file__).resolve().parents[1] / "specs" / "loomy_code_channel.py"
+SPEC_PATH = Path(__file__).resolve().parents[1] / "specs" / "channels" / "loomy_code_channel.py"
 if not SPEC_PATH.exists():
     pytest.skip("local Loomy spec source is not present", allow_module_level=True)
 

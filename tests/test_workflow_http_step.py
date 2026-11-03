@@ -10,7 +10,7 @@ _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-from agent.workflow_exec import WorkflowStepExecutors  # noqa: E402
+from agent_service_v2.workflow_exec import WorkflowStepExecutors  # noqa: E402
 
 
 class _FakeResponse:
@@ -88,7 +88,7 @@ async def test_run_http_direct_when_proxy_empty(monkeypatch):
 @pytest.mark.asyncio
 async def test_run_http_body_truncated(monkeypatch):
     """响应体截断到 MAX_NODE_OUTPUT_CHARS，truncated=True。"""
-    from agent.workflow_schema import MAX_NODE_OUTPUT_CHARS
+    from agent_service_v2.workflow_schema import MAX_NODE_OUTPUT_CHARS
 
     big = "x" * (MAX_NODE_OUTPUT_CHARS + 100)
     mgr = _FakeProxyManager(_FakeResponse(text=big))

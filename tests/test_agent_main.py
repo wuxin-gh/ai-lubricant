@@ -9,10 +9,10 @@ _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-from agent.config import AgentConfig
-from agent.llm_bridge import LLMBridge
-from agent.tools import ToolContext, ToolRegistry
-from agent.agent_main import GenericAgent
+from agent_service_v2.config import AgentConfig
+from agent_service_v2.llm_bridge import LLMBridge
+from agent_service_v2.tools import ToolContext, ToolRegistry
+from agent_service_v2.agent_main import GenericAgent
 
 
 def test_constructor_lazy_llm_and_builds_tools_from_config(tmp_path):
@@ -56,7 +56,7 @@ async def test_run_task_delegates_into_agent_runner_loop(monkeypatch):
         yield {"turn": 1}
         yield {"result": "CURRENT_TASK_DONE", "data": "done"}
 
-    import agent.agent_main as agent_main
+    import agent_service_v2.agent_main as agent_main
 
     monkeypatch.setattr(agent_main, "agent_runner_loop", fake_loop)
     agent = GenericAgent(config, llm=llm, tools=tools)
@@ -95,7 +95,7 @@ async def test_spawn_subagent_uses_llm_fork_with_overrides(monkeypatch):
         created.append(task)
         return task
 
-    import agent.agent_main as agent_main
+    import agent_service_v2.agent_main as agent_main
 
     monkeypatch.setattr(agent_main.asyncio, "create_task", tracking_create_task)
     agent = GenericAgent(config, llm=parent_llm, tools=tools)
@@ -157,14 +157,14 @@ def test_constructor_with_config_and_tools_defers_llm(tmp_path):
 @pytest.mark.asyncio
 async def test_ensure_llm_builds_gateway_bridge_from_main_key(monkeypatch):
     """主 agent 用绑定的网关 api_key_id + main_model 构造 GatewayLLMBridge。"""
-    from agent.llm_bridge import GatewayLLMBridge
+    from agent_service_v2.llm_bridge import GatewayLLMBridge
 
     agent = GenericAgent(agent_id=42)
     # 让 _ensure_config 直接给出网关绑定，跳过 DB。
     agent.config = AgentConfig(main_api_key_id=3, main_model="gw-model")
     agent._agent_owner = "user-1"
 
-    import agent.api as agent_api
+    import agent_service_v2.api as agent_api
     monkeypatch.setattr(
         agent_api,
         "_resolve_caller_api_key",
@@ -211,7 +211,7 @@ async def test_run_task_falls_back_to_agent_system_prompt(monkeypatch):
         seen["system_prompt"] = system_prompt
         yield {"result": "CURRENT_TASK_DONE", "data": "ok"}
 
-    import agent.agent_main as agent_main
+    import agent_service_v2.agent_main as agent_main
 
     monkeypatch.setattr(agent_main, "agent_runner_loop", fake_loop)
     agent = GenericAgent(AgentConfig(), llm=llm, tools=tools)
@@ -233,7 +233,7 @@ async def test_run_task_explicit_system_prompt_wins(monkeypatch):
         seen["system_prompt"] = system_prompt
         yield {"result": "CURRENT_TASK_DONE", "data": "ok"}
 
-    import agent.agent_main as agent_main
+    import agent_service_v2.agent_main as agent_main
 
     monkeypatch.setattr(agent_main, "agent_runner_loop", fake_loop)
     agent = GenericAgent(AgentConfig(), llm=llm, tools=tools)
@@ -256,7 +256,7 @@ async def test_run_task_uses_caller_supplied_llm(monkeypatch):
         seen["client"] = client
         yield {"result": "CURRENT_TASK_DONE", "data": "ok"}
 
-    import agent.agent_main as agent_main
+    import agent_service_v2.agent_main as agent_main
 
     monkeypatch.setattr(agent_main, "agent_runner_loop", fake_loop)
     agent = GenericAgent(AgentConfig(), llm=main_llm, tools=tools)
@@ -334,7 +334,7 @@ async def test_spawn_subagent_async_forks_main_when_no_subagent_key(monkeypatch)
 def _resources_agent(monkeypatch, scene=None, capability_index=None, sop_bodies=None,
                      seeded_bodies=None):
     """A GenericAgent whose _ensure_resources runs without DB or real files."""
-    from agent import agent_main as am
+    from agent_service_v2 import agent_main as am
 
     agent = GenericAgent(AgentConfig(), agent_id=7, tools=Mock())
     agent._capability_index = capability_index or []
@@ -352,12 +352,12 @@ def _resources_agent(monkeypatch, scene=None, capability_index=None, sop_bodies=
     )
     monkeypatch.setattr(am, "logger", Mock())
 
-    import agent.file_memory as fm
+    import agent_service_v2.file_memory as fm
     monkeypatch.setattr(fm, "ensure_agent_memory", lambda _id: None)
     monkeypatch.setattr(fm, "read_l1", lambda _id: "L1-INDEX-CONTENT")
-    import agent.sop_service as ss
+    import agent_service_v2.sop_service as ss
     monkeypatch.setattr(ss, "sync_agent_sops", AsyncMock(return_value=None))
-    import agent.self_improvement_log as sil
+    import agent_service_v2.self_improvement_log as sil
     monkeypatch.setattr(sil, "system_prompt_segment", lambda _id: "")
     return agent
 
@@ -448,7 +448,7 @@ async def test_missing_scene_sop_falls_back_to_pointer(monkeypatch):
 
 def test_method_description_is_cut_at_a_word_boundary():
     """A mid-word cut ("plus th") reads as corrupted text, not an abbreviation."""
-    from agent.agent_main import _short_desc
+    from agent_service_v2.agent_main import _short_desc
 
     long_desc = "Return optimized HTML or text of the active browser tab plus the console output"
     out = _short_desc(long_desc)
@@ -467,7 +467,7 @@ def test_spawn_subagent_schema_has_role_category_enums_and_no_model_ids():
     """schema 暴露 role/category enum；模型清单绝不进上下文（核心收益）。"""
     import json as _json
 
-    from agent.tools import _SPAWN_SUBAGENT_SCHEMA
+    from agent_service_v2.tools import _SPAWN_SUBAGENT_SCHEMA
 
     schema_text = _json.dumps(_SPAWN_SUBAGENT_SCHEMA)
     props = _SPAWN_SUBAGENT_SCHEMA["function"]["parameters"]["properties"]
@@ -481,7 +481,7 @@ def test_spawn_subagent_schema_has_role_category_enums_and_no_model_ids():
 
 def test_normalize_subagent_model_map_shapes():
     """normalize：白名单外键/空值剔除；str（asyncpg 文本）/dict/脏输入都收敛。"""
-    from agent.agent_main import _normalize_subagent_model_map
+    from agent_service_v2.agent_main import _normalize_subagent_model_map
 
     assert _normalize_subagent_model_map(
         {"roles": {"explore": "m1", "bogus": "x", "verify": "  "}, "categories": {"deep": "m2", "junk": "y"}}

@@ -30,7 +30,7 @@ def _insert_row_lengths(path: Path, method: str) -> list[tuple[int, int]]:
 
 
 def test_conversation_insert_rows_match_column_names():
-    rows = _insert_row_lengths(_ROOT / "agent" / "conversation_store.py", "insert_conversation_row")
+    rows = _insert_row_lengths(_ROOT / "agent_service_v2" / "conversation_store.py", "insert_conversation_row")
     assert rows, "expected conversation_store to call insert_conversation_row"
     n_cols = len(_CONVERSATION_COLUMNS)
     for lineno, n in rows:
@@ -41,7 +41,7 @@ def test_conversation_insert_rows_match_column_names():
 
 
 def test_message_insert_rows_match_column_names():
-    rows = _insert_row_lengths(_ROOT / "agent" / "conversation_store.py", "insert_message_row")
+    rows = _insert_row_lengths(_ROOT / "agent_service_v2" / "conversation_store.py", "insert_message_row")
     assert rows, "expected conversation_store to call insert_message_row"
     # agent_messages 的列名在 clickhouse.py 内联定义，这里取现存的插入行长度互证
     # （3 处必须一致，否则某处漏了列）。

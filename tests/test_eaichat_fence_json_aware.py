@@ -7,6 +7,7 @@
 """
 import asyncio
 import json
+import pathlib
 import types
 
 import pytest
@@ -14,10 +15,11 @@ import pytest
 
 def _load_channel_module():
     """把 spec 文件按模块加载，只取模块级围栏解析函数（不触碰认证链路）。"""
-    src = open('specs/eaichat_code_channel.py', encoding='utf-8').read()
+    src = open('specs/channels/eaichat_code_channel.py', encoding='utf-8').read()
     mod = types.ModuleType('_eaichat_spec_under_test')
     mod.__dict__['__name__'] = '_eaichat_spec_under_test'
-    exec(compile(src, 'specs/eaichat_code_channel.py', 'exec'), mod.__dict__)
+    _SRC_PATH = str(pathlib.Path(__file__).resolve().parents[1] / "specs" / "channels" / "eaichat_code_channel.py")
+    exec(compile(src, _SRC_PATH, 'exec'), mod.__dict__)  # 用真实 spec 路径，inspect.getsource 才可用
     return mod
 
 

@@ -12,8 +12,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .masking import mask_key
-from .models import Team, TeamGroup, TeamMember
-from .models_team_admin import TeamModel, TeamModelGroup, TeamOIDCConfig
+from .models import Team, TeamMember
+from .models_team_admin import TeamModel, TeamOIDCConfig
 
 _PROBE_TIMEOUT_SECONDS = 10
 
@@ -33,15 +33,6 @@ def _is_masked_key(value: str | None) -> bool:
     return bool(value) and "***" in value
 
 
-def _group_dict(g: TeamGroup) -> dict:
-    return {
-        "id": str(g.id),
-        "name": g.name,
-        "created_at": _unix(g.created_at),
-        "updated_at": _unix(g.updated_at),
-    }
-
-
 def _model_dict(m: TeamModel, groups: list[dict]) -> dict:
     return {
         "id": str(m.id),
@@ -54,7 +45,8 @@ def _model_dict(m: TeamModel, groups: list[dict]) -> dict:
         "support_image": m.support_image,
         "remark": m.remark,
         "is_hidden": m.is_hidden,
-        "groups": groups,
+        # 分组授权已退役（2026-11），字段保留为空数组以兼容前端。
+        "groups": [],
         "last_check_at": _unix(m.last_check_at),
         "last_check_success": m.last_check_success,
         "last_check_error": m.last_check_error,
@@ -104,15 +96,6 @@ def _password_builtin_entry() -> dict:
     }
 
 
-async def _groups_for_model(model_id: uuid.UUID | str) -> list[dict]:
-    links = await TeamModelGroup.filter(model_id=model_id)
-    group_ids = [link.group_id for link in links]
-    if not group_ids:
-        return []
-    groups = await TeamGroup.filter(id__in=group_ids)
-    return [_group_dict(g) for g in groups]
-
-
 async def _probe(url: str, api_key: str | None = None, payload: dict | None = None) -> tuple[bool, str]:
     """Minimal outbound HTTP probe. 2xx => success. Never raises."""
     import aiohttp
@@ -155,11 +138,7 @@ class TeamModelsService:
     # ---- models ---------------------------------------------------------------
     async def list_models(self, team_id: str) -> dict:
         rows = await TeamModel.filter(team_id=team_id, is_deleted=False).order_by("-created_at")
-        models = []
-        for m in rows:
-            groups = await _groups_for_model(m.id)
-            models.append(_model_dict(m, groups))
-        return {"models": models}
+        return {"models": [_model_dict(m, []) for m in rows]}
 
     async def create_model(self, team_id: str, body: dict) -> dict:
         m = await TeamModel.create(
@@ -173,9 +152,7 @@ class TeamModelsService:
             support_image=bool(body.get("support_image", False)),
             remark=body.get("remark"),
         )
-        await self._set_groups(m.id, body.get("group_ids") or [])
-        groups = await _groups_for_model(m.id)
-        return _model_dict(m, groups)
+        return _model_dict(m, [])
 
     async def update_model(self, team_id: str, model_id: str, body: dict) -> dict | None:
         m = await TeamModel.get_or_none(id=model_id, team_id=team_id, is_deleted=False)
@@ -200,9 +177,7 @@ class TeamModelsService:
             m.api_key = api_key
         await m.save()
         if "group_ids" in body:
-            await self._set_groups(m.id, body.get("group_ids") or [])
-        groups = await _groups_for_model(m.id)
-        return _model_dict(m, groups)
+            return _model_dict(m, [])
 
     async def delete_model(self, team_id: str, model_id: str) -> bool:
         m = await TeamModel.get_or_none(id=model_id, team_id=team_id, is_deleted=False)
@@ -211,15 +186,6 @@ class TeamModelsService:
         m.is_deleted = True
         await m.save()
         return True
-
-    async def _set_groups(self, model_id: uuid.UUID | str, group_ids: list[str]) -> None:
-        await TeamModelGroup.filter(model_id=model_id).delete()
-        seen: set[str] = set()
-        for gid in group_ids:
-            if not gid or gid in seen:
-                continue
-            seen.add(gid)
-            await TeamModelGroup.create(model_id=model_id, group_id=gid)
 
     # ---- health-check ---------------------------------------------------------
     async def health_check_adhoc(self, body: dict) -> dict:

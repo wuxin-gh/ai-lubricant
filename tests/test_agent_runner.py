@@ -8,8 +8,8 @@ _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-from agent.runner import AgentTaskRunner, ensure_scheduler_running, scheduler_wanted
-from agent.workflow_scheduler import get_workflow_scheduler
+from agent_service_v2.runner import AgentTaskRunner, ensure_scheduler_running, scheduler_wanted
+from agent_service_v2.workflow_scheduler import get_workflow_scheduler
 
 
 @pytest.fixture(autouse=True)
@@ -25,7 +25,7 @@ def _reset_runner():
 
 
 def test_start_calls_scheduler_start():
-    with patch("agent.runner.get_workflow_scheduler") as mock_get:
+    with patch("agent_service_v2.runner.get_workflow_scheduler") as mock_get:
         mock_instance = mock_get.return_value
         AgentTaskRunner.start()
         assert AgentTaskRunner._started is True
@@ -34,7 +34,7 @@ def test_start_calls_scheduler_start():
 
 
 def test_start_is_idempotent():
-    with patch("agent.runner.get_workflow_scheduler") as mock_get:
+    with patch("agent_service_v2.runner.get_workflow_scheduler") as mock_get:
         AgentTaskRunner.start()
         AgentTaskRunner.start()
         mock_get.assert_called_once()
@@ -42,7 +42,7 @@ def test_start_is_idempotent():
 
 @pytest.mark.asyncio
 async def test_stop_calls_scheduler_shutdown():
-    with patch("agent.runner.get_workflow_scheduler") as mock_get:
+    with patch("agent_service_v2.runner.get_workflow_scheduler") as mock_get:
         mock_instance = mock_get.return_value
         AgentTaskRunner.start()
         await AgentTaskRunner.stop()
@@ -116,7 +116,7 @@ async def test_scheduler_wanted_false_when_no_signals(monkeypatch):
 
 
 def test_ensure_scheduler_running_starts_once_on_intent():
-    with patch("agent.runner.get_workflow_scheduler") as mock_get:
+    with patch("agent_service_v2.runner.get_workflow_scheduler") as mock_get:
         ensure_scheduler_running(True)
         assert AgentTaskRunner._started is True
         mock_get.return_value.start.assert_called_once()
@@ -126,21 +126,21 @@ def test_ensure_scheduler_running_starts_once_on_intent():
 
 @pytest.mark.parametrize("intent", [False, None])
 def test_ensure_scheduler_running_noop_without_intent(intent):
-    with patch("agent.runner.get_workflow_scheduler") as mock_get:
+    with patch("agent_service_v2.runner.get_workflow_scheduler") as mock_get:
         ensure_scheduler_running(intent)
         mock_get.assert_not_called()
         assert AgentTaskRunner._started is False
 
 
 def test_get_workflow_scheduler_is_process_singleton():
-    import agent.workflow_scheduler as sched_mod
+    import agent_service_v2.workflow_scheduler as sched_mod
 
     sched_mod._singleton = None
     first = get_workflow_scheduler()
     second = get_workflow_scheduler()
     assert first is second
     first.start = MagicMock()
-    with patch("agent.runner.get_workflow_scheduler", return_value=first) as mock_get:
+    with patch("agent_service_v2.runner.get_workflow_scheduler", return_value=first) as mock_get:
         AgentTaskRunner.start()
         mock_get.assert_called_once()
         first.start.assert_called_once()

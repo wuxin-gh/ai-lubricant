@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 from fastapi import HTTPException
 
-SPEC_PATH = Path(__file__).resolve().parents[1] / "specs" / "lobsterai_code_channel.py"
+SPEC_PATH = Path(__file__).resolve().parents[1] / "specs" / "channels" / "lobsterai_code_channel.py"
 if not SPEC_PATH.exists():
     pytest.skip("local LobsterAI spec source is not present", allow_module_level=True)
 
@@ -28,6 +28,15 @@ _spec = importlib.util.spec_from_file_location("lobster_spec_under_test", SPEC_P
 assert _spec and _spec.loader
 lobster = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(lobster)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_singleflight():
+    """单飞的进程内状态按用例隔离（单飞表在 providers.singleflight 模块级存活）。"""
+    from providers import singleflight as _sf
+    _sf._INFLIGHT.clear()
+    yield
+    _sf._INFLIGHT.clear()
 
 OLD_TOKEN = "old.accessToken.value"
 NEW_TOKEN = "NEW.accessToken.value"
@@ -224,6 +233,85 @@ def test_sync_quota_error_uses_message_field():
     with pytest.raises(HTTPException) as exc_info:
         asyncio.run(lobster._sync_quota(_P(FRESH_ACCOUNT, routes), dict(FRESH_ACCOUNT)))
     assert "会话失效" in exc_info.value.detail
+
+
+# ==================== 刷新单飞（并发去重）====================
+# 上游 refresh_token 的轮换语义未确认（40100/40101 是 session dead，不是轮换证据）；
+# 单飞的价值是**去重**——体检 / 聊天 401 强刷 / 定时动作 / 手动刷新并发时，同账号只打
+# 一次 /api/auth/refresh，其余协程共享同一份结果。
+
+
+class _SlowRoutes(_Routes):
+    """refresh 端点响应里真 await 两次（制造交错点）；其余路由回落父类编排。"""
+
+    def __init__(self, routes, hits):
+        super().__init__(routes)
+        self.hits = hits
+
+    def post(self, url, **kw):
+        if "/api/auth/refresh" in url:
+            self.calls.append("POST " + url)
+            hits = self.hits
+
+            class _SlowResp:
+                status = 200
+
+                async def text(self):
+                    hits["n"] += 1
+                    n = hits["n"]
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                    return json.dumps({"code": 0, "message": "success", "data": {
+                        "accessToken": f"AT-{n}", "refreshToken": f"RT-{n}",
+                        "expiresIn": 2592000}})
+
+            return _Ctx(_SlowResp())
+        return super().post(url, **kw)
+
+
+def test_concurrent_refresh_posts_refresh_once():
+    """同一账号并发续期 → /api/auth/refresh 只被打一次，两个实例拿到同一份新 token。"""
+    from providers import singleflight as _sf
+    _sf._INFLIGHT.clear()
+    hits = {"n": 0}
+    p1 = _P(EXPIRED_ACCOUNT, _SlowRoutes(ROUTES, hits))
+    p2 = _P(EXPIRED_ACCOUNT, _SlowRoutes(ROUTES, hits))
+
+    async def both():
+        return await asyncio.gather(
+            lobster._ensure_token(p1, force=True),
+            lobster._ensure_token(p2, force=True))
+
+    out1, out2 = asyncio.run(both())
+    assert hits["n"] == 1, f"并发刷新打了 {hits['n']} 次 /api/auth/refresh（单飞去重失效）"
+    assert out1 == out2 == "AT-1"
+    assert p1.access_token == p2.access_token == "AT-1"      # 共享结果写回两个实例
+    assert p1.refresh_token == p2.refresh_token == "RT-1"
+
+
+def test_refresh_token_hook_is_pure_token_only():
+    """拆出的 refresh_token 钩子只换票（不签到、不刷积分），且不在钩子内 persist。"""
+    routes = _Routes(ROUTES)
+    p = _P(EXPIRED_ACCOUNT, routes)
+    out = asyncio.run(lobster.LobsterAIChannel.refresh_token(p, dict(EXPIRED_ACCOUNT), {}))
+    assert out["access_token"] == NEW_TOKEN
+    assert out["refresh_token"] == "rt-2"
+    assert "_checkin_status" not in out
+    assert "quota_text" not in out
+    assert p.persisted == []
+    assert not [c for c in routes.calls if "profile-summary" in c or "client-activities" in c]
+    assert len([c for c in routes.calls if "/api/auth/refresh" in c]) == 1
+
+
+def test_refresh_auth_delegates_to_refresh_token():
+    """复合入口 = 纯换票 + 签到 + 积分，token 字段面与拆分前一致。"""
+    routes = _Routes(ROUTES)
+    p = _P(EXPIRED_ACCOUNT, routes)
+    out = asyncio.run(lobster.LobsterAIChannel.refresh_auth(p, dict(EXPIRED_ACCOUNT), {}))
+    assert out["access_token"] == NEW_TOKEN
+    assert "_checkin_status" in out
+    assert out["quota_text"] == "0"
+    assert len([c for c in routes.calls if "/api/auth/refresh" in c]) == 1
 
 
 # ==================== 思考禁用信号：出站必须省略，绝不显式下发 ====================

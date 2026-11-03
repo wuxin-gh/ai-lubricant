@@ -159,6 +159,22 @@ class PostgresClient:
             """)
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_provider_accounts_provider ON provider_accounts(provider_name)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_provider_accounts_username ON provider_accounts(username)")
+            # 代码供应商（自定义供应商）spec 源码的更新记录：每次保存发现源码与上一版不同，
+            # 就把**被覆盖的旧源码**落一行（更新时间 = 本次保存的时刻，更新人 = 点保存的人）。
+            # 当前生效源码始终在 provider_configs.config.code，本表只存历史；渠道删除随
+            # provider_configs 级联清理。保留策略见 add_provider_code_revision。
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS provider_code_revisions (
+                    id BIGSERIAL PRIMARY KEY,
+                    provider_name TEXT NOT NULL REFERENCES provider_configs(name) ON DELETE CASCADE,
+                    code TEXT NOT NULL,
+                    code_hash TEXT NOT NULL DEFAULT '',
+                    updated_by TEXT NOT NULL DEFAULT '',
+                    updated_by_id TEXT NOT NULL DEFAULT '',
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_provider_code_revisions_provider ON provider_code_revisions(provider_name, updated_at DESC)")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS request_logs (
                     id BIGSERIAL PRIMARY KEY,
@@ -507,7 +523,7 @@ class PostgresClient:
             # 仅作归属/审计标记，不参与路由/限流/预占；未绑定的存量 key 全部为 NULL，行为不变。
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS user_id TEXT")
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS vm_id TEXT")
-            # group_ids：该系统 Key 授权给哪些 C 端分组使用（TeamGroup UUID 字符串数组）。
+            # group_ids：历史遗留列（分组授权已于 2026-11 退役，新写入恒为空数组）。
             # 空数组=全局可用；非空=仅所列分组成员请求时该 key 才参与选择。
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS group_ids JSONB NOT NULL DEFAULT '[]'::jsonb")
             await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS parent_id INTEGER REFERENCES api_keys(id) ON DELETE SET NULL")
@@ -519,6 +535,15 @@ class PostgresClient:
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id) WHERE user_id IS NOT NULL")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_api_keys_parent ON api_keys(parent_id) WHERE parent_id IS NOT NULL")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_api_keys_scope ON api_keys(scope)")
+            # 项目密钥归属：个人密钥关联项目（项目管理员在成员页签发时写入）。
+            # 与 user_id 一起构成「这个人在这个项目下的一把 key」；仅作归属/圈定标记，
+            # 不参与路由/限流。未绑定项目的历史 key 全部为 NULL，行为不变。
+            await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS project_id TEXT")
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_api_keys_user_project"
+                " ON api_keys(user_id, project_id) WHERE project_id IS NOT NULL"
+            )
+
             # api_key_groups：系统 Key ↔ C 端分组的授权关系（取代 api_keys.group_ids）。
             # 关系存成独立结点表而非 key 行上的 JSONB 数组，这样改 key 的名称/限流/白名单
             # 不会波及授权——旧结构下任何整行 UPDATE 漏传 group_ids 就会把绑定清空。
@@ -1569,11 +1594,33 @@ class PostgresClient:
                     version VARCHAR(64) NOT NULL DEFAULT '',
                     enabled BOOLEAN NOT NULL DEFAULT true,
                     created_by UUID,
+                    user_id UUID,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     UNIQUE (team_id, resource_id)
                 )
             """)
+            # 资源归属（个人）：user_id 为空 = 团队共享（全员可见）；有值 = 仅该用户可见。
+            # 装资源时默认归安装者，需要给别人用再「发布到团队」把 user_id 置空。
+            # 唯一约束必须换成分区索引：原 UNIQUE(team_id, resource_id) 会让两个人引用
+            # 同一资源时撞约束，共享行与个人行也需要各自独立判重。
+            await conn.execute("ALTER TABLE resource_references ADD COLUMN IF NOT EXISTS user_id UUID")
+            await conn.execute(
+                "ALTER TABLE resource_references"
+                " DROP CONSTRAINT IF EXISTS resource_references_team_id_resource_id_key"
+            )
+            await conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_rr_team_shared"
+                " ON resource_references(team_id, resource_id) WHERE user_id IS NULL"
+            )
+            await conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_rr_team_user"
+                " ON resource_references(team_id, resource_id, user_id) WHERE user_id IS NOT NULL"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_rr_user ON resource_references(user_id)"
+                " WHERE user_id IS NOT NULL"
+            )
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_resources_type ON resources(resource_type)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_resources_source ON resources(source_type)")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_resources_status ON resources(status)")
@@ -1773,7 +1820,7 @@ class PostgresClient:
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS mcp_users (
                     id SERIAL PRIMARY KEY,
-                    name VARCHAR(100) NOT NULL UNIQUE,
+                    name VARCHAR(100) NOT NULL,
                     token VARCHAR(200) NOT NULL UNIQUE,
                     enabled BOOLEAN NOT NULL DEFAULT TRUE,
                     description TEXT NOT NULL DEFAULT '',
@@ -1921,16 +1968,12 @@ class PostgresClient:
                 "UPDATE mcp_users SET usage_type='external' WHERE usage_type IS NULL OR usage_type NOT IN ('agent','external','task')"
             )
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_mcp_users_usage_type ON mcp_users(usage_type)")
-            # 旧管理端 principals 仍全局唯一；用户自有 principals 只需在 owner 内唯一。
+            # principal 名只是展示标签，不做唯一约束：解析一律走 id / token_hash，
+            # 没有按 name 查 mcp_users 的路径；且自动建 principal（agent-<id>）遇到
+            # 残留同名孤儿行时唯一索引会撞 23505。显式移除历史上的唯一约束/索引。
             await conn.execute("ALTER TABLE mcp_users DROP CONSTRAINT IF EXISTS mcp_users_name_key")
-            await conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_users_legacy_name "
-                "ON mcp_users(name) WHERE owner_user_id IS NULL"
-            )
-            await conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_users_owner_name "
-                "ON mcp_users(owner_user_id, name) WHERE owner_user_id IS NOT NULL"
-            )
+            await conn.execute("DROP INDEX IF EXISTS idx_mcp_users_legacy_name")
+            await conn.execute("DROP INDEX IF EXISTS idx_mcp_users_owner_name")
 
             # 一次性把存量 plaintext token 转 hash（sha256），token_hint 存前 8 位 + 后 4 位。
             # 在应用层计算，避免启动迁移依赖 PostgreSQL 可选的 pgcrypto 扩展。
@@ -2185,6 +2228,15 @@ class PostgresClient:
             # 服务重启时在跑的 run：默认重跑一遍（retry_on_reboot=false 关掉）。
             await conn.execute(
                 "ALTER TABLE workflow_defs ADD COLUMN IF NOT EXISTS retry_on_reboot BOOLEAN NOT NULL DEFAULT TRUE"
+            )
+            # 系统工作流：平台自持 def 用数据列标记（不再用 user_id 哨兵字符串）。
+            # is_system=true 的行 user_id=NULL（不归属任何用户），category 区分用途。
+            await conn.execute("ALTER TABLE workflow_defs ADD COLUMN IF NOT EXISTS is_system BOOLEAN NOT NULL DEFAULT FALSE")
+            await conn.execute("ALTER TABLE workflow_defs ADD COLUMN IF NOT EXISTS category TEXT")
+            # 存量迁移（幂等）：旧哨兵口径行 → 新列口径（id=66 现网行走这里）。
+            await conn.execute(
+                "UPDATE workflow_defs SET user_id = NULL, is_system = TRUE "
+                "WHERE user_id = '__system__' AND is_system <> TRUE"
             )
             # agent_id 已无消费方（工作流与 agent 解耦）：新装库没有该列，存量库删掉。
             await conn.execute("ALTER TABLE workflow_defs DROP COLUMN IF EXISTS agent_id")
@@ -7931,18 +7983,41 @@ class PostgresClient:
 
     @classmethod
     async def issue_runtime_api_key(cls, data: dict) -> dict:
-        """签发一枚绑定 user_id / vm_id 的运行时 Key（对应 upstream 的 ModelApiKey）。
+        """签发一枚绑定 user_id / vm_id / project_id 的 Key。
 
-        复用 api_keys 表：主链路把它当普通 Key 处理，只是额外带上 user/vm 归属。
-        既有筛选/限流字段沿用 add_api_key 默认值，可由入参覆盖。VM 侧下发的临时 Key
-        通过这里创建，请求进主链路后 get_api_key_config 会自然带出 user_id/vm_id。
+        复用 api_keys 表：主链路把它当普通 Key 处理，只是额外带上归属。
+        项目管理员在项目成员页给成员发密钥走同一条路径（带 project_id +
+        usage_limit + expires_at + model_whitelist），额度/到期在铸造瞬间写死，
+        运行时鉴权链不需要任何动态解析。
+
+        VM 侧下发的临时 Key 也走这里，请求进主链路后 get_api_key_config 会
+        自然带出 user_id/vm_id/project_id。
         """
         strategy = str(data.get("selection_strategy") or DEFAULT_SELECTION_STRATEGY).strip()
         if strategy not in SELECTION_STRATEGIES:
             strategy = DEFAULT_SELECTION_STRATEGY
+        expires_at = cls._epoch_to_seconds(data.get("expires_at"))
+        usage_limit = cls._normalize_usage_limit(data.get("usage_limit"))
         async with cls.pool.acquire() as conn:
             row = await conn.fetchrow(
-                "INSERT INTO api_keys(key, name, rate_limit, provider_whitelist, provider_blacklist, editor_provider_whitelist, editor_provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, user_id, vm_id) VALUES($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb, $10, $11::jsonb, $12, $13) RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist, editor_provider_whitelist, editor_provider_blacklist, model_whitelist, model_blacklist, selection_strategy, thinking_config, disabled, user_id, vm_id",
+                """INSERT INTO api_keys(
+                    key, name, rate_limit, provider_whitelist, provider_blacklist,
+                    editor_provider_whitelist, editor_provider_blacklist,
+                    model_whitelist, model_blacklist, selection_strategy, thinking_config,
+                    user_id, vm_id, project_id, usage_limit, expires_at
+                ) VALUES(
+                    $1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb,
+                    $8::jsonb, $9::jsonb, $10, $11::jsonb, $12, $13, $14,
+                    $15::jsonb,
+                    CASE WHEN $16::double precision IS NULL THEN NULL
+                         ELSE to_timestamp($16::double precision) END
+                )
+                RETURNING id, key, name, rate_limit, provider_whitelist, provider_blacklist,
+                    editor_provider_whitelist, editor_provider_blacklist, model_whitelist,
+                    model_blacklist, selection_strategy, thinking_config, disabled,
+                    user_id, vm_id, project_id, usage_limit,
+                    extract(epoch from expires_at) AS expires_at,
+                    extract(epoch from created_at) AS created_at, scope, parent_id""",
                 f"sk-{secrets.token_urlsafe(32)}",
                 data.get("name", ""),
                 cls._dumps(data.get("rate_limit", {})),
@@ -7956,8 +8031,88 @@ class PostgresClient:
                 cls._dumps(data.get("thinking_config", {})),
                 (str(data.get("user_id")) if data.get("user_id") else None),
                 (str(data.get("vm_id")) if data.get("vm_id") else None),
+                (str(data.get("project_id")) if data.get("project_id") else None),
+                cls._dumps(usage_limit),
+                expires_at,
             )
         return cls._api_key_row(row)
+
+    @classmethod
+    async def list_project_member_keys(cls, project_id: str) -> list[dict]:
+        """某项目下全部成员密钥（跨人平铺；含明文，调用方负责脱敏）。"""
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT k.id, k.key, k.name, k.rate_limit, k.provider_whitelist, k.provider_blacklist,
+                        k.editor_provider_whitelist, k.editor_provider_blacklist, k.model_whitelist,
+                        k.model_blacklist, k.selection_strategy, k.thinking_config, k.disabled,
+                        k.user_id, k.vm_id, k.project_id, k.usage_limit, k.parent_id, k.scope,
+                        extract(epoch from k.expires_at) AS expires_at,
+                        extract(epoch from k.created_at) AS created_at
+                   FROM api_keys k
+                   WHERE k.project_id=$1 AND k.parent_id IS NULL
+                   ORDER BY k.id DESC""",
+                str(project_id),
+            )
+        return [cls._api_key_row(r) for r in rows]
+
+    @classmethod
+    async def list_member_api_keys(cls, user_id: str, project_id: str) -> list[dict]:
+        """某成员在某项目下的密钥（含明文，调用方负责脱敏）。"""
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT id, key, name, rate_limit, provider_whitelist, provider_blacklist,
+                        editor_provider_whitelist, editor_provider_blacklist, model_whitelist,
+                        model_blacklist, selection_strategy, thinking_config, disabled,
+                        user_id, vm_id, project_id, usage_limit, parent_id, scope,
+                        extract(epoch from expires_at) AS expires_at,
+                        extract(epoch from created_at) AS created_at
+                   FROM api_keys
+                   WHERE user_id=$1 AND project_id=$2 AND parent_id IS NULL
+                   ORDER BY id DESC""",
+                str(user_id), str(project_id),
+            )
+        return [cls._api_key_row(r) for r in rows]
+
+    @classmethod
+    async def disable_active_member_api_keys(cls, user_id: str, project_id: str) -> list[int]:
+        """停用某成员在某项目下的全部根 Key（重复签发时先停旧的）。返回被停用的 id。"""
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """UPDATE api_keys SET disabled=true
+                   WHERE user_id=$1 AND project_id=$2 AND parent_id IS NULL AND disabled=false
+                   RETURNING id""",
+                str(user_id), str(project_id),
+            )
+        return [int(r["id"]) for r in rows]
+
+    @classmethod
+    async def disable_api_keys_for_user(
+        cls, user_id: str, project_id: str | None = None
+    ) -> int:
+        """禁用用户（或用户在某项目下）的全部根 Key —— 封禁/移除成员的级联。
+
+        只动根 Key：task/editor/copy 派生 Key 的可用性由网关沿 parent 查
+        ``disabled`` 推导（main._validate_task_request_context 等），父被禁即死，
+        不需要逐条清理。
+        """
+        async with cls.pool.acquire() as conn:
+            if project_id is None:
+                result = await conn.execute(
+                    "UPDATE api_keys SET disabled=true WHERE user_id=$1 AND parent_id IS NULL"
+                    " AND disabled=false",
+                    str(user_id),
+                )
+            else:
+                result = await conn.execute(
+                    "UPDATE api_keys SET disabled=true WHERE user_id=$1 AND project_id=$2"
+                    " AND parent_id IS NULL AND disabled=false",
+                    str(user_id), str(project_id),
+                )
+        try:
+            return int(result.split()[-1])
+        except (ValueError, IndexError):
+            return 0
+
 
     @classmethod
     async def list_api_keys_by_user(cls, user_id: str) -> list[dict]:
@@ -8588,6 +8743,118 @@ class PostgresClient:
                 operator, action, target_type, target_name,
                 cls._dumps(old_data or {}), cls._dumps(new_data or {}),
             )
+
+    # ==================== Provider Code Revisions ====================
+    @classmethod
+    async def add_provider_code_revision(
+        cls,
+        provider_name: str,
+        code: str,
+        code_hash: str,
+        updated_by: str,
+        updated_by_id: str,
+    ) -> dict | None:
+        """记录一版**被覆盖掉的**旧源码（当前生效源码仍在 provider_configs.config.code）。
+
+        写入与保留策略在同一个事务里：1 个月内的版本全留；更早的只留最近 20 版。
+        返回新插入的行（无 pool 时返回 None）。
+        """
+        if not cls.pool:
+            return None
+        async with cls.pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO provider_code_revisions(provider_name, code, code_hash, updated_by, updated_by_id)
+                    VALUES($1, $2, $3, $4, $5)
+                    RETURNING id, provider_name, code_hash, updated_by, updated_by_id, updated_at
+                    """,
+                    provider_name,
+                    code or "",
+                    code_hash or "",
+                    updated_by or "",
+                    updated_by_id or "",
+                )
+                # 保留策略（用户定版）：1 个月内的版本全留；更早的只保留最近 20 版。
+                await conn.execute(
+                    """
+                    DELETE FROM provider_code_revisions
+                    WHERE provider_name=$1
+                      AND updated_at < now() - INTERVAL '1 month'
+                      AND id NOT IN (
+                          SELECT id FROM provider_code_revisions
+                          WHERE provider_name=$1 AND updated_at < now() - INTERVAL '1 month'
+                          ORDER BY updated_at DESC, id DESC
+                          LIMIT 20
+                      )
+                    """,
+                    provider_name,
+                )
+        return {
+            "id": row["id"],
+            "provider_name": row["provider_name"],
+            "code_hash": row["code_hash"],
+            "updated_by": row["updated_by"],
+            "updated_by_id": row["updated_by_id"],
+            "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
+        }
+
+    @classmethod
+    async def list_provider_code_revisions(cls, provider_name: str, *, limit: int = 100) -> list[dict]:
+        """历史版本列表（不含源码正文，列表只需要元信息）。"""
+        if not cls.pool:
+            return []
+        async with cls.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT id, code_hash, updated_by, updated_by_id, updated_at,
+                       length(code) AS code_length
+                FROM provider_code_revisions
+                WHERE provider_name=$1
+                ORDER BY updated_at DESC, id DESC
+                LIMIT $2
+                """,
+                provider_name,
+                max(1, min(int(limit or 100), 500)),
+            )
+        return [
+            {
+                "id": r["id"],
+                "code_hash": r["code_hash"],
+                "updated_by": r["updated_by"],
+                "updated_by_id": r["updated_by_id"],
+                "updated_at": r["updated_at"].isoformat() if r["updated_at"] else None,
+                "code_length": r["code_length"],
+            }
+            for r in rows
+        ]
+
+    @classmethod
+    async def get_provider_code_revision(cls, provider_name: str, revision_id: int) -> dict | None:
+        """单版详情（含源码正文），按渠道名收口，防跨渠道读。"""
+        if not cls.pool:
+            return None
+        async with cls.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT id, provider_name, code, code_hash, updated_by, updated_by_id, updated_at
+                FROM provider_code_revisions
+                WHERE provider_name=$1 AND id=$2
+                """,
+                provider_name,
+                int(revision_id),
+            )
+        if row is None:
+            return None
+        return {
+            "id": row["id"],
+            "provider_name": row["provider_name"],
+            "code": row["code"],
+            "code_hash": row["code_hash"],
+            "updated_by": row["updated_by"],
+            "updated_by_id": row["updated_by_id"],
+            "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
+        }
 
     @classmethod
     async def list_operation_logs(

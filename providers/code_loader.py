@@ -73,6 +73,9 @@ def _build_namespace() -> dict:
 
     from rd import JdbcClient
     from message_utils import generate_completion_id
+    # 并发单飞：同 (group, ident) 并发只跑一次、其余等结果共享——单次有效 refresh_token
+    # 的渠道防「多路并发各拿同一把旧 token 打上游，后到的 has been used 烧号」。
+    from providers.singleflight import run_singleflight
     # 渠道 / 账号 / 限流 / 出站代理：贴的 provider 要读渠道配置、走统一出口、
     # 或自管登录态时直接用这些类（语义与框架一致，避免各写各的）。
     from channel import Channel
@@ -119,6 +122,8 @@ def _build_namespace() -> dict:
         "get_proxy_manager": get_proxy_manager,    # 统一出站代理出口（鉴权/分流）
         # 建响应体用的 completion id 生成器（chatcmpl-xxx）；建 OpenAI 响应体时当 id 传入。
         "generate_completion_id": generate_completion_id,
+        # 并发单飞（spec 刷新 token 用）：run_singleflight(渠道名, 账号名, 协程工厂)。
+        "run_singleflight": run_singleflight,
         # 文本转工具调用：见上方 import 注释
         "parse_tool_calls_from_content": parse_tool_calls_from_content,
         "generate_tools_prompt": generate_tools_prompt,

@@ -103,6 +103,20 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _maybe_uuid(value: str | None) -> uuid.UUID | None:
+    """列表查询参数宽松解析：空串 / 非法 UUID → None（当没传），不抛 400/500。
+
+    仅用于 ``list`` 的可选 UUID 过滤参数（project_id / team_id / parent_task_id /
+    created_by / version_id）——``transition`` / ``update`` / ``get`` 路径参数保持
+    严格（直接 ``uuid.UUID(...)``），路径参数本就该有 422 兜底。"""
+    if not value:
+        return None
+    try:
+        return uuid.UUID(str(value).strip())
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
 def _to_dict(task: WorkTask) -> dict[str, Any]:
     """WorkTask → 前端契约 dict。时间字段 ISO 字符串。"""
     return {
@@ -195,7 +209,7 @@ async def _gen_code(user_id: uuid.UUID) -> str:
 async def try_start_lifecycle(task_id: str, event: str) -> int | None:
     """起一条系统工作流 run（best-effort）。"""
     try:
-        from agent.system_workflows import start_lifecycle_run
+        from agent_service_v2.system_workflows import start_lifecycle_run
 
         return await start_lifecycle_run(str(task_id), event)
     except Exception:  # noqa: BLE001
@@ -206,7 +220,7 @@ async def try_start_lifecycle(task_id: str, event: str) -> int | None:
 async def try_retire_lifecycle(task_id: str) -> int:
     """收口：终态化该 issue 在途的系统 run（best-effort）。"""
     try:
-        from agent.system_workflows import retire_runs_for_task
+        from agent_service_v2.system_workflows import retire_runs_for_task
 
         return await retire_runs_for_task(str(task_id))
     except Exception:  # noqa: BLE001
@@ -217,7 +231,7 @@ async def try_retire_lifecycle(task_id: str) -> int:
 async def wake_lifecycle(task_id: str) -> int:
     """定向唤醒：状态刚落库 → 续跑在等它的系统 run（best-effort）。"""
     try:
-        from agent import workflow_service
+        from agent_service_v2 import workflow_service
 
         return await workflow_service.wake_runs_for_task(str(task_id))
     except Exception:  # noqa: BLE001
@@ -363,10 +377,10 @@ class WorkTaskService:
         """
         uid = uuid.UUID(user_id)
         qs = WorkTask.filter(user_id=uid)
-        if project_id:
-            qs = qs.filter(project_id=uuid.UUID(project_id))
-        if team_id:
-            qs = qs.filter(team_id=uuid.UUID(team_id))
+        if project_uuid := _maybe_uuid(project_id):
+            qs = qs.filter(project_id=project_uuid)
+        if team_uuid := _maybe_uuid(team_id):
+            qs = qs.filter(team_id=team_uuid)
         if status:
             qs = qs.filter(status=status)
         if status_category:
@@ -374,15 +388,16 @@ class WorkTaskService:
         if assignee_type:
             qs = qs.filter(assignee_type=assignee_type)
         if assignee_id:
+            # 文本过滤（agent 指派 id 是 int 字符串 "42"，不是 UUID 列）——不走 _maybe_uuid。
             qs = qs.filter(assignee_id=str(assignee_id))
-        if parent_task_id:
-            qs = qs.filter(parent_task_id=uuid.UUID(parent_task_id))
+        if parent_uuid := _maybe_uuid(parent_task_id):
+            qs = qs.filter(parent_task_id=parent_uuid)
         elif not include_subtasks:
             qs = qs.filter(parent_task_id__isnull=True)
-        if created_by:
-            qs = qs.filter(created_by=uuid.UUID(created_by))
-        if version_id:
-            qs = qs.filter(version_id=uuid.UUID(version_id))
+        if created_uuid := _maybe_uuid(created_by):
+            qs = qs.filter(created_by=created_uuid)
+        if version_uuid := _maybe_uuid(version_id):
+            qs = qs.filter(version_id=version_uuid)
         if priority is not None:
             qs = qs.filter(priority=priority)
         if assigned is True:
@@ -395,7 +410,7 @@ class WorkTaskService:
         items = [_to_dict(r) for r in rows]
 
         # 顶层任务 + 子任务合一张表（前端按 parent_task_id 自行成树）
-        if include_subtasks and not parent_task_id:
+        if include_subtasks and parent_uuid is None:
             top_ids = [r.id for r in rows if not r.parent_task_id]
             if top_ids:
                 children = await WorkTask.filter(parent_task_id__in=top_ids)

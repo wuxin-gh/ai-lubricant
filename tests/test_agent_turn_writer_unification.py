@@ -26,7 +26,7 @@ def test_both_modules_import_and_construct_the_writer():
         tree = ast.parse(_src(rel))
         imported = constructed = False
         for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module == "agent.turn_writer":
+            if isinstance(node, ast.ImportFrom) and node.module == "agent_service_v2.turn_writer":
                 # 或累积，不能赋值：同模块可能有多条 import（api.py 里还有一个
                 # _apply_subagent_event 转发 shim），最后一条不含本名就会误判 False。
                 imported = imported or any(a.name == "ConversationTurnWriter" for a in node.names)

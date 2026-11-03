@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent import cdp_chat_service
+from agent_service_v2 import cdp_chat_service
 
 
 @pytest.fixture()
@@ -36,7 +36,7 @@ def media_env(monkeypatch):
     async def _claim_for_owner(attachment_id, caller, context_ref=None):
         claims.append((attachment_id, caller, context_ref))
 
-    from agent import conversation_store as store_mod
+    from agent_service_v2 import conversation_store as store_mod
 
     monkeypatch.setattr(store_mod, "update_message", _update_message)
     import attachment_store
@@ -73,7 +73,7 @@ def test_question_event_merges_text_and_claims_media(media_env, monkeypatch):
     # 3) 假 agent_runner_loop：不调 LLM，直接把 ask_user 的 tool_call/question/
     #    done 事件序列回放到 on_event，然后 yield EXITED-question dict（真实
     #    agent_loop 的 should_exit 路径）。
-    import agent.agent_loop as loop_mod
+    import agent_service_v2.agent_loop as loop_mod
 
     async def _fake_runner(llm, *, system_prompt, user_input, handler, tools_schema,
                            max_turns, on_event=None, on_tool_batch=None, initial_messages=None,
@@ -96,14 +96,14 @@ def test_question_event_merges_text_and_claims_media(media_env, monkeypatch):
     monkeypatch.setattr(loop_mod, "agent_runner_loop", _fake_runner)
 
     # GenericAgent/_build_tool_registry 等在 run_agent 里被调用，全部替身。
-    import agent.agent_main as main_mod
+    import agent_service_v2.agent_main as main_mod
 
     class _FakeGA:
         def __init__(self, agent_id=None, tools=None, scene=None, **_kwargs):
             self._mcp_manager = None
 
         async def _ensure_config(self):
-            from agent.config import AgentConfig
+            from agent_service_v2.config import AgentConfig
             return AgentConfig(max_turns=2)
 
         async def _ensure_llm(self):
@@ -133,7 +133,7 @@ def test_question_event_merges_text_and_claims_media(media_env, monkeypatch):
             pass
 
     monkeypatch.setattr(main_mod, "GenericAgent", _FakeGA)
-    import agent.api as api_mod
+    import agent_service_v2.api as api_mod
 
     def _fake_build_registry(agent_id, owner_user_id=None):
         class _R:
@@ -143,7 +143,7 @@ def test_question_event_merges_text_and_claims_media(media_env, monkeypatch):
 
     monkeypatch.setattr(api_mod, "_build_tool_registry", _fake_build_registry)
 
-    import agent.conversation_store as store_mod
+    import agent_service_v2.conversation_store as store_mod
 
     async def _get_messages(conv_id):
         return []
@@ -156,7 +156,7 @@ def test_question_event_merges_text_and_claims_media(media_env, monkeypatch):
     loop = asyncio.get_event_loop()
 
     async def _drive():
-        from agent import conversation_hub
+        from agent_service_v2 import conversation_hub
 
         queue = conversation_hub.subscribe("conv-1")
         try:

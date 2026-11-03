@@ -310,7 +310,12 @@ class WorkflowScheduler:
     """APS wrapper for workflow cron triggers (one job per enabled cron trigger)."""
 
     def __init__(self) -> None:
-        self._scheduler = AsyncIOScheduler(job_defaults={"coalesce": True, "max_instances": 1})
+        # misfire_grace_time：服务重启窗口压过整点 fire 时（如 09:59 停 10:06 起，
+        # 错过 10:00 的 cron——duanyan 续票 2026-11-01 就这么漏跑了一次），调度器
+        # 回来后 6 小时内补跑一次；coalesce=True 保证补跑只发一次，不叠加。
+        self._scheduler = AsyncIOScheduler(job_defaults={
+            "coalesce": True, "max_instances": 1, "misfire_grace_time": 6 * 3600,
+        })
         self._scheduler.add_listener(_job_listener, EVENT_JOB_EXECUTED | EVENT_JOB_ERROR)
         self._started = False
 

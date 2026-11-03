@@ -16,9 +16,9 @@ from dotenv_loader import load_project_env  # noqa: E402
 
 load_project_env()
 
-import agent.workflow_service as svc  # noqa: E402
-from agent import workflow_schema as wf_schema  # noqa: E402
-from agent.workflow_schema import WorkflowDefError  # noqa: E402
+import agent_service_v2.workflow_service as svc  # noqa: E402
+from agent_service_v2 import workflow_schema as wf_schema  # noqa: E402
+from agent_service_v2.workflow_schema import WorkflowDefError  # noqa: E402
 
 DEFROW = {"id": 1, "name": "wf"}
 

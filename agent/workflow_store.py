@@ -80,6 +80,20 @@ def _latest_family_sql(anchor_ph: str) -> str:
 # Definitions
 # ──────────────────────────────────────────────────────────────────────────────
 
+def is_system_def(def_row: Optional[dict]) -> bool:
+    """一行 workflow_defs 是否是平台自持的系统 def。
+
+    判定**只看数据列** ``is_system``（历史 owner 哨兵 ``'__system__'`` 兼容：
+    存量行在启动迁移里被置 NULL + is_system=true，若迁移没跑到，这里兜底识别，
+    避免判定断档）。列表/详情/写路径的所有系统 def 判定都收口到这里。
+    """
+    if not def_row:
+        return False
+    if def_row.get("is_system"):
+        return True
+    return str(def_row.get("user_id") or "") == "__system__"
+
+
 async def create_def(
     name: str,
     description: str,
@@ -88,12 +102,15 @@ async def create_def(
     label: str = "",
     retry_on_reboot: bool = True,
     project_id: Optional[str] = None,
+    is_system: bool = False,
+    category: Optional[str] = None,
 ) -> dict:
     """Insert version 1 of a workflow owned by ``user_id``.
 
     Name uniqueness is scoped to the owner: two users may each own a workflow
     named the same. ``label`` is the Chinese display name (required by callers;
-    stored as given).
+    stored as given). ``is_system``/``category`` 标记平台自持 def（系统 def
+    user_id=NULL，靠列而非 owner 哨兵字符串判定）。
     """
     from agent.workflow_schema import validate_def
     # create 允许空壳（{nodes: []}）：新建表单只收名称，节点图进详情页再填。
@@ -109,10 +126,12 @@ async def create_def(
         if exists:
             raise ValueError(f"workflow name already taken for this owner: {name!r}")
         row = await conn.fetchrow(
-            "INSERT INTO workflow_defs(name, label, description, user_id, version, definition, retry_on_reboot, project_id) "
-            "VALUES($1,$2,$3,$4,1,$5::jsonb,$6,$7) RETURNING *",
+            "INSERT INTO workflow_defs(name, label, description, user_id, version, definition, "
+            "retry_on_reboot, project_id, is_system, category) "
+            "VALUES($1,$2,$3,$4,1,$5::jsonb,$6,$7,$8,$9) RETURNING *",
             name, label, description, user_id,
             json.dumps(definition, ensure_ascii=False), bool(retry_on_reboot), project_id,
+            bool(is_system), category,
         )
     return dict(row)
 
@@ -138,11 +157,12 @@ async def update_def(
     # 新版本基于**家族最新行**派生（不基于可能已过期的传入行）：取到的 name/label/
     # description/user_id/retry_on_reboot 才是当前真相，历史版本行只留档不改。
     _SQL = (
-        "INSERT INTO workflow_defs(name, label, description, user_id, version, definition, retry_on_reboot, project_id) "
+        "INSERT INTO workflow_defs(name, label, description, user_id, version, definition, "
+        "retry_on_reboot, project_id, is_system, category) "
         "SELECT name, COALESCE($2, label), COALESCE($3, description), user_id, "
         "       (SELECT MAX(version) FROM workflow_defs WHERE name = t.name "
         "         AND user_id IS NOT DISTINCT FROM t.user_id) + 1, $4::jsonb, "
-        "       COALESCE($5, t.retry_on_reboot), t.project_id "
+        "       COALESCE($5, t.retry_on_reboot), t.project_id, t.is_system, t.category "
         "FROM (SELECT * FROM workflow_defs WHERE id = (" + _latest_family_sql("$1") + ")) t "
         "RETURNING *"
     )
@@ -193,7 +213,10 @@ async def get_def(def_id: int, version: Optional[int] = None) -> Optional[dict]:
     return d
 
 
-async def list_defs(user_id: Optional[str], limit: int = 100, project_id: Optional[str] = None) -> list[dict]:
+async def list_defs(
+    user_id: Optional[str], limit: int = 100, project_id: Optional[str] = None,
+    *, include_system: bool = False,
+) -> list[dict]:
     """Latest version of every workflow **owned by one user** (optionally one project).
 
     A workflow is a project asset owned by the user; the agent only
@@ -201,6 +224,9 @@ async def list_defs(user_id: Optional[str], limit: int = 100, project_id: Option
     workflow" grouping is by ``(user_id, name)`` — two users may each own a
     workflow of the same name. When ``project_id`` is given, only workflows
     belonging to that project are returned.
+
+    系统 def（``is_system=true``，user_id=NULL）默认不在任何 user_id 口径的
+    列表里；要列它们用 :func:`list_system_defs`。
     """
     if not PostgresClient.pool:
         return []
@@ -231,6 +257,32 @@ async def list_defs(user_id: Optional[str], limit: int = 100, project_id: Option
                 """,
                 user_id, limit,
             )
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["definition"] = _loads(d.get("definition"))
+        if include_system or not d.get("is_system"):
+            out.append(d)
+    return out
+
+
+async def list_system_defs(limit: int = 100) -> list[dict]:
+    """所有系统 def（``is_system=true``）的最新版本行——管理员临时只读列表用。"""
+    if not PostgresClient.pool:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT d.* FROM workflow_defs d
+            JOIN (
+                SELECT name, MAX(version) AS version
+                FROM workflow_defs WHERE is_system = TRUE GROUP BY name
+            ) m ON m.name = d.name AND m.version = d.version
+            WHERE d.is_system = TRUE
+            ORDER BY d.updated_at DESC LIMIT $1
+            """,
+            limit,
+        )
     out = []
     for r in rows:
         d = dict(r)
@@ -768,7 +820,8 @@ async def recover_interrupted_runs() -> int:
 
 
 __all__ = [
-    "create_def", "update_def", "get_def", "list_defs", "delete_def",
+    "create_def", "update_def", "get_def", "list_defs", "list_system_defs", "delete_def",
+    "is_system_def",
     "start_run", "record_node", "finish_run", "get_run", "list_runs",
     "recover_interrupted_runs",
     "ensure_queue_columns", "enqueue_run", "claim_next_run", "mark_run_running",

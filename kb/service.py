@@ -913,8 +913,11 @@ async def create_doc(project_id: str, *, title: str | None = None, text: str | N
         row = await conn.fetchrow(
             """
             INSERT INTO mc_wiki_doc (id, project_id, version_id, title, content, text, status,
+                                     tags, keywords, function_points,
                                      doc_version, created_by, created_at, updated_at)
-            VALUES (gen_random_uuid(), $1, $2, $3, $4::jsonb, $5, $6, 1, $7, now(), now())
+            VALUES (gen_random_uuid(), $1, $2, $3, $4::jsonb, $5, $6,
+                    '[]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+                    1, $7, now(), now())
             RETURNING id
             """,
             project_id, version_id, title, json.dumps(content or {"type": "doc", "content": []}),
@@ -984,8 +987,10 @@ async def update_doc(doc_id: str, *, title: str | None = None, text: str | None 
             snap_title = title if title is not None else old["title"]
             snap_content = content if content_given else _json_obj(old["content"])
             await conn.execute(
-                "INSERT INTO mc_wiki_doc_version (id, doc_id, project_id, version, title, content, text, created_by, created_at) "
-                "VALUES (gen_random_uuid(), $1, $2, $3, $4, $5::jsonb, $6, $7, now())",
+                "INSERT INTO mc_wiki_doc_version (id, doc_id, project_id, version, title, content, text, "
+                "  summary, tags, keywords, function_points, ownership, created_by, created_at) "
+                "VALUES (gen_random_uuid(), $1, $2, $3, $4, $5::jsonb, $6, "
+                "        NULL, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, NULL, $7, now())",
                 doc_id, project_id, new_version, snap_title,
                 _json_for_db(snap_content), new_text, created_by,
             )
@@ -996,12 +1001,19 @@ async def update_doc(doc_id: str, *, title: str | None = None, text: str | None 
         else:
             async with _pool().acquire() as conn:
                 await conn.execute("DELETE FROM mc_wiki_chunk WHERE doc_id = $1", doc_id)
-            # 正文清空 → 锚向量也清（无内容可锚）
-            async with _pool().acquire() as conn:
-                await conn.execute(
-                    "UPDATE mc_wiki_doc SET summary_embedding = NULL, ai_tsvector = NULL WHERE id = $1",
-                    doc_id,
-                )
+            # 正文清空 → 锚向量也清（无内容可锚）。缺 pgvector 时没有向量列，只清 tsvector。
+            if await vector_ready():
+                async with _pool().acquire() as conn:
+                    await conn.execute(
+                        "UPDATE mc_wiki_doc SET summary_embedding = NULL, ai_tsvector = NULL WHERE id = $1",
+                        doc_id,
+                    )
+            else:
+                async with _pool().acquire() as conn:
+                    await conn.execute(
+                        "UPDATE mc_wiki_doc SET ai_tsvector = NULL WHERE id = $1",
+                        doc_id,
+                    )
     doc = await get_doc(doc_id)
     doc["chunks"] = chunks
     doc["version_changed"] = text_changed
@@ -1416,19 +1428,31 @@ async def migrate_kb_to_wiki() -> dict:
         """)
         docs = await conn.fetchval("SELECT count(*) FROM mc_wiki_doc")
 
-        # chunk：project_id 从新 doc 反查；embedding float[]→halfvec（维度不符留 NULL）
-        await conn.execute(f"""
-            INSERT INTO mc_wiki_chunk
-                (id, doc_id, project_id, chunk_index, text, hash, embedding, tokens, model, created_at, updated_at)
-            SELECT
-                c.id, c.doc_id, td.project_id, c.chunk_index, c.text, md5(coalesce(c.text, '')),
-                CASE WHEN c.embedding IS NOT NULL AND array_length(c.embedding, 1) = {WIKI_EMBEDDING_DIM}
-                     THEN ('[' || array_to_string(c.embedding, ',') || ']')::halfvec({WIKI_EMBEDDING_DIM})
-                     ELSE NULL END,
-                c.tokens, c.model, c.created_at, c.updated_at
-            FROM mc_kb_chunk c JOIN mc_wiki_doc td ON td.id = c.doc_id
-            ON CONFLICT (doc_id, chunk_index) DO NOTHING
-        """)
+        # chunk：project_id 从新 doc 反查；有 pgvector 时 embedding float[]→halfvec
+        # （维度不符留 NULL），无 pgvector 时只搬文字（不写 embedding 列）。
+        if await vector_ready():
+            await conn.execute(f"""
+                INSERT INTO mc_wiki_chunk
+                    (id, doc_id, project_id, chunk_index, text, hash, embedding, tokens, model, created_at, updated_at)
+                SELECT
+                    c.id, c.doc_id, td.project_id, c.chunk_index, c.text, md5(coalesce(c.text, '')),
+                    CASE WHEN c.embedding IS NOT NULL AND array_length(c.embedding, 1) = {WIKI_EMBEDDING_DIM}
+                         THEN ('[' || array_to_string(c.embedding, ',') || ']')::halfvec({WIKI_EMBEDDING_DIM})
+                         ELSE NULL END,
+                    c.tokens, c.model, c.created_at, c.updated_at
+                FROM mc_kb_chunk c JOIN mc_wiki_doc td ON td.id = c.doc_id
+                ON CONFLICT (doc_id, chunk_index) DO NOTHING
+            """)
+        else:
+            await conn.execute("""
+                INSERT INTO mc_wiki_chunk
+                    (id, doc_id, project_id, chunk_index, text, hash, tokens, model, created_at, updated_at)
+                SELECT
+                    c.id, c.doc_id, td.project_id, c.chunk_index, c.text, md5(coalesce(c.text, '')),
+                    c.tokens, c.model, c.created_at, c.updated_at
+                FROM mc_kb_chunk c JOIN mc_wiki_doc td ON td.id = c.doc_id
+                ON CONFLICT (doc_id, chunk_index) DO NOTHING
+            """)
         chunks = await conn.fetchval("SELECT count(*) FROM mc_wiki_chunk")
 
         # 版本快照

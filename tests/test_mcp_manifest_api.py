@@ -176,7 +176,7 @@ def test_list_tools_uses_cache(monkeypatch):
 
 def test_from_dict_decodes_jsonb_string_env():
     """MCPServerConfig.from_dict：env/args 为 JSONB 字符串时不再抛 ValueError。"""
-    from agent.mcp_client import MCPServerConfig
+    from agent_service_v2.mcp_client import MCPServerConfig
 
     cfg = MCPServerConfig.from_dict({
         "name": "x",

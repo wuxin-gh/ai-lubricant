@@ -101,6 +101,17 @@ def _extension_command(d: TMWebDriver, cmd: dict[str, Any], tab_id: str | int | 
     return result.get("data", result)
 
 
+def _client_command(d: TMWebDriver, cmd: dict[str, Any], timeout: float = 15, token: int | None = None) -> Any:
+    """浏览器级命令直投：不解析 page，直接发到该 client 的 WS。
+
+    只用于 ``chrome.tabs.create`` / ``windows.create`` 这类不依赖来源 tab 的命令。
+    正常路径（page 在）仍走 ``_extension_command``，行为不变；这条只在零 page 时
+    兜底，让「开第一个 tab」不被 ``No browser tabs connected.`` 卡死。
+    """
+    result = d.send_client_command(cmd, timeout=timeout, token=token)
+    return result.get("data", result)
+
+
 @mcp.tool()
 async def browser_get_tabs() -> str:
     """Get all open browser tabs with their IDs, URLs, and titles."""
@@ -242,8 +253,8 @@ async def browser_open_tab(url: str = "", new_window: bool = False, active: bool
     """Open a new tab, or a new browser window, at a URL.
 
     Goes through chrome.tabs.create / chrome.windows.create (extension-native
-    APIs). The command is relayed through the currently active tab, so at least
-    one tab must already be connected.
+    APIs). The command is browser-level and needs no source tab — it works even
+    when the connected browser currently has zero scriptable tabs.
 
     The new tab needs a moment to load and register itself as a session, so its
     ID may not show up in browser_get_tabs immediately.
@@ -256,19 +267,21 @@ async def browser_open_tab(url: str = "", new_window: bool = False, active: bool
     token = _get_token()
     def _run():
         d = get_driver()
-        _ensure_sessions(d, token=token)
-        result = _extension_command(
-            d,
-            {
-                "cmd": "tabs",
-                "method": "create",
-                "url": url or "about:blank",
-                "newWindow": bool(new_window),
-                "active": bool(active),
-            },
-            timeout=10,
-            token=token,
-        )
+        command = {
+            "cmd": "tabs",
+            "method": "create",
+            "url": url or "about:blank",
+            "newWindow": bool(new_window),
+            "active": bool(active),
+        }
+        # tabs.create 是浏览器级命令：扩展直接 chrome.tabs.create，不需要来源 tab。
+        # 因此**不**要求先有已连接页面——零 page（tab 全关光 / 扩展刚连上）时也要能
+        # 开第一个 tab。仅在一条 page 都没有时才走 client 直投；有 page 时保持原中继
+        # 路径，行为与既有测试/收割链路完全一致。
+        if len(d.get_all_sessions(token=token)) == 0:
+            result = _client_command(d, command, timeout=10, token=token)
+        else:
+            result = _extension_command(d, command, timeout=10, token=token)
         return json.dumps({"status": "success", "tab": result}, ensure_ascii=False, default=str)
     return await asyncio.to_thread(_run)
 

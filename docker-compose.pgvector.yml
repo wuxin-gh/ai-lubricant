@@ -1,0 +1,41 @@
+# 独立 pgvector Postgres —— 知识库语义检索需要 vector/halfvec 扩展。
+#
+# 用法（在仓库根目录）：
+#   docker compose -f docker-compose.pgvector.yml up -d
+#
+# 参数与现有 .env 保持一致（user=docmost / password=123456 / db=model-api），
+# 迁移完成后把 .env 的 POSTGRES_HOST 改成 127.0.0.1 即可，端口若冲突再调。
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: ai-lubricant-pgvector
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=docmost
+      - POSTGRES_PASSWORD=123456
+      - POSTGRES_DB=model-api
+      - TZ=Asia/Shanghai
+    volumes:
+      # 独立数据目录，绝不与现有 ./data/pg_data 混用。
+      - ./data/pg_vector_data:/var/lib/postgresql/data
+    ports:
+      # 主机端口 15433 → 容器 5432。若本机 15433 被占用改成别的，
+      # 并在 .env 里同步 POSTGRES_PORT。
+      - "15435:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U docmost -d model-api"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      - pgvector_net
+
+networks:
+  pgvector_net:
+    # 指定固定子网，避免 Docker 默认网段耗尽（机器上容器多时会
+    # "could not find an available, non-overlapping IPv4 address pool"）。
+    # 10.222.0.0/16 是很少用的私有段；若与你的网络冲突，换一个 /24 即可。
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.222.0.0/16

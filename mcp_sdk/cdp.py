@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from agent.mcp_client import MCPManager
+from agent_service_v2.mcp_client import MCPManager
 
 
 class CdpClient:

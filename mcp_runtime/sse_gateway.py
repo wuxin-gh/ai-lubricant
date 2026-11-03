@@ -1248,7 +1248,7 @@ def drop_conversation_pump(websocket: WebSocket, conv_id: str) -> None:
 
 
 async def _conversation_pump(websocket: WebSocket, conv_id: str) -> None:
-    from agent import conversation_hub
+    from agent_service_v2 import conversation_hub
 
     queue = conversation_hub.subscribe(conv_id)
     try:

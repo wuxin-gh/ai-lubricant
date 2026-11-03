@@ -1,4 +1,4 @@
-"""Node orchestration routes — agent-compose nodes ↔ team groups.
+"""Node orchestration routes — agent-compose nodes ↔ platform users.
 
 Two surfaces, one service (:mod:`nodes_service`):
 
@@ -7,9 +7,8 @@ Two surfaces, one service (:mod:`nodes_service`):
   Gated to platform admins (or the emergency admin token). These admin routes are
   the *sole* control entrypoint: the node server no longer exposes an
   unauthenticated HTTP control surface.
-* **Team self-service** ``/api/v1/teams/{...}/groups/{gid}/nodes*`` — a group's
-  members act on the nodes bound to their group. The permission is derived from
-  the bound node's role (management ⇒ may launch execution nodes).
+* **Team self-service** ``/api/v1/teams/*`` — a user acts on the machines they
+  own (``NodeOwner``). 2026-11 分组退役后，节点可见性与权限都只认归属表。
 
 If the node server is switched off (the emergency escape hatch), control-plane
 calls raise ``NodeServerUnavailable`` which is surfaced as HTTP 503.
@@ -22,7 +21,7 @@ from pydantic import BaseModel, Field
 
 from .node_client import NodeServerUnavailable, RPCError
 from .deps import client_meta, get_current_team_id, get_current_user
-from .models import TeamGroup, User
+from .models import User
 from .nodes_service import (
     SUPPORTED_EDITORS,
     NodesServiceError,
@@ -38,21 +37,6 @@ from .routes_shell_approval import _normalize_shell, _validate_command_key
 
 from loguru import logger
 
-
-async def _group_team_id(group_id: str) -> str | None:
-    """Resolve a group's owning team id for audit scoping (None on any failure).
-
-    ``mc_audits`` is team-scoped; the node delete surfaces only carry a group
-    id, so we look up the group's team. A miss must never block the unbind, so
-    every failure degrades to ``None`` and the caller simply skips the audit.
-    """
-    try:
-        import uuid as _uuid
-
-        group = await TeamGroup.get_or_none(id=_uuid.UUID(str(group_id)))
-        return str(group.team_id) if group is not None else None
-    except Exception:
-        return None
 
 # Admin-global node control plane.
 admin_router = APIRouter(prefix="/api/v1/admin", tags=["user-platform-nodes-admin"])
@@ -76,19 +60,6 @@ class OnboardNodeReq(BaseModel):
     # 节点该拨内网地址，跑在公网托管平台（创空间等）的节点该拨公网地址，一个全局
     # 值满足不了两边。前端预填当前服务地址+节点端口，用户可改。
     server_address: str = ""
-
-
-class BindNodeReq(BaseModel):
-    node_id: str
-
-
-class CreateExecutionNodeReq(BaseModel):
-    startup_method: str = "docker"
-    node_name: str | None = None
-    image: str | None = None
-    # 该节点绑定的出口代理池条目 id（空 = 直连）。落进节点记录 + install bootstrap，
-    # 节点从 GitHub 下载安装/升级二进制走它；与 admin onboard 同口径。
-    proxy_config_id: str = ""
 
 
 class PutNodeShellApprovalReq(BaseModel):
@@ -691,7 +662,21 @@ async def admin_node_release_cache(_: User = Depends(_require_admin)) -> dict:
     """
     from server import node_release_sync
 
-    return node_release_sync.download_status()
+    status = await node_release_sync.download_status()
+    status["manual"] = node_release_sync.manual_cache_state()
+    return status
+
+
+@admin_router.post("/nodes/release-cache/download")
+async def admin_trigger_node_release_cache(_: User = Depends(_require_admin)) -> dict:
+    """管理员点「立即缓存」：把市场最新版本下载到服务器本地。
+
+    幂等：已有任务在跑则直接返回其状态。下载结果通过 GET /nodes/release-cache
+    的 ``manual`` 字段轮询。
+    """
+    from server import node_release_sync
+
+    return await node_release_sync.trigger_manual_cache()
 
 
 @admin_router.post("/nodes/{node_id}/upgrade")
@@ -822,35 +807,6 @@ async def admin_get_node_detail(node_id: str, _: User = Depends(_require_admin))
 # ── admin: node ↔ group bindings ──────────────────────────────────────────
 
 
-@admin_router.get("/groups/{group_id}/nodes")
-async def admin_list_group_nodes(group_id: str, _: User = Depends(_require_admin)) -> dict:
-    """列出某分组当前绑定的全部节点。"""
-    return await _guard(nodes_service.list_group_nodes(group_id))
-
-
-@admin_router.post("/groups/{group_id}/nodes")
-async def admin_bind_group_node(group_id: str, body: BindNodeReq, _: User = Depends(_require_admin)) -> dict:
-    """把一个节点绑定到指定分组（管理端节点↔分组关系）。"""
-    return await _guard(nodes_service.bind_node_to_group(group_id, body.node_id))
-
-
-@admin_router.delete("/groups/{group_id}/nodes/{node_id}")
-async def admin_unbind_group_node(
-    group_id: str, node_id: str, request: Request, user: User = Depends(_require_admin)
-) -> dict:
-    """解绑分组下的节点并记录审计；绑定不存在返回 404。"""
-    ok = await _guard(nodes_service.unbind_node_from_group(group_id, node_id))
-    if not ok:
-        raise HTTPException(status_code=404, detail="绑定不存在")
-    ip, ua = client_meta(request)
-    await team_users_service.record_audit(
-        await _group_team_id(group_id), str(user.id), "node.unbind",
-        request={"group_id": group_id, "node_id": node_id}, response={"deleted": True},
-        source_ip=ip, user_agent=ua,
-    )
-    return {}
-
-
 # ── team self-service (permission derived from bound node role) ─────────────
 
 
@@ -892,62 +848,6 @@ async def team_list_proxies(user: User = Depends(get_current_user)) -> list[dict
         # 那侧仍由 resolve_proxy 拒绝 node 模式（两条用途正交）。
         out.append({"id": p.get("id") or "", "name": (p.get("name") or "").strip(), "mode": mode})
     return out
-
-
-@team_router.get("/groups/{group_id}/nodes")
-async def team_list_group_nodes(
-    group_id: str, team_id: str = Depends(get_current_team_id)
-) -> dict:
-    """列出本团队分组绑定的节点（团队自助视图，校验分组归属）。"""
-    return await _guard(nodes_service.list_team_group_nodes(team_id, group_id))
-
-
-@team_router.get("/groups/{group_id}/node-picker")
-async def team_group_node_picker(
-    group_id: str, team_id: str = Depends(get_current_team_id)
-) -> dict:
-    """返回分组节点选择器用的候选节点列表（团队自助）。"""
-    return await _guard(nodes_service.list_group_node_picker(team_id, group_id))
-
-
-@team_router.post("/groups/{group_id}/nodes")
-async def team_bind_group_node(
-    group_id: str,
-    body: BindNodeReq,
-    request: Request,
-    user: User = Depends(get_current_user),
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    """把节点绑定到本团队分组，并记录 group.bind_node 审计。"""
-    result = await _guard(nodes_service.bind_team_group_node(team_id, group_id, body.node_id))
-    ip, ua = client_meta(request)
-    await team_users_service.record_audit(
-        team_id, str(user.id), "group.bind_node",
-        request={"group_id": group_id, "node_id": body.node_id}, response=result,
-        source_ip=ip, user_agent=ua,
-    )
-    return result
-
-
-@team_router.delete("/groups/{group_id}/nodes/{node_id}")
-async def team_unbind_group_node(
-    group_id: str,
-    node_id: str,
-    request: Request,
-    user: User = Depends(get_current_user),
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    """解绑本团队分组下的节点并记录审计；绑定不存在返回 404。"""
-    deleted = await _guard(nodes_service.unbind_team_group_node(team_id, group_id, node_id))
-    if not deleted:
-        raise HTTPException(status_code=404, detail="绑定不存在")
-    ip, ua = client_meta(request)
-    await team_users_service.record_audit(
-        team_id, str(user.id), "group.unbind_node",
-        request={"group_id": group_id, "node_id": node_id}, response={"deleted": True},
-        source_ip=ip, user_agent=ua,
-    )
-    return {"deleted": True}
 
 
 @team_router.post("/nodes/{node_id}/approve")
@@ -1045,7 +945,9 @@ async def team_node_release_cache(user: User = Depends(get_current_user)) -> dic
     """
     from server import node_release_sync
 
-    return node_release_sync.download_status()
+    status = await node_release_sync.download_status()
+    status["manual"] = node_release_sync.manual_cache_state()
+    return status
 
 
 @team_router.post("/machines")
@@ -1079,75 +981,6 @@ async def team_create_machine(
             manager_id=body.manager_id or "",
         )
     )
-
-
-@team_router.post("/groups/{group_id}/management-nodes")
-async def team_create_management_node(
-    group_id: str,
-    body: CreateExecutionNodeReq,
-    request: Request,
-    user: User = Depends(get_current_user),
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    """在分组下创建**管理节点**（用户侧自助）。
-
-    用途：首页「接入自己的编辑器」的「创建隔离环境」路径——用户自己没有机器时，
-    让平台起一个 docker 管理节点当运行位置（管理节点会再拉起执行节点）。
-
-    归属隔离：新节点自动绑到该分组（GroupNode），而 ``list_my_nodes`` 只返回用户
-    所属分组的节点，故「只能看到自己的」自然成立——别人的分组他不是成员。
-    ``_owned_group`` 校验分组属于本 team，避免跨 team 建节点。
-    """
-    return await _guard(
-        nodes_service.create_group_management_node(
-            team_id, group_id,
-            startup_method=body.startup_method or "docker",
-            node_name=body.node_name,
-            proxy_config_id=body.proxy_config_id,
-            server_url=_node_server_url(request),
-        )
-    )
-
-
-@team_router.post("/groups/{group_id}/execution-nodes")
-async def team_create_execution_node(
-    group_id: str,
-    body: CreateExecutionNodeReq,
-    request: Request,
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    """在分组下创建执行节点（用户侧自助），拨回地址由当前请求 origin 推导。"""
-    return await _guard(
-        nodes_service.create_group_execution_node(
-            team_id, group_id,
-            startup_method=body.startup_method,
-            node_name=body.node_name,
-            image=body.image,
-            proxy_config_id=body.proxy_config_id,
-            server_url=_node_server_url(request),
-        )
-    )
-
-
-@team_router.delete("/groups/{group_id}/execution-nodes/{node_id}")
-async def team_delete_execution_node(
-    group_id: str,
-    node_id: str,
-    request: Request,
-    user: User = Depends(get_current_user),
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    """删除分组下的执行节点并记录 node.delete 审计（归属由 team+group 校验）。"""
-    result = await _guard(
-        nodes_service.delete_group_execution_node(team_id, group_id, node_id)
-    )
-    ip, ua = client_meta(request)
-    await team_users_service.record_audit(
-        team_id, str(user.id), "node.delete",
-        request={"group_id": group_id, "node_id": node_id}, response=result,
-        source_ip=ip, user_agent=ua,
-    )
-    return result
 
 
 # ── team self-service: execution-node runtime management ─────────────────────

@@ -299,13 +299,26 @@ def test_supplier_event_ownerless_delivers_platform_only(monkeypatch):
     assert delivered == [("platform", "")]
 
 
-def test_both_scope_events_visible_in_both_consoles():
-    """目录标 both 的事件：管理端与用户端接口都必须返回它们。"""
-    both = {e["type"] for e in notify_service.NOTIFY_EVENT_TYPES if e["owner_scope"] == "both"}
-    assert {"account.quota_exhausted", "account.credential_invalid",
-            "model.added", "model.removed"} <= both
+def test_system_events_are_platform_scoped():
+    """系统类事件（供应商账号/模型）归运维分组「系统通知」：owner_scope=platform。
+
+    个人通知中心（用户分组）只配个人事件（任务/节点/iOS）；系统事件在用户侧
+    既不可配也不可见（emit_supplier_event 双投递里 user 桶那条是收件箱直达，
+    不依赖用户侧订阅配置）。
+    """
+    rows = {e["type"]: e for e in notify_service.NOTIFY_EVENT_TYPES}
+    for t in (
+        "account.quota_exhausted",
+        "account.credential_invalid",
+        "model.added",
+        "model.removed",
+        "ddns.changed",
+        "ddns.failed",
+    ):
+        assert rows[t]["owner_scope"] == "platform", f"{t} 应归系统通知（platform）"
     admin_view = {e["type"] for e in notify_service.notify_service.list_event_types(owner_scope="platform")}
     user_view = {e["type"] for e in notify_service.notify_service.list_event_types(owner_scope="user")}
-    for t in both:
-        assert t in admin_view, f"{t} 应在管理端可见"
-        assert t in user_view, f"{t} 应在用户端可见"
+    for t in ("account.quota_exhausted", "account.credential_invalid", "model.added", "model.removed",
+              "ddns.changed", "ddns.failed"):
+        assert t in admin_view, f"{t} 应在管理端（系统通知）可见"
+        assert t not in user_view, f"{t} 不应出现在用户侧事件目录"

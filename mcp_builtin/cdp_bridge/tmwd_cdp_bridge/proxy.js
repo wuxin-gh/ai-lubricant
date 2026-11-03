@@ -835,31 +835,116 @@ function proxyMonIsIp(host) {
   return last >= 48 && last <= 57;
 }
 
-// 失败 host → hostWildcard 条件 pattern。域名给 `*.host`（PAC hostWild 同时命中
-// 裸域与子域，见 compileAutoPac 注释），IP 给精确值（`*.1.2.3.4` 无意义）。
-// 返回空串 = 不该生成条件：无点裸主机名在 PAC bypass 恒直连；loopback Chrome 永不
-// 代理；桥接 host 在 effectiveBypass 强制直连——记了也生成不了有效规则，还会误导。
-function proxyMonPatternForHost(host) {
-  const h = String(host || '').replace(/^\[|\]$/g, '');
+// 失败 host 是否可生成条件。不可生成的三类：无点裸主机名（PAC bypass 恒直连）、
+// loopback（Chrome 永不代理）、桥接 host（effectiveBypass 强制直连）——记了也生成
+// 不出有效规则，还会误导用户。IP（含带端口形态）放行。
+function proxyMonHostEligible(hostname) {
+  const h = String(hostname || '').replace(/^\[|\]$/g, '');
+  if (!h) return false;
+  if (proxyMonIsIp(h)) return true;
+  if (h.indexOf('.') < 0) return false;
+  if (h === 'localhost' || h === '0.0.0.0' || h === '::1' || /^127\./.test(h)) return false;
+  const bridge = bridgeHostFromUrl(typeof bridgeWsUrl !== 'undefined' ? bridgeWsUrl : '');
+  if (bridge && h.toLowerCase() === String(bridge).toLowerCase()) return false;
+  return true;
+}
+
+// 路径 → 所在目录前缀：'/v1/users' → '/v1/'；'/a/b/' → '/a/b/'；'/' → '/'。
+// 用目录而非全路径当条件粒度：query/随机 id 不该把规则撑爆，同目录的兄弟请求也该一起走。
+function proxyMonDirPrefix(pathname) {
+  const s = String(pathname || '/');
+  const i = s.lastIndexOf('/');
+  return i >= 0 ? s.slice(0, i + 1) : '/';
+}
+
+// 多个目录前缀的公共前缀，再退回最近 '/' 边界。
+// ['/v1/','/v2/'] → '/'（不同版本目录=整站不通，回落整域粒度）。
+function proxyMonCommonPrefix(list) {
+  const arr = (Array.isArray(list) ? list : []).filter(Boolean);
+  if (!arr.length) return '/';
+  let pre = arr[0];
+  for (const s of arr) {
+    let i = 0;
+    const n = Math.min(pre.length, s.length);
+    while (i < n && pre.charCodeAt(i) === s.charCodeAt(i)) i++;
+    pre = pre.slice(0, i);
+    if (!pre) return '/';
+  }
+  const i = pre.lastIndexOf('/');
+  return i >= 0 ? pre.slice(0, i + 1) : '/';
+}
+
+// host[:port] + 目录前缀 → urlWildcard pattern。
+// 长度守 PROXY_PATTERN_MAX：截断只截到 '/' 边界，**结尾 '*' 永不被动**——一旦截掉
+// '*'，pattern 从「前缀通配」变成「定值匹配」，规则会静默失效（最难查的那类 bug）。
+function proxyMonUrlPattern(hostKey, prefix) {
+  const head = '*://' + hostKey;
+  const room = PROXY_PATTERN_MAX - head.length - 1;   // 1 = 结尾 '*'
+  if (room < 1) return head + '/*';
+  let p = String(prefix || '/');
+  if (p.length > room) {
+    p = p.slice(0, room);
+    const i = p.lastIndexOf('/');
+    p = i > 0 ? p.slice(0, i + 1) : '/';
+  }
+  return head + p + '*';
+}
+
+// 两段式公共后缀（co.uk / com.cn …）。扩展里没有 PSL 依赖，用一张高频表兜住；
+// 未命中的按最后两段取主域。表里只放**真正的**两段公共后缀——错放（如 com.de，
+// .de 是单段后缀）会把主域多留一段，规则范围变窄。
+const PROXY_MON_MULTI_SUFFIX = new Set([
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'me.uk', 'net.uk', 'sch.uk',
+  'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn', 'ac.cn',
+  'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au',
+  'co.jp', 'or.jp', 'ne.jp', 'ac.jp', 'go.jp',
+  'co.kr', 'or.kr', 'ne.kr', 'com.tw', 'org.tw', 'net.tw', 'edu.tw', 'gov.tw',
+  'com.hk', 'org.hk', 'net.hk', 'edu.hk', 'gov.hk',
+  'com.br', 'com.mx', 'com.ar', 'com.tr', 'com.sg', 'com.my', 'com.ph', 'com.vn',
+  'com.pk', 'com.eg', 'com.sa', 'com.ua', 'com.ru', 'com.pl', 'com.pt', 'com.es',
+  'com.gr', 'com.ro', 'com.hr', 'com.cy', 'com.mt', 'com.lb', 'com.jo', 'com.kw',
+  'com.qa', 'com.bh', 'com.om', 'com.np', 'com.bd', 'com.lk', 'com.kh', 'com.mm',
+  'com.mo', 'com.tn', 'com.dz', 'com.ng', 'com.gh', 'com.tz', 'com.ug', 'com.ke',
+  'com.za', 'com.co', 'com.pe', 'com.ve', 'com.uy', 'com.py', 'com.bo', 'com.ec',
+  'co.in', 'co.nz', 'co.za', 'co.id', 'co.th', 'co.il', 'co.ke', 'co.ma', 'co.ve',
+  'co.cr', 'co.at', 'or.at', 'co.ug', 'co.tz', 'co.zw', 'co.bw', 'co.mz',
+]);
+
+// host → 主域（可注册域）。IP 原样返回；单段/两段直接返回；多段按公共后缀表取
+// 主域的最后 N+1 段。用于「整域」条件：www.youtube.com → youtube.com，这样一条
+// `*.youtube.com` 同时覆盖 www/m/api 等所有子域与裸域（PAC hostWild 补了裸域等值）。
+function proxyMonBaseDomain(hostname) {
+  const h = String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (!h || proxyMonIsIp(h)) return h;
+  const labels = h.split('.').filter(Boolean);
+  if (labels.length <= 2) return labels.join('.');
+  const last2 = labels.slice(-2).join('.');
+  const take = PROXY_MON_MULTI_SUFFIX.has(last2) ? 3 : 2;
+  return labels.slice(-take).join('.');
+}
+
+// host 的整域 pattern（域名通配）。按主域归一：www.youtube.com → *.youtube.com。
+// IP 给精确值（`*.1.2.3.4` 无意义）。
+function proxyMonHostPattern(hostname) {
+  const h = String(hostname || '').replace(/^\[|\]$/g, '');
   if (!h) return '';
   if (proxyMonIsIp(h)) return h;
-  if (h.indexOf('.') < 0) return '';
-  if (h === 'localhost' || h === '0.0.0.0' || h === '::1' || /^127\./.test(h)) return '';
-  const bridge = bridgeHostFromUrl(typeof bridgeWsUrl !== 'undefined' ? bridgeWsUrl : '');
-  if (bridge && h.toLowerCase() === String(bridge).toLowerCase()) return '';
-  return '*.' + h;
+  const base = proxyMonBaseDomain(h);
+  return base ? '*.' + base : '';
 }
 
 // 一条请求 URL → 监控键。非 http(s)/解析失败/不该生成条件 → null。
+// 聚合键用 u.host（含端口）：PAC 的 urlWildcard 拿的是完整 URL，端口不一致就不命中。
 function proxyMonKeyForUrl(rawUrl) {
   let u;
   try { u = new URL(String(rawUrl || '')); } catch (_) { return null; }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-  const pattern = proxyMonPatternForHost(u.hostname);
-  if (!pattern) return null;
+  const hostname = u.hostname.replace(/^\[|\]$/g, '');
+  if (!proxyMonHostEligible(hostname)) return null;
   return {
-    host: u.hostname.replace(/^\[|\]$/g, ''),
-    pattern,
+    host: hostname,
+    hostKey: u.host,
+    prefix: proxyMonDirPrefix(u.pathname),
     url: u.href,
     path: (u.pathname || '/') + (u.search || ''),
   };
@@ -897,17 +982,25 @@ function proxyMonResetTab(tabId, pageUrl) {
   proxyMonSchedulePersist();
 }
 
+// 记账粒度：按 host[:port] 归组，组内累积失败路径的目录前缀。
+// 出摘要时再用公共前缀合成 urlWildcard（见 proxyMonTabSummary）——按域名分组是因为
+// 「同一 host 下哪些目录不通」要放在一行里给用户看，而条件本身是路径级的。
 function proxyMonIncrement(req, code) {
   const t = proxyMonTab(req.tabId);
   if (t.count >= PROXY_MON_MAX_REQUESTS) return;
   t.count++;
-  let item = t.domains.get(req.pattern);
+  let item = t.domains.get(req.hostKey);
   if (!item) {
     if (t.domains.size >= PROXY_MON_MAX_DOMAINS) return;
-    item = { host: req.host, pattern: req.pattern, errorCount: 0, codes: new Map(), sampleUrl: req.url, samplePath: req.path };
-    t.domains.set(req.pattern, item);
+    item = {
+      host: req.host, hostKey: req.hostKey, prefix: req.prefix,
+      errorCount: 0, codes: new Map(), paths: new Map(), sampleUrl: req.url, samplePath: req.path,
+    };
+    t.domains.set(req.hostKey, item);
   }
   item.errorCount++;
+  item.prefix = proxyMonCommonPrefix([item.prefix, req.prefix]);
+  item.paths.set(req.prefix, (item.paths.get(req.prefix) || 0) + 1);
   item.codes.set(code, (item.codes.get(code) || 0) + 1);
   proxyMonSchedulePersist();
 }
@@ -917,13 +1010,16 @@ function proxyMonIncrement(req, code) {
 function proxyMonRemoveFailure(req) {
   const t = _proxyMonTabs.get(req.tabId);
   if (!t) return;
-  const item = t.domains.get(req.pattern);
+  const item = t.domains.get(req.hostKey);
   if (!item) return;
   item.errorCount = Math.max(0, item.errorCount - 1);
   const code = req.failureCode || 'timeout';
   const c = item.codes.get(code);
   if (c != null) { if (c <= 1) item.codes.delete(code); else item.codes.set(code, c - 1); }
-  if (item.errorCount <= 0) t.domains.delete(req.pattern);
+  const pc = item.paths.get(req.prefix);
+  if (pc != null) { if (pc <= 1) item.paths.delete(req.prefix); else item.paths.set(req.prefix, pc - 1); }
+  if (item.errorCount <= 0) t.domains.delete(req.hostKey);
+  else item.prefix = proxyMonCommonPrefix([...item.paths.keys()]);
   t.count = Math.max(0, t.count - 1);
   proxyMonSchedulePersist();
 }
@@ -937,7 +1033,7 @@ function proxyMonOnStart(d) {
   if (!key) return;
   _proxyMonInflight.set(String(d.requestId), {
     tabId: d.tabId, requestId: String(d.requestId),
-    host: key.host, pattern: key.pattern, url: key.url, path: key.path,
+    host: key.host, hostKey: key.hostKey, prefix: key.prefix, url: key.url, path: key.path,
     startedAt: proxyMonNow(), gotHeaders: false, timedOut: false, failureRecorded: false, failureCode: '',
   });
   // 惰性超时扫描：SW 刚被本事件唤醒时，1s timer 未必已经跑过，先扫一遍不漏账。
@@ -971,7 +1067,7 @@ function proxyMonOnError(d) {
   // 是真实证据，宁多勿漏。
   if (String(d.error || '') === 'net::ERR_ABORTED') return;
   if (req && req.failureRecorded) return;  // 超时已记过账，换真实错误码也不重复计数
-  proxyMonIncrement({ tabId: d.tabId, host: key.host, pattern: key.pattern, url: key.url, path: key.path }, String(d.error || 'net::ERR_FAILED'));
+  proxyMonIncrement({ tabId: d.tabId, host: key.host, hostKey: key.hostKey, prefix: key.prefix, url: key.url, path: key.path }, String(d.error || 'net::ERR_FAILED'));
 }
 
 // 5s 无响应头 = 挂起超时，先行记账（真实网络错误可能 30s+ 才来，甚至永远不来——
@@ -996,10 +1092,11 @@ function proxyMonSerialize() {
   for (const [tabId, t] of _proxyMonTabs) {
     if (!t.domains.size && !t.pageUrl) continue;
     const domains = {};
-    for (const [pattern, item] of t.domains) {
-      domains[pattern] = {
-        host: item.host, pattern: item.pattern, errorCount: item.errorCount,
-        codes: Object.fromEntries(item.codes), sampleUrl: item.sampleUrl, samplePath: item.samplePath,
+    for (const [hostKey, item] of t.domains) {
+      domains[hostKey] = {
+        host: item.host, hostKey, prefix: item.prefix, errorCount: item.errorCount,
+        codes: Object.fromEntries(item.codes), paths: Object.fromEntries(item.paths),
+        sampleUrl: item.sampleUrl, samplePath: item.samplePath,
       };
     }
     tabs.push([tabId, { pageUrl: t.pageUrl, count: t.count, domains }]);
@@ -1027,10 +1124,12 @@ async function proxyMonRestore() {
       const live = _proxyMonTabs.get(Number(tabId));
       if (live && live.count > 0) continue;  // 重启后已有新账的 tab 以新账为准
       const domains = new Map();
-      for (const [pattern, item] of Object.entries(t.domains || {})) {
-        domains.set(pattern, {
-          host: item.host || pattern, pattern, errorCount: item.errorCount || 0,
+      for (const [hostKey, item] of Object.entries(t.domains || {})) {
+        domains.set(hostKey, {
+          host: item.host || '', hostKey, prefix: item.prefix || '/',
+          errorCount: item.errorCount || 0,
           codes: new Map(Object.entries(item.codes || {})),
+          paths: new Map(Object.entries(item.paths || {})),
           sampleUrl: item.sampleUrl || '', samplePath: item.samplePath || '',
         });
       }
@@ -1041,17 +1140,45 @@ async function proxyMonRestore() {
 
 // 弹层摘要：某 tab 当前页面视图的失败域名（失败次数降序）。requestCount 一并带回，
 // 让「0 条失败」有可信度（说明确实在记账，而不是根本没记）。
+// 条件粒度：失败集中在某子路径（prefix 深于 '/'）→ urlWildcard 按路径前缀（保留具体
+// host+端口，`*://*.x/` 这种 glob 会误伤别的 host）；失败在根路径/散布全站 →
+// hostWildcard 按**主域**归一（www.youtube.com → `*.youtube.com`，一条覆盖裸域与所有
+// 子域）。归一后可能多行撞出同一 pattern（www 与 m 都在根路径挂），按 type+pattern 合并。
 function proxyMonTabSummary(tabId) {
   const t = _proxyMonTabs.get(Number(tabId));
   if (!t) return { pageUrl: '', requestCount: 0, errorCount: 0, domains: [] };
-  const domains = [];
+  const buckets = new Map();   // type + '|' + pattern -> 合并行
   for (const item of t.domains.values()) {
+    const useUrl = Boolean(item.prefix) && item.prefix !== '/';
+    const base = proxyMonBaseDomain(item.host);
+    const pattern = useUrl
+      ? proxyMonUrlPattern(item.hostKey, item.prefix)
+      : proxyMonHostPattern(item.host);
+    if (!pattern) continue;
+    const key = (useUrl ? 'urlWildcard' : 'hostWildcard') + '|' + pattern;
+    let b = buckets.get(key);
+    if (!b) {
+      b = {
+        host: base || item.host,
+        type: useUrl ? 'urlWildcard' : 'hostWildcard',
+        pattern,
+        altPattern: useUrl ? (base ? '*.' + base : '') : '',   // 路径级 → 主域整域备选
+        errorCount: 0, codes: new Map(),
+        sampleUrl: item.sampleUrl, samplePath: item.samplePath,
+      };
+      buckets.set(key, b);
+    }
+    b.errorCount += item.errorCount;
+    for (const [code, n] of item.codes) b.codes.set(code, (b.codes.get(code) || 0) + n);
+  }
+  const domains = [];
+  for (const b of buckets.values()) {
     const errors = [];
-    for (const [code, n] of item.codes) errors.push({ code, count: n });
-    errors.sort((a, b) => b.count - a.count);
+    for (const [code, n] of b.codes) errors.push({ code, count: n });
+    errors.sort((a, b2) => b2.count - a.count);
     domains.push({
-      host: item.host, pattern: item.pattern, errorCount: item.errorCount,
-      errors, sampleUrl: item.sampleUrl, samplePath: item.samplePath,
+      host: b.host, type: b.type, pattern: b.pattern, altPattern: b.altPattern,
+      errorCount: b.errorCount, errors, sampleUrl: b.sampleUrl, samplePath: b.samplePath,
     });
   }
   domains.sort((a, b) => b.errorCount - a.errorCount || a.pattern.localeCompare(b.pattern));
@@ -1084,8 +1211,10 @@ startProxyRequestMonitor();
 
 // 「添加条件」的规则落库（纯函数，Node 可测）。ZeroOmega addCondition 语义：同条件
 // 先移除再插到最上方（其 -addConditionsToBottom 默认 false）；同 pattern 同目标的
-// 幂等跳过，避免重复点击翻倍。
-function proxyConditionsUpsert(rules, patterns, targetProfileId) {
+// 幂等跳过，避免重复点击翻倍。条件类型按前端传的（A 方案默认 urlWildcard，按路径
+// 前缀；也支持 hostWildcard 整域）——dedup 按 (type, pattern) 配对。
+const PROXY_COND_TYPES = ['hostWildcard', 'hostRegex', 'urlWildcard', 'urlRegex', 'keyword'];
+function proxyConditionsUpsert(rules, conditions, targetProfileId) {
   const out = (Array.isArray(rules) ? rules : []).map((r) => ({
     condition: {
       type: String((r && r.condition && r.condition.type) || 'hostWildcard'),
@@ -1095,10 +1224,11 @@ function proxyConditionsUpsert(rules, patterns, targetProfileId) {
   }));
   let added = 0;
   let updated = 0;
-  for (const raw of (Array.isArray(patterns) ? patterns : [])) {
-    const pattern = sanitizePattern(String(raw || '').trim());
+  for (const raw of (Array.isArray(conditions) ? conditions : [])) {
+    const type = PROXY_COND_TYPES.includes(raw && raw.type) ? raw.type : 'hostWildcard';
+    const pattern = sanitizePattern(String((raw && raw.pattern) || '').trim());
     if (!pattern) continue;
-    const idx = out.findIndex((r) => r.condition.type === 'hostWildcard' && r.condition.pattern === pattern);
+    const idx = out.findIndex((r) => r.condition.type === type && r.condition.pattern === pattern);
     if (idx >= 0) {
       if (out[idx].profileId === targetProfileId) continue;  // 幂等：已在且目标没变
       out.splice(idx, 1);
@@ -1106,7 +1236,7 @@ function proxyConditionsUpsert(rules, patterns, targetProfileId) {
     } else {
       added++;
     }
-    out.unshift({ condition: { type: 'hostWildcard', pattern }, profileId: targetProfileId });
+    out.unshift({ condition: { type, pattern }, profileId: targetProfileId });
   }
   return { rules: out.slice(0, 500), added, updated };
 }
@@ -1217,7 +1347,26 @@ async function handleProxyCommand(msg) {
     case 'proxy_request_failures_get': {
       const tabId = Number(msg.tabId);
       if (!tabId || !Number.isFinite(tabId) || tabId < 0) return { ok: false, error: 'no tabId' };
-      return { ok: true, data: { tabId, ...proxyMonTabSummary(tabId) } };
+      const data = { tabId, ...proxyMonTabSummary(tabId) };
+      // 附「当前网站」建议行：面板打开就该能看到当前域名（最高频场景就是给当前站点
+      // 加规则），没有失败记录也能直接加整域条件，而不是只会叫人刷新页面。
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        const u = new URL(String(tab.url || ''));
+        if (u.protocol === 'http:' || u.protocol === 'https:') {
+          const hostname = u.hostname.replace(/^\[|\]$/g, '');
+          if (proxyMonHostEligible(hostname)) {
+            const base = proxyMonBaseDomain(hostname);
+            data.current = {
+              host: hostname, base,
+              type: 'hostWildcard', pattern: base ? '*.' + base : '',
+              altType: 'urlWildcard', altPattern: proxyMonUrlPattern(u.host, '/'),
+              url: String(tab.url || ''), title: String(tab.title || ''),
+            };
+          }
+        }
+      } catch (_) { /* tab 可能已关：没有建议行而已 */ }
+      return { ok: true, data };
     }
     // 「添加条件」：把用户勾选的域名通配写进指定 auto Profile 的规则表（去重、置顶，
     // 同条件换目标=更新，ZeroOmega addCondition 语义）。改的正是当前生效的 Profile 时
@@ -1236,12 +1385,15 @@ async function handleProxyCommand(msg) {
         // 一律落回 DIRECT），直连用空 id 表达。给 pac/auto 当目标只会静默变直连，误导——拒掉。
         if (target.type !== 'fixed') return { ok: false, error: '条件目标只能是固定代理或直连' };
       }
-      const patterns = Array.isArray(msg.patterns) ? msg.patterns : [];
-      const up = proxyConditionsUpsert(profile.auto.rules, patterns, targetProfileId);
+      // 前端传 conditions: [{type,pattern}, ...]（A 方案：urlWildcard 按路径前缀）。
+      // 兼容旧调用方的裸字符串数组（等价 hostWildcard）。
+      const rawConds = Array.isArray(msg.conditions) ? msg.conditions
+        : (Array.isArray(msg.patterns) ? msg.patterns.map(s => ({ type: 'hostWildcard', pattern: s })) : []);
+      const up = proxyConditionsUpsert(profile.auto.rules, rawConds, targetProfileId);
       const before = (profile.auto.rules || []).length;
       profile.auto.rules = up.rules;
       const after = profile.auto.rules.length;
-      const skipped = patterns.length - (after - before) - up.updated;
+      const skipped = rawConds.length - (after - before) - up.updated;
       const idx = proxyState.profiles.findIndex(x => x.id === profile.id);
       if (idx >= 0) proxyState.profiles[idx] = sanitizeProfile(profile); else proxyState.profiles.push(sanitizeProfile(profile));
       await saveProxyState();

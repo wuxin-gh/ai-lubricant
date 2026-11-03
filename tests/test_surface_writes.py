@@ -171,7 +171,11 @@ PROJECT_WRITE_METHODS: dict[str, str] = {
 #:   工作流：workflow_store/scheduler 薄包装）= 286。
 #: + 环境合并写入口 1（env.save：环境本体 + 变量一次写全、全量替换，
 #:   2026-10-30）→ 287。
-EXPECTED_TOTAL = 287
+#: - wiki 重做：kb.* 25 → 21（容器 kb.list/get、目录 kb.folder.* 等 4 个随
+#:   mc_kb_* 退役，见 mcp_runtime/builtin_plugins/kb_plugin.py 白名单）→ 283。
+#: - 测试模块「工具」页退役（2026-11-01）：custom_tool.* 3 + craft.* 3 +
+#:   tool.register 1 = 7 → 276。
+EXPECTED_TOTAL = 276
 
 
 @pytest_asyncio.fixture

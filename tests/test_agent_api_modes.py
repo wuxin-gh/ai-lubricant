@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-import agent.api as agent_api
+import agent_service_v2.api as agent_api
 
 
 def test_send_message_request_accepts_execution_modes():
@@ -30,7 +30,7 @@ def test_send_message_request_accepts_execution_modes():
 
 def test_supervisor_hint_shared_and_inlines_redline():
     """红线常量两处注入点共用（api + cdp import 同一份），含红线关键句与 SOP 路径。"""
-    from agent.cdp_chat_service import _SUPERVISOR_HINT as cdp_hint
+    from agent_service_v2.cdp_chat_service import _SUPERVISOR_HINT as cdp_hint
 
     assert agent_api._SUPERVISOR_HINT is cdp_hint  # 同一份常量，防两处文案漂移
     assert "spawn_subagent" in agent_api._SUPERVISOR_HINT
@@ -40,7 +40,7 @@ def test_supervisor_hint_shared_and_inlines_redline():
 
 def test_attachment_default_uses_real_agent_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """Legacy/empty DB workspace resolves to data/agents/<id>, not shared agent/workspace."""
-    from agent import file_memory as fm
+    from agent_service_v2 import file_memory as fm
 
     monkeypatch.setattr(fm, "_MEMORY_ROOT", tmp_path / "agents")
     relative, target = agent_api._attachment_target(str(fm.agent_root(7)), "conv-1", "note.txt")

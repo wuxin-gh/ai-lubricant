@@ -2,7 +2,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOP_DIR = ROOT / "agent" / "sop"
+SOP_DIR = ROOT / "agent_service_v2" / "sop"
 
 
 REQUIRED_SOPS = {

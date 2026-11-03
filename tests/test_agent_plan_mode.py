@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from agent import plan_mode as pm
+from agent_service_v2 import plan_mode as pm
 
 
 @pytest.fixture()

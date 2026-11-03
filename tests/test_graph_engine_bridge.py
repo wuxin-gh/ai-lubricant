@@ -32,8 +32,8 @@ if str(_PROJ) not in sys.path:
 if str(_PROJ / "server") not in sys.path:
     sys.path.insert(0, str(_PROJ / "server"))
 
-from agent.workflow_schema import WorkflowDefError, validate_def
-from agent import workflow_service, graph_workflow, workflow_store
+from agent_service_v2.workflow_schema import WorkflowDefError, validate_def
+from agent_service_v2 import workflow_service, graph_workflow, workflow_store
 
 
 # ---------------------------------------------------------------------------

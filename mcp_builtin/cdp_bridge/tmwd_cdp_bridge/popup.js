@@ -259,7 +259,8 @@ let _condSig = '';            // 账本指纹：无变化不重绘（轮询时�
 const _condSeen = new Set();  // 用户已见过（可能已交互过）的 pattern，轮询不覆盖其勾选
 let _condProfileId = '';      // 选中的 auto Profile
 let _condTargetId = '';       // 选中的条件目标（'' = 直连）
-const _condChosen = new Set(); // 勾选的 pattern
+const _condChosen = new Set();        // 勾选的 pattern（首选键，稳定不随粒度切换变）
+const _condAltChoice = new Map();     // pattern -> true 表示该行用了备选条件（整域）
 
 // 扩展弹窗里的 currentWindow = 弹窗所属的浏览器窗口；活动标签页即用户正在看的网站。
 async function getActiveWebTab() {
@@ -305,8 +306,9 @@ function initProxyConditions() {
   document.getElementById('condCancel').addEventListener('click', () => showView('menu'));
   document.getElementById('condRefresh').addEventListener('click', () => void loadProxyConditionData());
   document.getElementById('condSelectAll').addEventListener('click', () => {
-    const all = _condData?.domains || [];
-    const available = all.filter(d => !condRuleExists(d.pattern));
+    const all = _condData?.rows || [];
+    // 「全选」只勾「尚未添加」的——已存在的规则勾上=改目标，属单独意图，不全选进去。
+    const available = all.filter(d => !condExistingVariant(d));
     const allChecked = available.every(d => _condChosen.has(d.pattern));
     _condChosen.clear();
     if (!allChecked) for (const d of available) _condChosen.add(d.pattern);
@@ -315,9 +317,11 @@ function initProxyConditions() {
   document.getElementById('condProfile').addEventListener('change', (e) => {
     _condProfileId = e.target.value;
     _condTargetId = '';
-    // 换模式后「已存在」判定全变：清掉在新模式里已存在的勾选（否则该行显示
-    // 「已添加」却仍会被提交改目标，自相矛盾），并重置 seen 让新模式下重新默认勾选。
-    for (const p of [..._condChosen]) if (condRuleExists(p)) _condChosen.delete(p);
+    const rows = _condData?.rows || [];
+    for (const p of [..._condChosen]) {
+      const d = rows.find(x => x.pattern === p);
+      if (d && condExistingVariant(d)) _condChosen.delete(p);
+    }
     _condSeen.clear();
     for (const p of _condChosen) _condSeen.add(p);
     renderCondProfileSelect();
@@ -347,6 +351,7 @@ async function openProxyConditions() {
   _condTargetId = '';
   _condChosen.clear();
   _condSeen.clear();
+  _condAltChoice.clear();
   _condSig = '';
   showView('proxy-condition');
   document.getElementById('condSite').textContent = tab.title || tab.url || '当前网站';
@@ -414,8 +419,38 @@ function condProfileRules() {
   const p = (_menuProxyProfiles || []).find(x => x.id === _condProfileId);
   return (p?.auto?.rules || []);
 }
-function condRuleExists(pattern) {
-  return condProfileRules().some(r => r.condition?.type === 'hostWildcard' && r.condition?.pattern === pattern);
+function condRuleExists(type, pattern) {
+  return condProfileRules().some(r => r.condition?.type === type && r.condition?.pattern === pattern);
+}
+function condRuleFor(type, pattern) {
+  return condProfileRules().find(r => r.condition?.type === type && r.condition?.pattern === pattern) || null;
+}
+function condTargetName(profileId) {
+  if (!profileId) return '直连';
+  const p = (_menuProxyProfiles || []).find(x => x.id === profileId);
+  return p ? (p.name || p.id) : profileId;
+}
+// 每个失败域行的条件状态：首选（type+pattern）或备选（整域/路径互切）哪一个已存在。
+function condExistingVariant(d) {
+  if (condRuleExists(d.type, d.pattern)) return 'primary';
+  if (d.altPattern && condRuleExists(d.type === 'urlWildcard' ? 'hostWildcard' : 'urlWildcard', d.altPattern)) return 'alt';
+  return '';
+}
+
+// 拼出最终展示行：失败域名行 + 「当前网站」建议行（即便没失败也展示当前域名，
+// 最高频场景就是给当前站点加规则；与同主域的失败行不重复）。
+function buildCondRows(data) {
+  const domains = (data?.domains || []).slice();
+  const cur = data?.current;
+  if (cur && cur.pattern) {
+    const dup = domains.some(d =>
+      d.pattern === cur.pattern ||
+      d.host === cur.base ||
+      d.host === cur.host ||
+      (cur.base && d.host && d.host.endsWith('.' + cur.base)));
+    if (!dup) domains.unshift({ ...cur, errorCount: 0, errors: [], sampleUrl: cur.url, samplePath: '', isCurrent: true });
+  }
+  return domains;
 }
 
 async function loadProxyConditionData(isPoll) {
@@ -426,26 +461,28 @@ async function loadProxyConditionData(isPoll) {
     return;
   }
   _condData = resp.data || { domains: [], requestCount: 0, errorCount: 0 };
-  const domains = _condData.domains || [];
-  // 勾选语义对齐 ZeroOmega（domainsForCondition[k] ?= true）：第一次见到的域名默认
-  // 勾上；用户交互过的（_condSeen）不覆盖，已消失的清掉。
+  const rows = buildCondRows(_condData);
+  _condData.rows = rows;
+  // 勾选语义对齐 ZeroOmega（domainsForCondition[k] ?= true）：第一次见到的默认勾上，
+  // 用户交互过的（_condSeen）不覆盖，已消失的清掉。键 = 首选 pattern。
+  // 已存在的行也保留在可选集合里——勾上确认即「更新目标」（不是新增）。
   if (!isPoll) {
     _condChosen.clear();
     _condSeen.clear();
-    for (const d of domains) {
+    for (const d of rows) {
       _condSeen.add(d.pattern);
-      if (!condRuleExists(d.pattern)) _condChosen.add(d.pattern);
+      if (!condExistingVariant(d)) _condChosen.add(d.pattern);
     }
   } else {
-    for (const p of [..._condChosen]) if (!domains.some(d => d.pattern === p)) _condChosen.delete(p);
-    for (const d of domains) {
+    for (const p of [..._condChosen]) if (!rows.some(d => d.pattern === p)) _condChosen.delete(p);
+    for (const d of rows) {
       if (_condSeen.has(d.pattern)) continue;
       _condSeen.add(d.pattern);
-      if (!condRuleExists(d.pattern)) _condChosen.add(d.pattern);
+      if (!condExistingVariant(d)) _condChosen.add(d.pattern);
     }
   }
   // 无变化不重绘：轮询时保持 DOM 稳定（不打断滚动/焦点/勾选交互）。
-  const sig = JSON.stringify([domains.map(d => [d.pattern, d.errorCount, (d.errors || []).map(e => e.code)]), _condProfileId, _condTargetId]);
+  const sig = JSON.stringify([rows.map(d => [d.pattern, d.errorCount, d.isCurrent, (d.errors || []).map(e => e.code)]), _condProfileId, _condTargetId]);
   if (sig !== _condSig) {
     _condSig = sig;
     renderCondList();
@@ -458,50 +495,78 @@ function renderCondList() {
   const list = document.getElementById('condList');
   const countEl = document.getElementById('condCount');
   const selectAllBtn = document.getElementById('condSelectAll');
-  const domains = _condData?.domains || [];
+  const rows = _condData?.rows || buildCondRows(_condData);
+  const failCount = (_condData?.domains || []).length;
   const reqCount = _condData?.requestCount || 0;
-  countEl.textContent = domains.length
-    ? `发现 ${domains.length} 个网络不通的域名（共 ${reqCount} 条请求）`
-    : (reqCount ? `已观察 ${reqCount} 条请求，暂无失败` : '');
-  selectAllBtn.hidden = !domains.length;
+  if (failCount) {
+    countEl.textContent = `发现 ${failCount} 个网络不通的域名（共 ${reqCount} 条请求）`;
+  } else if (rows.length) {
+    countEl.textContent = reqCount ? '已观察请求，暂无失败；可直接为当前网站添加条件' : '可直接为当前网站添加条件';
+  } else {
+    countEl.textContent = reqCount ? `已观察 ${reqCount} 条请求，暂无失败` : '';
+  }
+  selectAllBtn.hidden = !rows.length;
 
   list.replaceChildren();
-  if (!domains.length) {
+  if (!rows.length) {
     const box = document.createElement('div');
     box.className = 'cond-empty';
-    const big = document.createElement('div'); big.className = 'big'; big.textContent = reqCount ? '✓' : '…';
+    const big = document.createElement('div'); big.className = 'big'; big.textContent = '…';
     const text = document.createElement('div');
-    text.textContent = reqCount
-      ? '当前网站没有发现网络不通的 URL。'
-      : '还没有观察到请求。刷新页面或等页面加载完成后再试。';
+    text.textContent = '当前不是可探测的网页（http/https）。';
     box.appendChild(big); box.appendChild(text);
-    if (!reqCount) {
-      const link = document.createElement('button');
-      link.className = 'link';
-      link.textContent = '刷新页面重新探测';
-      link.addEventListener('click', () => { chrome.tabs.reload(_condTab.id).catch(() => {}); });
-      box.appendChild(link);
-    }
     list.appendChild(box);
+    updateCondFooter();
+    return;
   }
-  for (const d of domains) {
-    const exists = condRuleExists(d.pattern);
+  for (const d of rows) {
+    // 每行独立记住用首选还是备选条件（A 方案默认首选：路径前缀 urlWildcard；
+    // 失败散布整站时首选退化为整域 hostWildcard）。
+    let useAlt = _condAltChoice.get(d.pattern) === true;
+    if (condExistingVariant(d) === 'alt') useAlt = true;
+    const curType = () => (useAlt ? (d.type === 'urlWildcard' ? 'hostWildcard' : 'urlWildcard') : d.type);
+    const curPattern = () => (useAlt ? d.altPattern : d.pattern);
+    const existingRule = () => condRuleFor(curType(), curPattern());
+    const exists = () => Boolean(existingRule());
     const row = document.createElement('label');
     row.className = 'cond-item' + (_condChosen.has(d.pattern) ? ' on' : '');
     const cb = document.createElement('input');
     cb.type = 'checkbox';
     cb.checked = _condChosen.has(d.pattern);
-    cb.disabled = exists;
+    // 已存在的行不再禁用：勾上确认 = 更新其目标（profileDirective 的目标可改）。
+    cb.disabled = false;
     const meta = document.createElement('div'); meta.className = 'meta';
-    const u = document.createElement('div'); u.className = 'u'; u.textContent = d.pattern;
-    const top = (d.errors && d.errors[0]) ? condErrorLabel(d.errors[0].code) : '请求失败';
+    const u = document.createElement('div'); u.className = 'u'; u.textContent = curPattern();
     const det = document.createElement('div'); det.className = 'd';
-    det.textContent = `${top}${d.samplePath ? ' · ' + d.samplePath : ''}`;
+    const ex = existingRule();
+    const top = (d.errors && d.errors[0]) ? condErrorLabel(d.errors[0].code) : (d.isCurrent ? '当前网站' : '请求失败');
+    if (ex) {
+      det.textContent = `已添加 → ${condTargetName(ex.profileId)}${d.samplePath ? ' · ' + d.samplePath : ''}`;
+    } else {
+      det.textContent = `${top}${d.samplePath ? ' · ' + d.samplePath : ''}`;
+    }
     meta.appendChild(u); meta.appendChild(det);
     const badge = document.createElement('span');
-    badge.className = 'badge' + (exists ? ' ok' : '');
-    badge.textContent = exists ? '已添加' : `${d.errorCount} 次`;
+    badge.className = 'badge' + (exists() ? ' ok' : '') + (d.isCurrent && !exists() ? ' cur' : '');
+    badge.textContent = exists() ? '已添加' : (d.isCurrent ? '当前' : `${d.errorCount} 次`);
     row.appendChild(cb); row.appendChild(meta); row.appendChild(badge);
+    // 首选是路径级条件时给一个「整域」切换（点文字区域切换粒度，不碰勾选框）。
+    if (d.type === 'urlWildcard') {
+      row.title = '点击切换：按路径前缀 / 整个域名';
+      row.addEventListener('click', (e) => {
+        if (e.target === cb) return;
+        useAlt = !useAlt;
+        if (useAlt) _condAltChoice.set(d.pattern, true); else _condAltChoice.delete(d.pattern);
+        u.textContent = curPattern();
+        const ex2 = existingRule();
+        det.textContent = ex2 ? `已添加 → ${condTargetName(ex2.profileId)}${d.samplePath ? ' · ' + d.samplePath : ''}` : `${top}${d.samplePath ? ' · ' + d.samplePath : ''}`;
+        badge.className = 'badge' + (ex2 ? ' ok' : '') + (d.isCurrent && !ex2 ? ' cur' : '');
+        badge.textContent = ex2 ? '已添加' : (d.isCurrent ? '当前' : `${d.errorCount} 次`);
+        if (ex2) _condChosen.delete(d.pattern); else _condChosen.add(d.pattern);
+        row.classList.toggle('on', _condChosen.has(d.pattern));
+        updateCondFooter();
+      });
+    }
     cb.addEventListener('change', () => {
       cb.checked ? _condChosen.add(d.pattern) : _condChosen.delete(d.pattern);
       row.classList.toggle('on', cb.checked);
@@ -515,18 +580,43 @@ function renderCondList() {
 function updateCondFooter() {
   const confirmBtn = document.getElementById('condConfirm');
   const statusEl = document.getElementById('condStatus');
+  const rows = _condData?.rows || buildCondRows(_condData);
   const n = _condChosen.size;
+  // 勾选里有多少是已存在的规则 → 确认时会「更新目标」而非新增。
+  let updateN = 0, addN = 0;
+  for (const p of _condChosen) {
+    const d = rows.find(r => r.pattern === p);
+    const cur = (() => {
+      if (!d) return { type: 'hostWildcard', pattern: p };
+      const useAlt = _condAltChoice.get(p) === true;
+      const type = useAlt ? (d.type === 'urlWildcard' ? 'hostWildcard' : 'urlWildcard') : d.type;
+      const pattern = useAlt ? d.altPattern : d.pattern;
+      return { type, pattern };
+    })();
+    if (condRuleExists(cur.type, cur.pattern)) updateN++; else addN++;
+  }
   confirmBtn.disabled = !n || !_condProfileId;
-  confirmBtn.textContent = n ? `添加选中的 ${n} 条` : '添加条件';
+  confirmBtn.textContent = n ? `确认（新增 ${addN}${updateN ? ' / 更新 ' + updateN : ''}）` : '添加条件';
   if (!_condProfileId) statusEl.textContent = '请先创建自动切换模式';
-  else if (n) statusEl.textContent = '将写入规则最前（同域名条件会被更新）';
-  else statusEl.textContent = (_condData?.domains || []).length ? '请勾选要添加的域名' : '';
+  else if (updateN && addN) statusEl.textContent = `将新增 ${addN} 条、更新 ${updateN} 条已有规则的目标`;
+  else if (updateN) statusEl.textContent = `将更新 ${updateN} 条已有规则的目标`;
+  else if (addN) statusEl.textContent = '将写入规则最前（同条件会被更新）';
+  else statusEl.textContent = rows.length ? '请勾选要操作的域名' : '';
 }
 
 async function submitProxyConditions() {
   const btn = document.getElementById('condConfirm');
-  const patterns = [..._condChosen];
-  if (!patterns.length || !_condProfileId) return;
+  if (!_condChosen.size || !_condProfileId) return;
+  // 勾选键是首选 pattern；用户切过粒度则换成备选 (type, pattern)。
+  const byPattern = new Map((_condData?.rows || buildCondRows(_condData)).map(d => [d.pattern, d]));
+  const conditions = [..._condChosen].map((p) => {
+    const d = byPattern.get(p);
+    if (!d) return { type: 'hostWildcard', pattern: p };
+    if (_condAltChoice.get(p) === true && d.altPattern) {
+      return { type: d.type === 'urlWildcard' ? 'hostWildcard' : 'urlWildcard', pattern: d.altPattern };
+    }
+    return { type: d.type, pattern: d.pattern };
+  });
   btn.disabled = true;
   const old = btn.textContent;
   btn.textContent = '保存中…';
@@ -534,7 +624,7 @@ async function submitProxyConditions() {
     cmd: 'proxy_conditions_add',
     profileId: _condProfileId,
     targetProfileId: _condTargetId,
-    patterns,
+    conditions,
   }).catch(() => null);
   btn.textContent = old;
   btn.disabled = false;

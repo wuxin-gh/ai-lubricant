@@ -44,7 +44,7 @@ async def init() -> bool:
 
         await seed_bootstrap_admin()
         try:
-            from agent.sop_service import ensure_builtin_sops
+            from agent_service_v2.sop_service import ensure_builtin_sops
 
             await ensure_builtin_sops()
         except Exception:
@@ -74,6 +74,13 @@ async def init() -> bool:
         from .task_runtime_worker import task_runtime_worker
 
         await task_runtime_worker.start()
+        # 微信 Bot monitor：每个已接入 bot 一个 getupdates 长轮询任务。
+        try:
+            from .wechat_bot_service import wechat_bot_monitor
+
+            await wechat_bot_monitor.start()
+        except Exception:
+            logger.exception("[wechat-bot] monitor start failed")
         _initialized = True
         logger.info("[user-platform] initialized")
         return True
@@ -97,6 +104,12 @@ async def close() -> None:
         from .task_runtime_worker import task_runtime_worker
 
         await task_runtime_worker.stop()
+        try:
+            from .wechat_bot_service import wechat_bot_monitor
+
+            await wechat_bot_monitor.stop()
+        except Exception:
+            logger.exception("[wechat-bot] monitor stop failed")
         from .webhook_review_worker import webhook_review_worker
 
         await webhook_review_worker.stop()
@@ -166,6 +179,8 @@ def mount_routes(app) -> bool:
         )
         from .routes_resources import router as resource_references_router
         from .routes_github_recognize import router as github_recognize_router
+        # 项目成员密钥（项目管理员签发、成员自管）：2026-11 权限收敛批次
+        from .routes_member_keys import router as member_keys_router
         from .routes_environment import router as environment_router
         from .routes_notes import router as notes_router
         from .system_env_upload import router as system_env_upload_router
@@ -183,6 +198,8 @@ def mount_routes(app) -> bool:
         from .routes_version import router as version_router
         # 记忆管理面（人：预筛 + 终审 + 作用域列表，2026-10-28）
         from .routes_memory import router as memory_router
+        # 微信 Bot（用户资源域：扫码接入 + 绑 agent，2026-11-01）
+        from .routes_wechat_bots import router as wechat_bots_router
         app.include_router(server_router)
         app.include_router(captcha_router)
         app.include_router(user_models_router)
@@ -234,6 +251,7 @@ def mount_routes(app) -> bool:
         app.include_router(project_prompts_user_router)
         app.include_router(resource_references_router)
         app.include_router(github_recognize_router)
+        app.include_router(member_keys_router)
         app.include_router(shell_approval_router)
         app.include_router(tunnel_router)
         app.include_router(ddns_router)
@@ -242,6 +260,7 @@ def mount_routes(app) -> bool:
         app.include_router(collab_router)
         app.include_router(version_router)
         app.include_router(memory_router)
+        app.include_router(wechat_bots_router)
 
         # 市场。两组路由都常驻挂载：「看市场」与「管市场」的分界改在请求时判定——
         # - 公开 /status 一直可用，前端据此探测 enabled/writable（导航显隐靠它）。

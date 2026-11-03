@@ -189,7 +189,7 @@ FREEZE_OPERATORS = ("in", "==", "!=", "<=", ">=", "<", ">", "exists", "contains"
 # freeze_value：分钟/小时/天/秒 周期填正整数数值；其余周期填 0（忽略）
 # enabled：单条规则开关（缺省视为开）。关掉的规则原样保留配置，只是匹配时整条跳过，
 # 便于临时停用某条规则而不必删掉再重建。与策略级 enabled 是两层：策略关＝全部不生效。
-FREEZE_OBJECTS = ("account", "account_model", "channel", "channel_model")
+FREEZE_OBJECTS = ("account", "account_model", "channel", "channel_model", "account_state")
 FREEZE_PERIODS = ("none", "disabled", "permanent", "seconds", "minutes", "hours", "days", "today", "week", "month")
 # 需要 freeze_value 的周期
 FREEZE_PERIODS_WITH_VALUE = ("seconds", "minutes", "hours", "days")
@@ -198,6 +198,13 @@ FREEZE_OBJECTS_SUPPORT_DISABLED = ("account", "channel")
 # permanent（永久冻结）仅对账号有效：置 is_frozen=True，是冻结，可被定时检测成功解冻。
 # 渠道没有永久冻结（渠道级停摆走 disabled）。
 FREEZE_OBJECTS_SUPPORT_PERMANENT = ("account",)
+
+# 账号状态对象（freeze_object="account_state"）：规则命中后不冻结，而是把账号**置为指定状态**。
+# 此时 freeze_period 字段填的是目标状态名（AccountState 六态之一，不含 checking 这种瞬时态——
+# checking 是体检未做的初始态，不能被规则强制写入），freeze_value 忽略。
+# 各状态的恢复语义沿用状态机：disabled=人工启用；credential_invalid=重新授权/探测成功；
+# quota_exhausted=签到/请求成功；frozen=定时检测成功或 TTL 到期；available=清除冻结与条件态。
+ACCOUNT_STATE_TARGETS = ("disabled", "credential_invalid", "quota_exhausted", "frozen", "available")
 
 # 自然边界周期：到当天/本周日/月末结束的冻结，在接近边界时触发会很快解冻，
 # 解冻后又立刻被请求、再次触发、又只冻到边界结束，反复横跳。
@@ -345,6 +352,20 @@ def normalize_freeze_rule(rule: dict | None) -> dict | None:
 
     if freeze_object not in FREEZE_OBJECTS:
         return None
+    if freeze_object == "account_state":
+        # 账号状态对象：freeze_period 承载目标状态名，freeze_value 忽略。
+        if freeze_period not in ACCOUNT_STATE_TARGETS:
+            return None
+        return {
+            "condition": condition,
+            "key": key,
+            "operator": operator,
+            "value": value,
+            "freeze_object": freeze_object,
+            "freeze_period": freeze_period,
+            "freeze_value": 0,
+            "enabled": rule.get("enabled", True) is not False,
+        }
     if freeze_period not in FREEZE_PERIODS:
         return None
     # disabled 仅对账号/渠道有效；模型类对象不支持禁用
@@ -427,7 +448,12 @@ def validate_freeze_policy(policy: dict | None) -> dict:
         freeze_period = str(rule.get("freeze_period") or "").strip().lower()
         freeze_value = _int_value(rule.get("freeze_value"), 0)
         if freeze_object not in FREEZE_OBJECTS:
-            raise ValueError(f"第 {idx + 1} 条冻结规则 freeze_object 非法（只能是 account/account_model/channel/channel_model）")
+            raise ValueError(f"第 {idx + 1} 条冻结规则 freeze_object 非法（只能是 account/account_model/channel/channel_model/account_state）")
+        if freeze_object == "account_state":
+            # 账号状态对象：freeze_period 承载目标状态名
+            if freeze_period not in ACCOUNT_STATE_TARGETS:
+                raise ValueError(f"第 {idx + 1} 条冻结规则 账号状态对象的目标状态非法（只能是 {'/'.join(ACCOUNT_STATE_TARGETS)}）")
+            continue
         if freeze_period not in FREEZE_PERIODS:
             raise ValueError(f"第 {idx + 1} 条冻结规则 freeze_period 非法")
         if freeze_period == "disabled" and freeze_object not in FREEZE_OBJECTS_SUPPORT_DISABLED:
@@ -463,26 +489,32 @@ def freeze_rule_to_action(freeze_object: str, freeze_period: str, freeze_value: 
     """把新二维模型（对象+周期）翻译为冷却动作。
 
     返回:
-      scope: "account" | "account_model" | "channel" | "channel_model"
+      scope: "account" | "account_model" | "channel" | "channel_model" | "account_state"
       seconds: 临时冻结的实际冷却秒数；禁用/永久冻结/不冻结均为 0（不走 TTL）
       permanent: 是否为永久冻结（is_frozen 状态位，可被定时检测解冻）
       disable: 是否为禁用（账号 switch off / 渠道 enabled off，非冻结，不被探测解冻）
+      state: 账号状态对象时的目标状态名（AccountState，其余对象为空串）
       freeze_mode: 供读取侧 reason 展示用的兼容字符串
     """
     obj = str(freeze_object or "").strip().lower()
     period = str(freeze_period or "").strip().lower()
     scope = obj if obj in FREEZE_OBJECTS else "account"
     if period == "none":
-        return {"scope": scope, "seconds": 0, "permanent": False, "disable": False, "freeze_mode": "no_freeze"}
+        return {"scope": scope, "seconds": 0, "permanent": False, "disable": False, "state": "", "freeze_mode": "no_freeze"}
+    if obj == "account_state":
+        # 账号状态对象：period 字段承载目标状态名（normalize 已校验合法），不冻结只改状态。
+        target = period if period in ACCOUNT_STATE_TARGETS else ""
+        return {"scope": "account_state", "seconds": 0, "permanent": False, "disable": False,
+                "state": target, "freeze_mode": f"account_state_{target}" if target else "no_freeze"}
     if period == "disabled":
         # 禁用：账号 switch off / 渠道 enabled off。是禁用不是冻结，不写 TTL、不写 is_frozen，
         # 不被定时检测解冻（禁用账号永不进入检测候选）。需人工启用。
-        return {"scope": scope, "seconds": 0, "permanent": False, "disable": True, "freeze_mode": f"{obj}_disabled"}
+        return {"scope": scope, "seconds": 0, "permanent": False, "disable": True, "state": "", "freeze_mode": f"{obj}_disabled"}
     if period == "permanent":
         # 永久冻结：仅账号，置 is_frozen=True。是冻结，可被定时检测成功解冻。
-        return {"scope": "account", "seconds": 0, "permanent": True, "disable": False, "freeze_mode": "account_permanent"}
+        return {"scope": "account", "seconds": 0, "permanent": True, "disable": False, "state": "", "freeze_mode": "account_permanent"}
     seconds = _period_to_seconds(period, freeze_value)
-    return {"scope": scope, "seconds": seconds, "permanent": False, "disable": False, "freeze_mode": f"{obj}_{period}"}
+    return {"scope": scope, "seconds": seconds, "permanent": False, "disable": False, "state": "", "freeze_mode": f"{obj}_{period}"}
 
 
 def _resolve_body_field(body, key: str):
@@ -524,10 +556,11 @@ def match_freeze_rules(
     返回 None 表示无命中。命中返回:
       {
         "rule": <规范化后的规则>,
-        "scope": "account" | "account_model",
+        "scope": "account" | "account_model" | "channel" | "channel_model" | "account_state",
         "seconds": int,
         "permanent": bool,
         "disable": bool,
+        "state": str,        # scope=account_state 时的目标账号状态（AccountState 名）
         "freeze_mode": str,
       }
     """
@@ -580,6 +613,7 @@ def match_freeze_rules(
                 "seconds": action["seconds"],
                 "permanent": action["permanent"],
                 "disable": action["disable"],
+                "state": action.get("state", ""),
                 "freeze_mode": action["freeze_mode"],
             }
             continue
@@ -592,6 +626,7 @@ def match_freeze_rules(
             "seconds": action["seconds"],
             "permanent": action["permanent"],
             "disable": action["disable"],
+            "state": action.get("state", ""),
             "freeze_mode": action["freeze_mode"],
         }
     return None

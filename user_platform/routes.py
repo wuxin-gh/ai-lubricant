@@ -90,6 +90,8 @@ async def password_login(body: PasswordLoginReq, response: Response) -> UserResp
         authed, cookie = await auth_service.password_login(body.email, body.password)
     except ValueError as exc:
         reason = str(exc)
+        if reason == "user_pending":
+            raise HTTPException(status_code=403, detail="账号待管理员审核启用") from exc
         if reason == "user_disabled":
             raise HTTPException(status_code=403, detail="账号已停用") from exc
         raise HTTPException(status_code=401, detail="邮箱或密码错误") from exc
@@ -112,15 +114,18 @@ async def password_login(body: PasswordLoginReq, response: Response) -> UserResp
 
 
 @router.post("/register", response_model=UserResp)
-async def register(body: RegisterReq, response: Response) -> UserResp:
-    """Create a C-side platform user and start a session immediately.
+async def register(body: RegisterReq) -> UserResp:
+    """Create a C-side platform user in a **disabled pending** state.
 
-    Independent of ``/admin/*``. Never touches the model request pipeline.
+    注册即禁用：新用户 ``status=inactive``，不能登录，也不进入任何团队 /
+    用户列表，直到管理员在「成员管理」页审核启用（status → active）后才可用。
+    因此这里不再自动签发会话 —— 用户此时尚无登录权限。
     """
     await _require_captcha(body.captcha_token)
     try:
         authed = await auth_service.create_user(
-            email=body.email, password=body.password, name=body.name
+            email=body.email, password=body.password, name=body.name,
+            status="inactive",
         )
     except ValueError as exc:
         reason = str(exc)
@@ -131,17 +136,6 @@ async def register(body: RegisterReq, response: Response) -> UserResp:
         }.get(reason, "注册失败")
         status_code = 409 if reason == "email_taken" else 400
         raise HTTPException(status_code=status_code, detail=detail) from exc
-    # Issue a session so the client is logged in right after registering.
-    _, cookie = await auth_service.password_login(body.email, body.password)
-    response.set_cookie(
-        key=USER_SESSION_COOKIE,
-        value=cookie,
-        max_age=session_store.expire_seconds,
-        httponly=True,
-        samesite=compat_settings.session_cookie_samesite,
-        secure=compat_settings.session_cookie_secure,
-        path="/",
-    )
     return UserResp(
         id=authed.id,
         name=authed.name,
@@ -436,35 +430,129 @@ async def delete_runtime_key(
 
 
 # ---------------------------------------------------------------------------
-# System keys (group-bound). A platform user need not configure their own key:
-# an admin binds a system ``api_keys`` row to one or more team groups, and every
-# member of those groups is authorized to use it directly. A user's effective
-# system keys are the union across all their groups (permission is a group-set
-# union — how many groups they are in does not matter).
+# My keys — 用户保管自己的密钥（管理员在项目成员页签发，这里只读 + 启停）。
 #
-# ``resolve_system_api_key_for_user`` is the shared resolver the request path
-# uses; the endpoint below surfaces the same set (key masked) for the console so
-# the UI can show "已由平台配置" instead of a self-config prompt.
+# 用户不能改额度/白名单（那是项目管理员铸造时定的约束）；唯一能动的开关是
+# 启停，用于「暂时不用了但不想让管理员重发」。
 # ---------------------------------------------------------------------------
 
 
-async def resolve_system_api_key_for_user(user_id: str) -> list[dict]:
-    """The system keys a user may use via their group memberships (union).
+class MyKeyItem(BaseModel):
+    id: int
+    name: str
+    key_masked: str
+    disabled: bool = False
+    project_id: str | None = None
+    project_name: str | None = None
+    usage_limit: dict = {}
+    usage: dict = {}
+    expires_at: float | None = None
+    created_at: float | None = None
 
-    Returns full ``api_keys`` rows (incl. plaintext ``key``) so the request path
-    can pick one and enter the main pipeline. Empty when the user is in no group
-    or none of their groups has a bound key — the caller then falls back to the
-    existing behavior (self-key / global default) rather than hard-failing.
-    """
-    from .models import TeamGroupMember
 
-    memberships = await TeamGroupMember.filter(user_id=user_id)
-    group_ids = [str(m.group_id) for m in memberships]
-    if not group_ids:
-        return []
+@router.get("/me/keys", response_model=list[MyKeyItem])
+async def list_my_keys(user: User = Depends(get_current_user)) -> list[MyKeyItem]:
+    """我的密钥（含项目名、额度与已用量）。明文只打码展示。"""
     from db import PostgresClient
 
-    return await PostgresClient.list_api_keys_for_groups(group_ids)
+    rows = await PostgresClient.list_api_keys_by_user(str(user.id))
+    roots = [r for r in rows if not r.get("parent_id")]
+    # 项目名一次查完，避免 N+1。
+    project_ids = {str(r.get("project_id")) for r in roots if r.get("project_id")}
+    names: dict[str, str] = {}
+    if project_ids:
+        from .models_project import Project
+
+        project_rows = await Project.filter(id__in=list(project_ids))
+        names = {str(p.id): p.name for p in project_rows}
+    out: list[MyKeyItem] = []
+    for row in roots:
+        usage = await PostgresClient.api_key_usage_totals(int(row["id"]), include_children=True)
+        pid = str(row.get("project_id")) if row.get("project_id") else None
+        out.append(
+            MyKeyItem(
+                id=int(row["id"]),
+                name=row.get("name") or "",
+                key_masked=_mask_key(row.get("key") or ""),
+                disabled=bool(row.get("disabled")),
+                project_id=pid,
+                project_name=names.get(pid) if pid else None,
+                usage_limit=row.get("usage_limit") or {},
+                usage=usage,
+                expires_at=row.get("expires_at"),
+                created_at=row.get("created_at"),
+            )
+        )
+    return out
+
+
+class MyKeyToggleReq(BaseModel):
+    disabled: bool
+
+
+@router.patch("/me/keys/{key_id}")
+async def toggle_my_key(
+    key_id: int,
+    body: MyKeyToggleReq,
+    request: Request,
+    user: User = Depends(get_current_user),
+) -> dict:
+    """启停自己的一把密钥（他人 Key 视作不存在，404）。"""
+    from db import PostgresClient
+
+    row = await PostgresClient.get_api_key_by_id_for_user(int(key_id), str(user.id))
+    if row is None or row.get("parent_id"):
+        raise HTTPException(status_code=404, detail="密钥不存在")
+    updated = await PostgresClient.update_api_key(int(key_id), {"disabled": bool(body.disabled)})
+    if updated is None:
+        raise HTTPException(status_code=404, detail="密钥不存在")
+    import config
+
+    await config.Config.refresh_api_keys_cache()
+    await audit_user_action(
+        request, user, "my_key.toggle",
+        request_body={"key_id": key_id, "disabled": bool(body.disabled)},
+        response={"id": key_id},
+    )
+    return {"id": key_id, "disabled": bool(body.disabled)}
+
+
+@router.get("/model-gateway/model-options", response_model=list[dict])
+async def list_model_options(_: User = Depends(get_current_user)) -> list[dict]:
+    """网关全量可用模型（供密钥白名单多选；登录即可读，不做 Key 级过滤）。
+
+    ``ModelClientPool.get_models_response(api_key=None)`` = 不套 Key 白/黑名单的
+    平台全量可见模型（含自定义 model_group）。每项带 ``owned_by``（供应商）供
+    前端按供应商分组/过滤，``type``/``models`` 供区分单模型与模型组。
+    """
+    from rate_limiter import ModelClientPool
+    import model_catalog
+
+    resp = await ModelClientPool.get_models_response(api_key=None)
+    all_models = resp.get("data", []) if isinstance(resp, dict) else []
+    out = []
+    for m in all_models:
+        if not m.get("id") or model_catalog.is_internal_model_id(m.get("id")):
+            continue
+        out.append({
+            "id": m["id"],
+            "owned_by": m.get("owned_by") or "",
+            "type": m.get("type") or "model",
+            "models": list(m.get("models") or []),
+        })
+    return out
+
+
+# ---------------------------------------------------------------------------
+# System keys — **已退役**（2026-11 权限收敛批次）。
+#
+# 历史上管理员把平台 ``api_keys`` 行绑到团队分组，组员共享使用。分组概念删除后
+# 这条通道随之取消：密钥改为「项目管理员发给具体的人」，即 ``api_keys.user_id``
+# 直接归属，不再有「系统 Key / 分组授权」这一层。
+#
+# 端点保留是为了不打断仍在拉取的旧前端（web/mobile）：恒返回空数组，UI 自然
+# 回落到「用我自己的密钥」。新增代码不要再依赖它。
+# ---------------------------------------------------------------------------
 
 
 class SystemKeyItem(BaseModel):
@@ -474,6 +562,16 @@ class SystemKeyItem(BaseModel):
     disabled: bool = False
 
 
+async def resolve_system_api_key_for_user(user_id: str) -> list[dict]:
+    """已退役（2026-11）：分组系统 Key 通道取消，恒返回空列表。
+
+    保留函数名是为了让 agent / editor 侧的既有调用链（``_resolve_group_system_key``、
+    ``resolve_allowed_parent_key_ids``）不改形状就自然失效——它们拿到空列表后
+    回落到「用户自己的 Key」，与新的「项目管理员发给个人」模型一致。
+    """
+    return []
+
+
 class ParentKeyItem(SystemKeyItem):
     source: str
     editor_provider_whitelist: list[str] = []
@@ -481,31 +579,17 @@ class ParentKeyItem(SystemKeyItem):
 
 
 @router.get("/model-gateway/system-keys", response_model=list[SystemKeyItem])
-async def list_system_keys(user: User = Depends(get_current_user)) -> list[SystemKeyItem]:
-    """The system keys available to the caller via their group bindings.
-
-    Key values are masked — the console only needs to know a key exists (and its
-    name) to switch from "configure your own key" to "provided by the platform".
-    """
-    rows = await resolve_system_api_key_for_user(str(user.id))
-    return [
-        SystemKeyItem(
-            id=row["id"],
-            key_masked=_mask_key(row.get("key") or ""),
-            name=row.get("name") or "",
-            disabled=bool(row.get("disabled")),
-        )
-        for row in rows
-    ]
+async def list_system_keys(_: User = Depends(get_current_user)) -> list[SystemKeyItem]:
+    """已退役：分组系统 Key 通道取消，恒返回空。"""
+    return []
 
 
 @router.get("/model-gateway/parent-keys", response_model=list[ParentKeyItem])
 async def list_parent_keys(user: User = Depends(get_current_user)) -> list[ParentKeyItem]:
     """Keys the caller may use as the parent of an editor-scoped key copy.
 
-    Unions the user's own runtime keys with the system keys reachable through
-    group bindings. Key values are masked; the editor create dialog only needs
-    the id + a displayable name + source to populate the parent selector.
+    只列调用者名下的 Key（含项目管理员签发的项目密钥）。分组系统 Key 通道已
+    退役，故不再有 ``source="platform"`` 的来源。
     """
     from db import PostgresClient
 
@@ -522,21 +606,6 @@ async def list_parent_keys(user: User = Depends(get_current_user)) -> list[Paren
             key_masked=_mask_key(row.get("key") or ""),
             name=row.get("name") or "",
             source="self",
-            disabled=bool(row.get("disabled")),
-            editor_provider_whitelist=list(row.get("editor_provider_whitelist") or []),
-            editor_provider_blacklist=list(row.get("editor_provider_blacklist") or []),
-        ))
-    system_rows = await resolve_system_api_key_for_user(str(user.id))
-    for row in system_rows:
-        kid = int(row.get("id") or 0)
-        if not kid or kid in seen:
-            continue
-        seen.add(kid)
-        out.append(ParentKeyItem(
-            id=kid,
-            key_masked=_mask_key(row.get("key") or ""),
-            name=row.get("name") or "",
-            source="platform",
             disabled=bool(row.get("disabled")),
             editor_provider_whitelist=list(row.get("editor_provider_whitelist") or []),
             editor_provider_blacklist=list(row.get("editor_provider_blacklist") or []),

@@ -10,8 +10,8 @@ _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-from agent.config import AgentConfig
-from agent.tools import ToolContext, ToolRegistry, WorkspaceSecurity
+from agent_service_v2.config import AgentConfig
+from agent_service_v2.tools import ToolContext, ToolRegistry, WorkspaceSecurity
 
 
 @pytest.fixture()
@@ -250,7 +250,7 @@ async def test_start_long_term_update_routes_to_l2_for_fact(
     # Pin file_memory's memory root at this Agent's memory dir so the write lands
     # inside the fixture tree (isolated from the real data/agents).
     mem = Path(ga_registry.context.config.workspace_root) / "memory"
-    monkeypatch.setattr("agent.file_memory.agent_memory_root", lambda aid: mem)
+    monkeypatch.setattr("agent_service_v2.file_memory.agent_memory_root", lambda aid: mem)
 
     result = await ga_registry.execute(
         "start_long_term_update",
@@ -267,7 +267,7 @@ async def test_start_long_term_update_routes_to_l3_for_procedure(
     ga_registry: ToolRegistry, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     mem = Path(ga_registry.context.config.workspace_root) / "memory"
-    monkeypatch.setattr("agent.file_memory.agent_memory_root", lambda aid: mem)
+    monkeypatch.setattr("agent_service_v2.file_memory.agent_memory_root", lambda aid: mem)
 
     result = await ga_registry.execute(
         "start_long_term_update",
@@ -760,7 +760,7 @@ async def test_stale_sop_backfills_params_keeps_experience(
     场景段把这个文件整体内联进系统提示；没有参数行时模型只能拿方法名猜
     args（CDP 网页对话 5 连空 args 的根因）。补写只动 methods 区。
     """
-    from agent import file_memory as fm
+    from agent_service_v2 import file_memory as fm
 
     # _MEMORY_ROOT 是模块级常量（默认 data/agents）——不重定向的话本用例会写到
     # 真实 Agent 的 SOP 文件上，把它的 Experience 区覆盖掉。

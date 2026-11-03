@@ -18,8 +18,8 @@ from typing import Any
 
 import pytest
 
-from agent import conversation_store
-from agent.turn_writer import ConversationTurnWriter
+from agent_service_v2 import conversation_store
+from agent_service_v2.turn_writer import ConversationTurnWriter
 
 
 class _StubCH:

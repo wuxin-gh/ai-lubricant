@@ -93,7 +93,7 @@ def _configure_file_logging() -> None:
     )
 from usage_utils import normalize_usage, usage_value, estimate_usage, fill_usage_with_estimate, set_tokenizer_rules_getter, estimate_request_part_tokens, estimate_request_part_tokens as _estimate_request_part_tokens, estimate_input_tokens, estimate_input_token_parts, request_input_parts, estimate_request_tokens
 from shared_init import init_shared_services
-from agent.runner import AgentTaskRunner, scheduler_wanted
+from agent_service_v2.runner import AgentTaskRunner, scheduler_wanted
 import attempt_builder
 import retry_policy
 from request_reservations import ApiKeyReservation, CandidateReservation
@@ -327,7 +327,7 @@ async def lifespan(_app: FastAPI):
     try:
         from clickhouse_config import get_settings as _ch_settings
         from integrations.clickhouse import ClickHousePayloadClient
-        from agent import conversation_store
+        from agent_service_v2 import conversation_store
         _ch = _ch_settings()
         if _ch.enabled and _ch.addr:
             _conv_client = ClickHousePayloadClient(
@@ -423,7 +423,7 @@ async def lifespan(_app: FastAPI):
     # Agent MCP principal 启动对账：保证每个 Agent 绑定 usage_type='agent' 的 principal，
     # 含历史 Agent 改绑到正确类型。在 mcp_users 表就绪后执行；失败只 log 不阻断启动。
     try:
-        from agent.api import reconcile_agent_mcp_principals
+        from agent_service_v2.api import reconcile_agent_mcp_principals
         await reconcile_agent_mcp_principals()
     except Exception:
         logger.exception("[agent] startup principal reconcile failed; agents without bound principal will lack MCP")
@@ -701,13 +701,13 @@ async def lifespan(_app: FastAPI):
     # 工作流队列（方案 B）：先补齐 workflow_runs 的队列列，再做重启恢复，最后起
     # 内嵌工作循环。顺序敏感：恢复读 status 列，列必须在恢复前存在。
     try:
-        from agent import workflow_service, workflow_store
+        from agent_service_v2 import workflow_service, workflow_store
 
         await workflow_store.ensure_queue_columns()
         # 系统工作流（issue 生命周期）：幂等注入平台自持 def（user_platform 表已就绪），
         # 必须在内嵌工作循环起来之前——恢复/收尾的 run 都可能要用它。
         try:
-            from agent.system_workflows import ensure_system_def
+            from agent_service_v2.system_workflows import ensure_system_def
 
             _sys_def_id = await ensure_system_def()
             if _sys_def_id:
@@ -722,7 +722,7 @@ async def lifespan(_app: FastAPI):
             logger.info("服务重启工作流恢复：%d 条在跑的 run 已重新启动", relaunched)
         # 内嵌工作循环（默认开）：主进程同时承担入队与执行（单进程部署）。
         # WORKFLOW_WORKER_EMBEDDED=false 时主进程只入队，须另行拉起
-        # `python -m agent.workflow_worker`，否则 run 永远 queued。
+        # `python -m agent_service_v2.workflow_worker`，否则 run 永远 queued。
         if (os.environ.get("WORKFLOW_WORKER_EMBEDDED") or "true").strip().lower() in ("1", "true", "yes"):
             _worker_stop = asyncio.Event()
             _WORKFLOW_WORKER["stop"] = _worker_stop
@@ -761,7 +761,7 @@ async def lifespan(_app: FastAPI):
                 _workflow_reaper_loop(), name="workflow-reaper")
         else:
             logger.info("内嵌工作循环已禁用（WORKFLOW_WORKER_EMBEDDED=false）——"
-                        "请确保有独立 `python -m agent.workflow_worker` 在跑")
+                        "请确保有独立 `python -m agent_service_v2.workflow_worker` 在跑")
     except Exception:
         logger.exception("工作流队列/工作循环启动失败")
 
@@ -826,9 +826,13 @@ async def lifespan(_app: FastAPI):
 
     async def _reconcile_group_node_bindings() -> None:
         interval = max(60, int(os.environ.get("NODE_BINDING_RECONCILE_INTERVAL", "300")))
+        first = True
         while True:
             try:
-                await asyncio.sleep(interval)
+                # 启动即清一轮历史孤儿（删除路径漏清归属行时期留下的），之后按间隔巡检。
+                if not first:
+                    await asyncio.sleep(interval)
+                first = False
                 from user_platform.node_client import get_local_node_client
                 from user_platform.nodes_service import nodes_service
 
@@ -870,7 +874,7 @@ async def lifespan(_app: FastAPI):
     session_state_sweeper: asyncio.Task | None = None
 
     def _extra_session_busy(conv_id: str) -> bool:
-        for mod_name in ("agent.api", "agent.cdp_chat_service"):
+        for mod_name in ("agent_service_v2.api", "agent_service_v2.cdp_chat_service"):
             try:
                 import importlib
                 tasks = getattr(importlib.import_module(mod_name), "_CONV_TASKS", None)
@@ -886,7 +890,7 @@ async def lifespan(_app: FastAPI):
         while True:
             try:
                 await asyncio.sleep(interval)
-                from agent import conversation_state
+                from agent_service_v2 import conversation_state
                 conversation_state.sweep(ttl_seconds=1800.0, extra_busy=_extra_session_busy)
             except asyncio.CancelledError:
                 raise
@@ -1173,7 +1177,7 @@ async def lifespan(_app: FastAPI):
     except Exception:
         logger.exception("[request-payload-writer] shutdown failed")
     try:
-        from agent import conversation_store
+        from agent_service_v2 import conversation_store
         _conv_client = getattr(conversation_store, "_client", None)
         if _conv_client is not None:
             await _shutdown_step("conversation_store", _conv_client.close(), timeout=10.0)
@@ -7610,23 +7614,23 @@ async def _embeddings_endpoint(request: Request, authorization: Optional[str]) -
         await _release_api_key_limit(request)
 
 
-from agent.api import router as agent_router
+from agent_service_v2.api import router as agent_router
 
 app.include_router(agent_router)
 
 # 统一实时网关：一条 WS 承载 agent/chat/task 等业务频道的订阅与发送。
 # 与既有 SSE 端点并存（纯新增），客户端逐端切换后再删旧通道。
-from agent.realtime import router as agent_realtime_router
+from agent_service_v2.realtime import router as agent_realtime_router
 
 app.include_router(agent_realtime_router)
 
-from agent.llm_config_api import router as agent_llm_config_router
+from agent_service_v2.llm_config_api import router as agent_llm_config_router
 
 app.include_router(agent_llm_config_router)
 
 # CDP 网页对话的 client-scoped API 也在主进程内提供；MCP Runtime 的
 # sse_gateway 通过主服务回环调用，不再依赖独立 Agent 进程。
-from agent.cdp_chat_service import router as agent_client_router
+from agent_service_v2.cdp_chat_service import router as agent_client_router
 
 app.include_router(agent_client_router)
 

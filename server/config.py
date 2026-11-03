@@ -1011,9 +1011,29 @@ class Config:
 
     @classmethod
     async def get_provider_check_interval(cls, provider: str) -> int:
-        """渠道账号检测间隔（分钟）。custom 渠道取 health_check.interval_minutes，未设置则 30。"""
+        """渠道账号检测间隔（分钟）。custom 渠道取 health_check.interval_minutes，未设置则 30。
+
+        「定时任务」tab 的时间覆盖（``task_schedules.health_check``）优先：单位 minutes
+        直接用 frequency_value；hours/daily 换算成分钟近似（hours*60，daily=24h=1440）。
+        非法值回落 health_check.interval_minutes —— 覆盖坏一个字段不能停体检。
+        """
         provider_config = (await cls.get_providers()).get(provider) or {}
         health = provider_config.get("health_check") or {}
+        override = provider_config.get("task_schedules")
+        override = override.get("health_check") if isinstance(override, dict) else None
+        if isinstance(override, dict) and override.get("frequency_unit"):
+            unit = str(override.get("frequency_unit")).lower()
+            try:
+                value = int(override.get("frequency_value") or 0)
+            except (TypeError, ValueError):
+                value = 0
+            if value > 0:
+                if unit == "minutes":
+                    return value
+                if unit == "hours":
+                    return value * 60
+                if unit == "daily":
+                    return value * 1440 if value > 1 else 1440
         raw = health.get("interval_minutes")
         try:
             minutes = int(raw) if raw is not None else 30
@@ -1023,10 +1043,34 @@ class Config:
 
     @classmethod
     async def get_provider_scheduled_test(cls, provider: str) -> dict:
-        """渠道定时测试配置（开关/频率/账号/测试类型等）。未配置返回 {}，调用方按未启用处理。"""
+        """渠道定时测试配置（开关/频率/账号/测试类型等）。未配置返回 {}，调用方按未启用处理。
+
+        「定时任务」tab 的时间覆盖（``task_schedules.scheduled_test``）叠在
+        scheduled_test 之上：只覆盖 frequency_unit/value/daily_time，开关与账号筛选仍归
+        scheduled_test 自身（用户只改时间）。
+        """
         provider_config = (await cls.get_providers()).get(provider) or {}
         scheduled = provider_config.get("scheduled_test")
-        return scheduled if isinstance(scheduled, dict) else {}
+        scheduled = dict(scheduled) if isinstance(scheduled, dict) else {}
+        schedules = provider_config.get("task_schedules")
+        override = schedules.get("scheduled_test") if isinstance(schedules, dict) else None
+        if isinstance(override, dict):
+            for key in ("frequency_unit", "frequency_value", "daily_time"):
+                if override.get(key) is not None:
+                    scheduled[key] = override[key]
+        return scheduled
+
+    @classmethod
+    async def get_provider_task_schedules(cls, provider: str) -> dict:
+        """渠道「定时任务」tab 的用户时间覆盖：``{task_id: {frequency_unit, frequency_value, daily_time}}``。
+
+        写入侧由 admin ``_normalize_task_schedules`` 校验；这里宽松读（非对象当没配）。
+        框架自有循环（check_account_loop 体检 / scheduled_test_loop 定时检测）到点判定前
+        叠上对应 task_id 的覆盖，保证「tab 显示的生效频率 = 循环真正跑的频率」。
+        """
+        provider_config = (await cls.get_providers()).get(provider) or {}
+        schedules = provider_config.get("task_schedules")
+        return schedules if isinstance(schedules, dict) else {}
 
     @classmethod
     async def get_rate_limit_status_codes(cls, provider: str | None = None) -> list[int]:
@@ -1152,21 +1196,10 @@ class Config:
         return mirror if mirror.startswith(("http://", "https://")) else DEFAULT_TOKENIZER_VOCAB_MIRROR
 
     # ==================== Chat Delete ====================
-    @classmethod
-    def message_delete_enabled(cls) -> bool:
-        return cls._load().get("message_delete", {}).get("enabled", False)
-
-    @classmethod
-    def message_delete_interval(cls) -> int:
-        return cls._load().get("message_delete", {}).get("interval_minutes", 30)
-
-    @classmethod
-    async def get_provider_clear_conversation_config(cls, provider: str) -> dict:
-        """获取提供商清除对话配置"""
-        provider_config = (await cls.get_providers()).get(provider)
-        if provider_config:
-            return provider_config.get("clear_conversation", {})
-        return {}
+    # 旧「会话清理」框架循环（message_delete 全局开关/间隔 + 渠道 clear_conversation 键 +
+    # Config.get_provider_clear_conversation_config）已退役：清理改由 spec 在
+    # SCHEDULED_TASKS 声明任务自管（任务注册表 = 唯一通路），config.json 里残留的
+    # message_delete 段不再被读取，渠道配置里残留的 clear_conversation 键同样忽略。
 
     # ==================== Logging ====================
     @classmethod

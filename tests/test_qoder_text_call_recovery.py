@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-PATH = Path(__file__).resolve().parents[1] / "specs/qoderwork.py"
+PATH = Path(__file__).resolve().parents[1] / "specs/channels/qoderwork.py"
 if not PATH.exists():
     pytest.skip("Local Qoder spec not installed", allow_module_level=True)
 spec = importlib.util.spec_from_file_location("qoder_recovery_test", PATH)

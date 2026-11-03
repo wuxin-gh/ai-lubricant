@@ -104,7 +104,7 @@ class AICapability:
         if not instruction:
             raise AICapabilityError("agent_action 缺少 instruction")
         try:
-            from agent.agent_main import GenericAgent
+            from agent_service_v2.agent_main import GenericAgent
         except ImportError as exc:  # pragma: no cover - 部署相关
             raise AICapabilityError(f"agent_action 不可用（agent 模块缺失）：{exc}") from exc
 
@@ -136,7 +136,7 @@ class AICapability:
     async def _chat(self, messages: list[dict]) -> str:
         """经平台网关调一次非流式 LLM，返回 assistant 文本。"""
         try:
-            from agent.llm_bridge import GatewayLLMBridge
+            from agent_service_v2.llm_bridge import GatewayLLMBridge
         except ImportError as exc:  # pragma: no cover
             raise AICapabilityError(f"LLM 通道不可用（llm_bridge 缺失）：{exc}") from exc
         bridge = GatewayLLMBridge(

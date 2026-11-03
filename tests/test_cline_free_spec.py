@@ -20,7 +20,7 @@ import pytest
 
 from providers.code_loader import load_code_provider_class
 
-_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "cline_free_code_channel.py"
+_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "channels" / "cline_free_code_channel.py"
 
 if not _SPEC_PATH.exists():
     pytest.skip("specs/cline_free_code_channel.py 不存在（使用者自持）", allow_module_level=True)

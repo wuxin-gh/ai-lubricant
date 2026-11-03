@@ -3,9 +3,9 @@ import asyncio
 
 import pytest
 
-from agent.code_run_approval import CodeRunApprovalBatch
-from agent.config import AgentConfig
-from agent.tools import ToolContext, ToolRegistry
+from agent_service_v2.code_run_approval import CodeRunApprovalBatch
+from agent_service_v2.config import AgentConfig
+from agent_service_v2.tools import ToolContext, ToolRegistry
 from user_platform.node_client.approvals import ApprovalDenied, ApprovalTimeout, approval_registry
 
 

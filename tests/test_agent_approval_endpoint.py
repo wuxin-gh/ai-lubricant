@@ -13,8 +13,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-import agent.api as agent_api
-from agent import conversation_store as real_store
+import agent_service_v2.api as agent_api
+from agent_service_v2 import conversation_store as real_store
 from user_platform.node_client.approvals import ApprovalRegistry
 
 
