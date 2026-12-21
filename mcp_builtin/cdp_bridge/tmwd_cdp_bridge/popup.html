@@ -4,25 +4,33 @@
 <meta charset="utf-8">
 <style>
 *{box-sizing:border-box}
-html,body{width:420px;margin:0;overflow:hidden;}
-body{display:flex;padding:14px;background:#f6f7f9;color:#182033;font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;}
+/* hidden 属性必须压过 display:flex/grid 的区块级布局（.pwd-gen/.pwd-lastgen 等是
+   flex 容器，浏览器默认 [hidden]{display:none} 会被 display:flex 覆盖 → 空框常显）。 */
+[hidden]{display:none !important;}
+html{width:260px;margin:0;}
+/* 子页面（连接/代理/密码）需要横向空间：html 加 .wide 放宽到 420px。菜单页保持 260px。 */
+html.wide{width:420px;}
+body{width:100%;min-height:100vh;margin:0;overflow:hidden;display:flex;padding:14px;background:#f6f7f9;color:#182033;font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;}
 .shell{display:flex;flex:1;min-height:0;flex-direction:column;border:1px solid rgba(18,24,38,.08);border-radius:14px;background:#fff;box-shadow:0 10px 28px rgba(18,24,38,.10);overflow:hidden;}
 .header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 14px 12px;border-bottom:1px solid rgba(18,24,38,.07);}
-.title{display:flex;align-items:center;gap:9px;min-width:0;}
-.icon{width:28px;height:28px;border-radius:9px;display:grid;place-items:center;background:#10231b;color:#7cf29c;font-weight:700;}
 h1{margin:0;font-size:14px;line-height:1.2;font-weight:650;}
-.subtitle{margin-top:2px;color:#6b7280;font-size:12px;}
 button{height:30px;border:0;border-radius:8px;padding:0 12px;background:#182033;color:#fff;font:600 12px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;cursor:pointer;transition:background .15s ease,transform .15s ease,box-shadow .15s ease;}
 button:hover{background:#263047;box-shadow:0 6px 14px rgba(18,24,38,.16)}
 button:active{transform:translateY(1px);box-shadow:none}
-.status{display:flex;align-items:center;gap:10px;padding:9px 14px;color:#5f6b7a;font-size:12px;background:#fbfcfd;}
-.dot{width:7px;height:7px;border-radius:50%}
+/* 返回按钮：与 header 标题同排的轻量文字按钮 */
+.back{height:26px;padding:0 8px 0 6px;background:transparent;color:#5f6b7a;font-weight:600;font-size:13px;border-radius:7px;flex:0 0 auto;}
+.back:hover{background:#eef1f5;color:#182033;box-shadow:none;}
+.status{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;color:#5f6b7a;font-size:12px;background:#fbfcfd;}.dot{width:7px;height:7px;border-radius:50%}
 .dot[data-state="connected"]{background:#18a058;box-shadow:0 0 0 3px rgba(24,160,88,.12)}
 .dot[data-state="authenticating"]{background:#d99a18;box-shadow:0 0 0 3px rgba(217,154,24,.14)}
 .dot[data-state="auth_error"],.dot[data-state="disabled"]{background:#d14b4b;box-shadow:0 0 0 3px rgba(209,75,75,.12)}
 .dot[data-state="unconfigured"],.dot[data-state="disconnected"]{background:#9aa3af;box-shadow:0 0 0 3px rgba(154,163,175,.14)}
-.status-left{display:flex;align-items:center;gap:8px;min-width:0;}
-.config{display:grid;grid-template-columns:1fr;gap:8px;padding:12px 14px;border-bottom:1px solid rgba(18,24,38,.07);background:#fbfcfd;}
+.status-left{display:flex;flex-direction:column;align-items:flex-start;gap:2px;min-width:0;flex:1;}
+.status-left .row1{display:flex;align-items:center;gap:7px;min-width:0;max-width:100%;}
+/* 服务端浏览器名：独占一行完整显示（超长自动换行，不截断）；下方一行是原状态。 */
+.client-name{color:#182033;font-weight:650;font-size:12px;line-height:1.25;overflow-wrap:anywhere;}
+.status-actions{display:flex;align-items:center;gap:4px;flex:0 0 auto;}
+.config{display:grid;grid-template-columns:1fr;gap:8px;padding:12px 14px;background:#fff;margin:12px 14px 0;border:1px solid rgba(18,24,38,.08);border-radius:10px;}
 .config label{display:block;color:#5f6b7a;font-size:11px;margin-bottom:3px;}
 .config input{width:100%;height:28px;border:1px solid rgba(18,24,38,.14);border-radius:7px;padding:0 8px;font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;}
 .config .full{grid-column:1 / -1;}
@@ -35,33 +43,466 @@ button:active{transform:translateY(1px);box-shadow:none}
 .config .switch input:checked + .slider{background:#168456;}
 .config .switch input:checked + .slider:before{transform:translateX(16px);}
 .preview{grid-column:1 / -1;color:#6b7280;font:12px ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;word-break:break-all;}
+/* 顶部三 tab：连接设置 / 出网代理 / 密码管理 */
+/* 菜单式导航：点扩展图标先见菜单，菜单项进入对应子页面（SwitchyOmega 交互）。
+   header 的返回按钮只在子页面显示；网络切换直接做在菜单上（弹出即切）。 */
+.views{flex:1;min-height:0;overflow-y:auto;background:#fff;}
+.view{display:none;padding-bottom:12px;}
+.view.on{display:block;}
+/* 菜单：ZeroOmega 结构。Profile 区 = 图标+名称（左对齐，名字可见）；
+   底部功能入口 = icon-only（居中，不显示文字，hover title 出名字）。 */
+.om-nav{margin:6px 8px;}
+.om-nav-item{display:flex;align-items:center;gap:9px;padding:8px 10px;border-radius:8px;cursor:pointer;font-size:13px;color:#182033;}
+.om-nav-item:hover{background:#eef1f5;}
+.om-nav-item.on{background:#e6f4ff;color:#168456;font-weight:650;box-shadow:inset 0 0 0 1px rgba(22,132,86,.35);}
+.om-nav-item .ic{font-size:17px;line-height:1;flex:0 0 auto;}
+.om-nav-item .om-name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+/* 功能入口：状态栏右侧 icon-only 按钮（不显示文字，hover title 出名字） */
+.om-divider{height:1px;background:rgba(18,24,38,.08);margin:4px 6px;}
+button.ghost{height:22px;padding:0 8px;font-size:11px;font-weight:600;background:#eef1f5;color:#182033;box-shadow:none;border:0;}
+button.ghost:hover{background:#e2e7ee;box-shadow:none;}
+button.ghost.icon-only{width:26px;padding:0;font-size:14px;line-height:1;}
+/* 添加条件入口（模式列表下方，ZeroOmega「addCondition」同位）+ 异常数徽标 */
+.om-add-condition{display:flex;align-items:center;gap:9px;padding:8px 10px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:650;color:#168456;}
+.om-add-condition:hover{background:rgba(22,132,86,.08);}
+.om-add-condition .ic{font-size:15px;line-height:1;flex:0 0 auto;}
+.om-add-condition .om-name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.om-add-condition .badge{flex:0 0 auto;min-width:17px;height:17px;padding:0 5px;border-radius:9px;background:#f59e0b;color:#fff;font:650 11px/17px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;text-align:center;}
+.om-add-condition.off{color:#9aa3af;font-weight:500;}
+/* 扩展自升级：menu 顶部更新卡片（有新版本才显示） */
+.ext-upd{margin:6px 8px 0;padding:9px 10px;border:1px solid rgba(217,154,18,.35);border-radius:10px;background:rgba(245,158,11,.07);display:flex;flex-direction:column;gap:7px;}
+.ext-upd .row1{display:flex;align-items:center;gap:8px;font-size:12px;color:#182033;}
+.ext-upd .cap{font-weight:650;}
+.ext-upd .ver{font:600 11px ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;color:#b45309;}
+.ext-upd .ver.cur{color:#6b7280;}
+.ext-upd button{height:26px;padding:0 12px;font-size:11px;background:#b45309;}
+.ext-upd button:hover{background:#92400e;}
+.ext-upd button:disabled{opacity:.5;cursor:not-allowed;box-shadow:none;}
+.ext-upd .st{font-size:11px;color:#6b7280;line-height:1.5;word-break:break-word;}
+.ext-upd .st.err{color:#b3261e;}
+.ext-upd .st.ok{color:#168456;}
+
+/* 添加条件：当前网站网络不通的 URL → 勾选 → 写入自动切换模式（ZeroOmega request-info 同款） */
+.cond{background:#fff;margin:12px 14px 0;border:1px solid rgba(18,24,38,.08);border-radius:10px;overflow:hidden;}
+.cond-head{padding:11px 12px 9px;border-bottom:1px solid rgba(18,24,38,.06);}
+.cond-site{font-weight:650;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.cond-sub{color:#6b7280;font-size:11px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.cond-toolbar{display:flex;align-items:center;gap:8px;padding:8px 12px;}
+.cond-toolbar .cnt{flex:1;font-size:11px;color:#6b7280;}
+.cond-toolbar button{height:24px;padding:0 9px;font-size:11px;background:#eef1f5;color:#182033;box-shadow:none;border-radius:6px;}
+.cond-list{padding:0 12px 8px;display:flex;flex-direction:column;gap:6px;max-height:300px;overflow-y:auto;}
+.cond-item{display:flex;align-items:center;gap:9px;padding:8px 10px;border:1px solid rgba(18,24,38,.08);border-radius:9px;cursor:pointer;transition:border-color .12s ease,background .12s ease;}
+.cond-item:hover{border-color:rgba(18,24,38,.18);}
+.cond-item.on{border-color:rgba(245,158,11,.4);background:rgba(245,158,11,.05);}
+.cond-item input{flex:0 0 auto;width:15px;height:15px;margin:0;accent-color:#168456;}
+.cond-item .meta{flex:1;min-width:0;}
+.cond-item .u{font:600 12px ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.cond-item .d{font-size:11px;color:#6b7280;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.cond-item .badge{flex:0 0 auto;font-size:11px;font-weight:650;padding:2px 7px;border-radius:20px;background:#fef3c7;color:#b45309;}
+.cond-item .badge.ok{background:#e0f2fe;color:#0369a1;}
+.cond-item .badge.cur{background:#e6f4ea;color:#168456;}
+.cond-empty{color:#6b7280;font-size:12px;padding:22px 14px;text-align:center;line-height:1.7;}
+.cond-empty .big{font-size:20px;margin-bottom:6px;}
+.cond-empty .link{background:none;border:none;padding:0;margin-top:4px;color:#168456;font-weight:600;font-size:12px;cursor:pointer;box-shadow:none;text-decoration:underline;height:auto;}
+.cond-fields{padding:2px 12px 0;}
+.cond-fields .pf{margin-bottom:8px;}
+.cond-foot{display:flex;align-items:center;gap:8px;padding:11px 12px;border-top:1px solid rgba(18,24,38,.06);}
+.cond-foot .st{flex:1;min-width:0;font-size:11px;color:#6b7280;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.cond-foot button{height:30px;font-size:12px;flex:0 0 auto;}
+.cond-foot button.primary{background:#168456;color:#fff;}
+.cond-foot button.primary:hover{background:#14754c;}
+.cond-foot button:disabled{opacity:.45;cursor:not-allowed;box-shadow:none;}
+/* 密码管理 */
+.pwd{background:#fff;margin:12px 14px 0;border:1px solid rgba(18,24,38,.08);border-radius:10px;overflow:hidden;}
+.pwd-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:11px 12px 7px;}
+.pwd-head .cap{font-weight:650;font-size:12px;color:#182033;}
+.pwd-tabs{display:flex;gap:6px;padding:0 12px 7px;}
+.pwd-tabs button{height:26px;background:#eef1f5;color:#5f6b7a;}
+.pwd-tabs button.on{background:#182033;color:#fff;}
+.pwd-search{display:block;width:calc(100% - 24px);margin:0 12px 8px;height:28px;border:1px solid rgba(18,24,38,.14);border-radius:7px;padding:0 8px;font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;}
+.pwd-list{padding:0 12px 10px;display:flex;flex-direction:column;gap:6px;}
+.pwd-row{display:flex;align-items:flex-start;gap:8px;padding:8px 10px;border:1px solid rgba(18,24,38,.08);border-radius:9px;background:#fff;}
+.pwd-row .meta{flex:1;min-width:0;}
+.pwd-row .u{font-weight:600;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.pwd-row .d{font-size:11px;color:#6b7280;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.pwd-row .acts{display:flex;gap:5px;flex:0 0 auto;}
+.pwd-row button{height:24px;padding:0 8px;font-size:11px;background:#eef1f5;color:#182033;box-shadow:none;}
+.pwd-row button.danger{background:#fdecec;color:#b3261e;}
+.pwd-reveal{grid-column:1 / -1;font:12px ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;word-break:break-all;background:#f2f5f8;border-radius:6px;padding:5px 7px;margin-top:5px;}
+.pwd-gen{display:flex;align-items:center;gap:7px;padding:0 12px 10px;}
+.pwd-gen code{flex:1;min-height:26px;font:12px ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;word-break:break-all;background:#f2f5f8;border-radius:6px;padding:5px 7px;box-sizing:border-box;}
+.pwd-gen button{height:26px;padding:0 9px;font-size:11px;}
+/* 本次生成（页面上刚生成的随机密码，没复制也能回看） */
+.pwd-lastgen{display:flex;align-items:center;gap:7px;margin:0 12px 9px;padding:7px 9px;border:1px solid rgba(24,160,88,.28);border-radius:9px;background:rgba(24,160,88,.06);}
+.pwd-lastgen .lbl{flex:0 0 auto;font-size:11px;font-weight:650;color:#168456;}
+.pwd-lastgen code{flex:1;min-width:0;font:12px ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;word-break:break-all;color:#182033;}
+.pwd-lastgen button{height:24px;padding:0 8px;font-size:11px;background:#eef1f5;color:#182033;box-shadow:none;}
+.pwd-empty{color:#6b7280;font-size:12px;padding:4px 2px;}
+.pwd-hint{color:#9aa3af;font-size:11px;padding:0 12px 10px;line-height:1.4;}
+.pwd-manual-toggle{display:block;width:calc(100% - 24px);margin:0 12px 8px;height:28px;border:1px dashed rgba(18,24,38,.2);border-radius:7px;background:#fff;color:#182033;font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;cursor:pointer;}
+.pwd-manual-toggle:hover{border-color:#b45309;color:#b45309;}
+.pwd-manual{padding:0 12px 8px;display:flex;flex-direction:column;gap:6px;}
+.pwd-manual .pwd-search{margin:0;width:100%;}
+.pwd-manual-act{display:flex;align-items:center;justify-content:flex-end;gap:8px;}
+.pwd-manual-status{color:#6b7280;font-size:11px;margin-right:auto;}
+.pwd-manual-save{height:26px;padding:0 12px;border:1px solid #b45309;border-radius:7px;background:#b45309;color:#fff;font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;cursor:pointer;}
+.pwd-manual-save:disabled{opacity:.5;cursor:not-allowed;}
+/* 代理（出网路径）：常显当前生效态，切换即应用 */
+.proxy{background:#fff;margin:12px 14px 0;border:1px solid rgba(18,24,38,.08);border-radius:10px;overflow:hidden;}
+.proxy-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:11px 12px 7px;}
+.proxy-head .cap{font-weight:650;font-size:13px;color:#182033;}
+.proxy-head button{height:26px;padding:0 10px;font-size:12px;background:#eef1f5;color:#182033;box-shadow:none;border-radius:6px;}
+.proxy-state{display:flex;align-items:center;gap:7px;margin:0 12px 8px;padding:8px 10px;border-radius:9px;font-size:12px;border:1px solid rgba(18,24,38,.08);background:#fff;}
+.proxy-state.on{border-color:rgba(24,160,88,.3);background:rgba(24,160,88,.06);}
+.proxy-state .who{color:#6b7280;font-size:11px;}
+.proxy-list{padding:0 12px 8px;display:flex;flex-direction:column;gap:7px;}
+.proxy-row{display:flex;align-items:center;gap:8px;padding:9px 11px;border:1px solid rgba(18,24,38,.08);border-radius:9px;background:#fff;transition:border-color .15s ease,box-shadow .15s ease;}
+.proxy-row:hover{border-color:rgba(18,24,38,.16);box-shadow:0 1px 3px rgba(0,0,0,.04);}
+.proxy-row .meta{flex:1;min-width:0;}
+.proxy-row .u{font-weight:600;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.proxy-row .d{font-size:11px;color:#6b7280;}
+.proxy-row.active{border-color:rgba(24,160,88,.4);}
+.proxy-row button{height:26px;padding:0 9px;font-size:11px;background:#eef1f5;color:#182033;box-shadow:none;border-radius:6px;}
+.proxy-row button:hover{background:#e3e8ee;}
+.proxy-empty{color:#6b7280;font-size:12px;padding:4px 2px;}
+.proxy-hint{color:#9aa3af;font-size:11px;padding:0 12px 10px;line-height:1.4;}
+
+/* 代理编辑器：独立模态弹框（新增/编辑 Profile，含 auto 规则编辑） */
+.proxy-modal{position:fixed;inset:0;z-index:1000;display:flex;align-items:flex-end;justify-content:center;background:rgba(15,23,42,.38);backdrop-filter:blur(2px);}
+.proxy-modal[hidden]{display:none;}
+.proxy-sheet{width:100%;max-height:88vh;display:flex;flex-direction:column;background:#fff;border-radius:16px 16px 0 0;box-shadow:0 -8px 32px rgba(15,23,42,.18);animation:proxySheetIn .2s cubic-bezier(.16,1,.3,1);}
+@keyframes proxySheetIn{from{transform:translateY(24px);opacity:.4}to{transform:translateY(0);opacity:1}}
+.proxy-sheet-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 16px 10px;border-bottom:1px solid rgba(18,24,38,.07);}
+.proxy-sheet-head .t{font-weight:650;font-size:14px;color:#182033;}
+.proxy-sheet-head .x{width:28px;height:28px;padding:0;border-radius:50%;background:#f0f2f5;color:#5f6b7a;font-size:16px;line-height:1;box-shadow:none;}
+.proxy-sheet-body{flex:1;overflow-y:auto;padding:14px 16px 4px;}
+.proxy-sheet-foot{display:flex;gap:8px;padding:12px 16px calc(12px + env(safe-area-inset-bottom));border-top:1px solid rgba(18,24,38,.07);background:#fff;}
+.proxy-sheet-foot button{flex:1;height:34px;font-size:13px;font-weight:500;border-radius:8px;}
+.proxy-sheet-foot button.primary{background:#168456;color:#fff;}
+.proxy-sheet-foot button.primary:hover{background:#14754c;}
+.proxy-sheet-foot button.danger{background:#fdecec;color:#b3261e;flex:0 0 auto;padding:0 16px;}
+
+.pf{margin-bottom:12px;}
+.pf>label{display:block;color:#5f6b7a;font-size:11px;font-weight:600;margin-bottom:5px;letter-spacing:.02em;text-transform:uppercase;}
+.pf input,.pf select,.pf textarea{width:100%;height:32px;border:1px solid rgba(18,24,38,.15);border-radius:8px;padding:0 10px;font:13px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;background:#fff;box-sizing:border-box;transition:border-color .15s ease,box-shadow .15s ease;}
+.pf input:focus,.pf select:focus,.pf textarea:focus{border-color:#168456;outline:none;box-shadow:0 0 0 3px rgba(22,132,86,.12);}
+.pf textarea{height:64px;padding:8px 10px;resize:vertical;line-height:1.45;}
+.pf .help{color:#9aa3af;font-size:11px;line-height:1.4;margin-top:4px;}
+.pf-2{display:grid;grid-template-columns:1fr 1fr;gap:10px;}
+.pf-3{display:grid;grid-template-columns:1fr 100px;gap:10px;}
+.pf-hint{color:#9aa3af;font-size:11px;line-height:1.4;margin-top:-6px;margin-bottom:12px;}
+
+/* 类型选择：分段控件，替代老式 select */
+.type-seg{display:flex;flex-wrap:wrap;gap:6px;}
+.type-seg button{flex:1 1 auto;min-width:64px;height:30px;font-size:12px;border-radius:8px;background:#f0f2f5;color:#5f6b7a;box-shadow:none;border:1px solid transparent;transition:all .12s ease;}
+.type-seg button:hover{background:#e6eaf0;}
+.type-seg button.on{background:#182033;color:#fff;border-color:#182033;}
+
+/* auto 规则编辑器 */
+.rule-list{display:flex;flex-direction:column;gap:6px;margin-bottom:8px;}
+.rule-card{border:1px solid rgba(18,24,38,.1);border-radius:9px;padding:8px;background:#fafbfc;}
+.rule-card .rc-top{display:flex;gap:6px;align-items:center;margin-bottom:6px;}
+.rule-card .rc-top .idx{font:11px ui-monospace,monospace;color:#9aa3af;min-width:16px;}
+.rule-card .rc-top select{flex:0 0 92px;height:28px;font-size:12px;}
+.rule-card .rc-top input{flex:1;height:28px;font-size:12px;border:1px solid rgba(18,24,38,.15);border-radius:7px;padding:0 8px;box-sizing:border-box;}
+.rule-card .rc-top input:focus{border-color:#168456;outline:none;box-shadow:0 0 0 3px rgba(22,132,86,.12);}
+.rule-card .rc-bot{display:flex;gap:6px;align-items:center;}
+.rule-card .rc-bot select{flex:1;height:28px;font-size:12px;}
+.rule-card .rc-del{flex:0 0 28px;height:28px;padding:0;background:#fef2f2;color:#b3261e;box-shadow:none;border-radius:7px;font-size:14px;line-height:1;}
+.rule-card .rc-del:hover{background:#fde8e8;}
+.rule-add{width:100%;height:32px;border:1px dashed rgba(18,24,38,.22);border-radius:8px;background:#fff;color:#5f6b7a;font-size:12px;box-shadow:none;}
+.rule-add:hover{border-color:#168456;color:#168456;background:rgba(22,132,86,.03);}
+.rule-empty{color:#9aa3af;font-size:12px;text-align:center;padding:10px;}
+
+/* 导入向导（复用模态） */
+.imp-item{display:flex;align-items:center;gap:10px;padding:9px 10px;border:1px solid rgba(18,24,38,.08);border-radius:9px;background:#fff;cursor:pointer;transition:border-color .12s ease,background .12s ease;}
+.imp-item:hover{border-color:rgba(18,24,38,.18);}
+.imp-item.on{border-color:rgba(22,132,86,.35);background:rgba(22,132,86,.04);}
+.imp-item input{flex:0 0 auto;width:16px;height:16px;margin:0;accent-color:#168456;}
+.imp-item .meta{flex:1;min-width:0;}
+.imp-item .u{font-weight:600;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.imp-item .d{font-size:11px;color:#6b7280;}
+.imp-badge{flex:0 0 auto;font-size:10px;font-weight:600;padding:2px 7px;border-radius:20px;background:#eef1f5;color:#5f6b7a;text-transform:uppercase;letter-spacing:.03em;}
+.imp-badge.fixed{background:#e0f2fe;color:#0369a1;}
+.imp-badge.auto{background:#ede9fe;color:#6d28d9;}
+.imp-badge.pac{background:#fef3c7;color:#b45309;}
+.imp-badge.direct{background:#f0fdf4;color:#15803d;}
+.imp-badge.system{background:#f1f5f9;color:#475569;}
+.imp-src{display:flex;align-items:center;gap:10px;padding:12px;border:1px solid rgba(18,24,38,.1);border-radius:10px;background:#fff;cursor:pointer;margin-bottom:8px;transition:border-color .12s ease,box-shadow .12s ease;}
+.imp-src:hover{border-color:rgba(18,24,38,.2);box-shadow:0 1px 4px rgba(0,0,0,.05);}
+.imp-src .ic{flex:0 0 auto;width:34px;height:34px;border-radius:9px;background:#f0f2f5;display:flex;align-items:center;justify-content:center;font-size:16px;}
+.imp-src .meta{flex:1;min-width:0;}
+.imp-src .u{font-weight:600;font-size:12px;}
+.imp-src .d{font-size:11px;color:#6b7280;}
+
+/* 未捕获错误横幅（顶部红色，弹窗内即可见，不用去 chrome://extensions 翻） */
+.tmwd-error-banner{position:fixed;top:0;left:0;right:0;z-index:2000;display:none;align-items:flex-start;gap:8px;padding:10px 12px;background:#b3261e;color:#fff;font-size:12px;line-height:1.45;box-shadow:0 2px 10px rgba(0,0,0,.25);}
+.tmwd-error-msg{flex:1;min-width:0;white-space:pre-wrap;word-break:break-word;}
+.tmwd-error-close{flex:0 0 auto;width:22px;height:22px;padding:0;border:none;border-radius:50%;background:rgba(255,255,255,.22);color:#fff;font-size:14px;line-height:1;cursor:pointer;}
+.tmwd-error-close:hover{background:rgba(255,255,255,.34);}
+
+/* 轻提示 toast */.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(8px);z-index:1100;background:#182033;color:#fff;font-size:12px;line-height:1.4;padding:9px 14px;border-radius:9px;box-shadow:0 6px 20px rgba(15,23,42,.28);opacity:0;transition:opacity .18s ease,transform .18s ease;pointer-events:none;max-width:80%;text-align:center;}
+.toast.on{opacity:1;transform:translateX(-50%) translateY(0);}
+/* 身份验证器（TOTP） */
+.totp{background:#fff;margin:12px 14px 0;border:1px solid rgba(18,24,38,.08);border-radius:10px;overflow:hidden;}
+.totp-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:11px 12px 7px;}
+.totp-head .cap{font-weight:650;font-size:12px;color:#182033;}
+.totp-tabs{display:flex;gap:6px;padding:0 12px 7px;}
+.totp-tabs button{height:26px;background:#eef1f5;color:#5f6b7a;}
+.totp-tabs button.on{background:#182033;color:#fff;}
+.totp-search{display:block;width:calc(100% - 24px);margin:0 12px 8px;height:28px;border:1px solid rgba(18,24,38,.14);border-radius:7px;padding:0 8px;font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;}
+.totp-list{padding:0 12px 10px;display:flex;flex-direction:column;gap:6px;}
+.totp-row{display:flex;align-items:center;gap:9px;padding:8px 10px;border:1px solid rgba(18,24,38,.08);border-radius:9px;background:#fff;}
+.totp-row .meta{flex:1;min-width:0;}
+.totp-row .u{font-weight:600;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.totp-row .d{font-size:11px;color:#6b7280;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.totp-row .n{font-size:11px;color:#9aa3af;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.totp-row .code{flex:0 0 auto;font:16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-weight:700;letter-spacing:1.5px;color:#182033;}
+.totp-row .code.totp-code-bad{color:#b3261e;font-size:13px;letter-spacing:0;cursor:help;}
+.totp-row .ring{flex:0 0 auto;width:22px;height:22px;border-radius:50%;border:2px solid #cfd6df;display:flex;align-items:center;justify-content:center;font-size:9px;color:#6b7280;}
+.totp-row .ring.warn{border-color:#e8a33d;color:#b8791e;}
+.totp-row .ring.low{border-color:#d9534f;color:#b3261e;}
+.totp-row .acts{display:flex;gap:5px;flex:0 0 auto;}
+.totp-row button{height:24px;padding:0 8px;font-size:11px;background:#eef1f5;color:#182033;box-shadow:none;}
+.totp-row button.danger{background:#fdecec;color:#b3261e;}
+.totp-form{padding:0 12px 10px;display:flex;flex-direction:column;gap:6px;}
+.totp-head-acts{display:flex;gap:5px;flex:0 0 auto;}
+.totp-head-acts button{height:26px;padding:0 9px;font-size:11px;background:#eef1f5;color:#182033;box-shadow:none;}
+.totp-io-row{display:flex;gap:6px;}
+.totp-io-row button{height:28px;flex:1;font-size:12px;}
+.totp-area{width:100%;min-height:96px;resize:vertical;border:1px solid rgba(18,24,38,.14);border-radius:7px;padding:6px 8px;font:11px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;box-sizing:border-box;}
+.totp-input{height:28px;border:1px solid rgba(18,24,38,.14);border-radius:7px;padding:0 8px;font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;box-sizing:border-box;width:100%;}
+.totp-form-acts{display:flex;gap:6px;margin-top:2px;}
+.totp-form-acts button{height:28px;flex:1;font-size:12px;}
+.totp-qr-btns{display:flex;gap:6px;}
+.totp-qr-btns button{height:28px;flex:1;font-size:11px;}
+.totp-primary{background:#182033;color:#fff;}
+.totp-secondary{background:#eef1f5;color:#182033;}
+.totp-qr-status{font-size:11px;line-height:1.4;padding:5px 7px;border-radius:6px;}
+.totp-qr-status.ok{background:rgba(24,160,88,.08);color:#168456;}
+.totp-qr-status.err{background:#fdecec;color:#b3261e;}
+.totp-empty{color:#6b7280;font-size:12px;padding:4px 2px;}
+.totp-hint{color:#9aa3af;font-size:11px;padding:0 12px 10px;line-height:1.4;}
 </style>
 </head>
 <body>
 <div class="shell">
-  <div class="header">
-    <div class="title">
-      <div class="icon">A</div>
-      <div>
-        <h1>Ai Lubricant 浏览器助手</h1>
-        <div class="subtitle">连接设置</div>
+  <div class="header" id="header" hidden>
+    <button id="btnBack" class="back">‹ 返回</button>
+    <h1 id="headerTitle"></h1>
+  </div>
+  <div class="status">
+    <div class="status-left">
+      <div id="clientName" class="client-name" hidden></div>
+      <div class="row1"><span class="dot"></span><span id="state">Ready</span></div>
+    </div>
+    <div class="status-actions">
+      <button class="ghost icon-only" data-view="proxy" title="配置代理">🔧</button>
+      <button class="ghost icon-only" data-view="pwd" title="密码列表">🔑</button>
+      <button class="ghost icon-only" data-view="totp" title="身份验证器">🛡</button>
+      <button id="connDetailBtn" class="ghost icon-only" title="查看连接详情">ℹ</button>
+    </div>
+  </div>
+  <div class="views">
+
+  <!-- 菜单：网络切换区 = 图标 + 名称（ZeroOmega 结构）。 -->
+  <div class="view on" id="view-menu">
+    <!-- 扩展自升级：有新版本才显示；升级期间提示勿关弹窗 -->
+    <div id="extUpdCard" class="ext-upd" hidden>
+      <div class="row1">
+        <span class="cap">扩展更新</span>
+        <span class="ver cur" id="extUpdCur"></span>
+        <span>→</span>
+        <span class="ver" id="extUpdLatest"></span>
+      </div>
+      <button id="extUpdBtn">升级</button>
+      <div class="st" id="extUpdStatus"></div>
+    </div>
+    <div class="om-nav">
+      <div class="om-nav-item" data-builtin="__direct" title="直接连接"><span class="ic">⊘</span><span class="om-name">直接连接</span></div>
+      <div class="om-nav-item" data-builtin="__system" title="系统代理"><span class="ic">🖥</span><span class="om-name">系统代理</span></div>
+      <div class="om-divider"></div>
+      <div id="quickSwitch" class="om-group"></div>
+      <div class="om-divider"></div>
+      <!-- 添加条件：ZeroOmega popup 同位（模式列表下方）。点开列出当前网站网络不通的 URL。 -->
+      <div id="proxyAddCondition" class="om-add-condition" role="button" tabindex="0" title="把当前网站访问不通的 URL 添加为代理条件">
+        <span class="ic">＋</span><span class="om-name">添加条件</span><span class="badge" id="proxyCondBadge" hidden></span>
       </div>
     </div>
   </div>
-  <div class="config">
-    <div class="switch-row full">
-      <label>启用连接</label>
-      <label class="switch"><input type="checkbox" id="bridgeEnabled"><span class="slider"></span></label>
+
+  <div class="view" id="view-conn">
+    <div class="config">
+      <div class="switch-row full">
+        <label>启用连接</label>
+        <label class="switch"><input type="checkbox" id="bridgeEnabled"><span class="slider"></span></label>
+      </div>
+      <div class="full"><label>服务地址（WebSocket）</label><input id="bridgeUrl" placeholder="ws://127.0.0.1:8001/mcp/cdp-bridge/session"></div>
+      <div class="full"><label>客户端 Token（在管理端创建或轮换客户端后一次性显示）</label><input id="clientToken" placeholder="粘贴客户端 Token" style="width:100%"></div>
+      <div id="wsPreview" class="preview">ws://127.0.0.1:8001/mcp/cdp-bridge/session</div>
+      <button id="saveBridge" class="full">保存连接配置</button>
     </div>
-    <div class="full"><label>服务地址（WebSocket）</label><input id="bridgeUrl" placeholder="ws://127.0.0.1:8001/mcp/cdp-bridge/session"></div>
-    <div class="full"><label>客户端 Token（在管理端创建或轮换客户端后一次性显示）</label><input id="clientToken" placeholder="粘贴客户端 Token" style="width:100%"></div>
-    <div id="wsPreview" class="preview">ws://127.0.0.1:8001/mcp/cdp-bridge/session</div>
-    <button id="saveBridge" class="full">保存连接配置</button>
   </div>
-  <div class="status">
-    <div class="status-left"><span class="dot"></span><span id="state">Ready</span></div>
+
+  <div class="view" id="view-proxy">
+    <div class="proxy">
+      <div class="proxy-head">
+        <span class="cap">出网代理</span>
+        <span style="display:flex;gap:6px">
+          <button id="proxyImportBtn">导入</button>
+          <button id="proxyNewBtn">新增</button>
+          <button id="proxyRestore">还原直连</button>
+        </span>
+      </div>
+      <input type="file" id="proxyImportFile" accept=".bak,.json,application/json" hidden>
+      <div id="proxyState" class="proxy-state"><span id="proxyStateText">未启用</span><span class="who" id="proxyStateWho"></span></div>
+      <div id="proxyList" class="proxy-list"></div>
+      <div id="proxyHint" class="proxy-hint">切换后本浏览器全部请求走所选代理。管理端下发的代理（租约）到期会自动还原；你手动切换的优先级最高。</div>
+    </div>
+  </div>
+
+  <div class="view" id="view-proxy-condition">
+    <div class="cond">
+      <div class="cond-head">
+        <div class="cond-site" id="condSite">当前网站</div>
+        <div class="cond-sub" id="condSub">正在读取网络请求…</div>
+      </div>
+      <div class="cond-toolbar">
+        <span class="cnt" id="condCount"></span>
+        <button id="condSelectAll">全选</button>
+        <button id="condRefresh">刷新</button>
+      </div>
+      <div class="cond-list" id="condList"></div>
+      <div class="cond-fields">
+        <div class="pf">
+          <label>添加到自动切换模式</label>
+          <select id="condProfile"></select>
+          <div class="help" id="condProfileHelp"></div>
+        </div>
+        <div class="pf">
+          <label>命中后使用</label>
+          <select id="condTarget"></select>
+          <div class="help">勾选的域名将被写成「域名通配」条件并排在最前；只有固定代理和直连能作为目标（其它类型在 PAC 里无法表达）。</div>
+        </div>
+      </div>
+      <div class="cond-foot">
+        <span class="st" id="condStatus"></span>
+        <button id="condCancel">取消</button>
+        <button id="condConfirm" class="primary" disabled>添加条件</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="view" id="view-pwd">
+    <div class="pwd">
+      <div class="pwd-head">
+        <span class="cap">密码管理</span>
+        <button id="pwdGenToggle">生成随机密码</button>
+      </div>
+      <div class="pwd-tabs">
+        <button id="pwdTabSite" data-tab="site" class="on">本站</button>
+        <button id="pwdTabAll" data-tab="all">全部</button>
+      </div>
+      <div id="pwdGenBox" class="pwd-gen" hidden>
+        <code id="pwdGenValue"></code>
+        <button id="pwdGenAgain">重新生成</button>
+        <button id="pwdGenCopy">复制</button>
+      </div>
+      <div id="pwdLastGen" class="pwd-lastgen" hidden>
+        <span class="lbl">本次生成</span>
+        <code id="pwdLastGenValue"></code>
+        <button id="pwdLastGenCopy">复制</button>
+      </div>
+      <input id="pwdSearch" class="pwd-search" placeholder="搜索站点 / 账号">
+      <button id="pwdManualToggle" class="pwd-manual-toggle">＋ 手动新增密码</button>
+      <div id="pwdManualBox" class="pwd-manual" hidden>
+        <input id="pwdManualDomain" class="pwd-search" placeholder="站点域名（默认当前页）">
+        <input id="pwdManualUser" class="pwd-search" placeholder="用户名 / 账号名">
+        <input id="pwdManualPass" class="pwd-search" type="password" placeholder="密码">
+        <div class="pwd-manual-act">
+          <span id="pwdManualStatus" class="pwd-manual-status"></span>
+          <button id="pwdManualSave" class="pwd-manual-save">保存</button>
+        </div>
+      </div>
+      <div id="pwdList" class="pwd-list"></div>
+      <div id="pwdHint" class="pwd-hint">密码保存在 灵枢服务端并关联你的账号。若同时出现 Chrome 自带的「保存密码」提示，可在浏览器设置里关闭它。</div>
+    </div>
+  </div>
+
+  <div class="view" id="view-totp">
+    <div class="totp">
+      <div class="totp-head">
+        <span class="cap">身份验证器</span>
+        <div class="totp-head-acts">
+          <button id="totpImportBtn">导入</button>
+          <button id="totpExportBtn">备份</button>
+          <button id="totpAddToggle">添加</button>
+          <input type="file" id="totpImportFile" accept=".txt,text/plain" hidden>
+        </div>
+      </div>
+      <div id="totpImportBox" class="totp-form" hidden>
+        <div class="totp-io-row">
+          <button id="totpImportPick" class="totp-secondary">选择 .txt 文件</button>
+        </div>
+        <textarea id="totpImportText" class="totp-area" placeholder="或直接粘贴：每行一条 otpauth:// 链接（Aegis/andOTP/Bitwarden 导出格式）"></textarea>
+        <div id="totpImportStatus" class="totp-qr-status" hidden></div>
+      </div>
+      <div id="totpExportBox" class="totp-form" hidden>
+        <div class="totp-hint" style="padding:0 0 4px">导出含全部验证器的明文密钥，需再次输入账号密码。管理员也只导出自己的。</div>
+        <input id="totpExportPwd" class="totp-input" type="password" placeholder="你的账号密码">
+        <div class="totp-io-row">
+          <button id="totpExportGo" class="totp-primary">导出备份 (.txt)</button>
+          <button id="totpExportCancel" class="totp-secondary">取消</button>
+        </div>
+        <div id="totpExportStatus" class="totp-qr-status" hidden></div>
+      </div>
+      <div class="totp-tabs">
+        <button id="totpTabSite" data-tab="site" class="on">本站</button>
+        <button id="totpTabAll" data-tab="all">全部</button>
+      </div>
+      <div id="totpAddBox" class="totp-form" hidden>
+        <input id="totpSecretInput" class="totp-input" placeholder="粘贴 otpauth:// 链接 / base32 密钥">
+        <div class="totp-qr-btns">
+          <button id="totpScanQr" class="totp-secondary">框选页面二维码</button>
+          <button id="totpPickQr" class="totp-secondary">选图识别</button>
+          <input type="file" id="totpQrFile" accept="image/*" hidden>
+        </div>
+        <input id="totpIssuerInput" class="totp-input" placeholder="站点 / 服务名（如 GitHub）">
+        <input id="totpAccountInput" class="totp-input" placeholder="账号（如邮箱）">
+        <input id="totpDomainsInput" class="totp-input" placeholder="关联网站域名（逗号分隔，如 github.com,api.github.com）">
+        <input id="totpNoteInput" class="totp-input" placeholder="备注（可选）">
+        <div id="totpQrStatus" class="totp-qr-status" hidden></div>
+        <div class="totp-form-acts">
+          <button id="totpSaveBtn" class="totp-primary">保存</button>
+          <button id="totpCancelBtn" class="totp-secondary">取消</button>
+        </div>
+        <div class="totp-hint">密钥加密存于服务端，本机与扩展均不可见明文；只下发当前验证码。</div>
+      </div>
+      <input id="totpSearch" class="totp-search" placeholder="搜索站点 / 账号 / 备注">
+      <div id="totpList" class="totp-list"></div>
+      <div id="totpHint" class="totp-hint">验证码 30 秒自动翻转；「复制」把当前码复制到剪贴板。登录 2FA 时可用 Agent 让浏览器自动填充。</div>
+    </div>
+  </div>
+
+  </div>
   </div>
 </div>
+
+<!-- 代理 Profile 编辑器 / 导入向导：独立模态（底部抽屉，全高滚动）。 -->
+<div id="proxyModal" class="proxy-modal" hidden>
+  <div class="proxy-sheet">
+    <div class="proxy-sheet-head">
+      <div class="t" id="proxySheetTitle">编辑代理配置</div>
+      <button class="x" id="proxySheetClose" title="关闭">×</button>
+    </div>
+    <div class="proxy-sheet-body" id="proxySheetBody"></div>
+    <div class="proxy-sheet-foot" id="proxySheetFoot"></div>
+  </div>
+</div>
+<div id="proxyToast" class="toast"></div>
+
+<script src="config.js"></script>
+<script src="vendor/jsqr.min.js"></script>
 <script src="popup.js"></script>
 </body>
 </html>

@@ -92,6 +92,12 @@ def set_remote_server(url: str | None) -> None:
     _remote_server = (url or "").strip() or None
 
 
+def get_remote_server() -> str | None:
+    """当前远程 anisette 服务器（None = 本地库）。配合 set_remote_server 做
+    「按签名配置临时切换后恢复」的作用域。"""
+    return _remote_server
+
+
 def _fetch_remote_headers(url: str) -> dict[str, Any]:
     """GET 远程 anisette 服务器，返回完整 anisette 头字典。"""
     import requests

@@ -1,17 +1,21 @@
-"""Remote-only node control client (data service side).
+"""Node control client (data service side).
 
-The data service never hosts the node control plane. Every call here dials the
-separate control process over the existing Connect unary-over-HTTP contract
-(``POST {base}/agentcompose.v2.NodeService/{Method}`` with camelCase JSON, proto
-enum names, ``Connect-Protocol-Version: 1``, and a Bearer token). Control-plane
-address / token / timeout come from ``agent_compose_base_url`` /
-``node_control_token`` / ``agent_compose_timeout``.
+Since D1 the node control plane runs **inside this process** (main's lifespan
+calls ``node_server.wiring.startup(app)``), so the default path is an
+**in-process direct call**: :meth:`NodeClient._rpc` dispatches straight to
+``node_server.unary_api.dispatch_unary`` — no socket, no port, no token, no
+``AGENT_COMPOSE_BASE_URL`` to configure. Same gateway, same event loop.
 
-Method names / args / return shapes are byte-compatible with the retired
-in-process ``LocalNodeClient`` so every data-side caller works unchanged. When
-the base url / token are unset, calls raise :class:`NodeServerUnavailable`
-rather than degrading silently — the data process must never host the control
-plane itself.
+Only when the control plane is NOT hosted here (split-process deployments,
+``node_server_enabled=false``) does it fall back to the Connect unary-over-HTTP
+contract (``POST {base}/agentcompose.v2.NodeService/{Method}`` with camelCase
+JSON, proto enum names, ``Connect-Protocol-Version: 1``, and a Bearer token),
+addressed by ``agent_compose_base_url`` / ``node_control_token``.
+
+Method names / args / return shapes are byte-compatible across both paths, so
+every data-side caller works unchanged. When neither an in-process service nor
+remote config is available, calls raise :class:`NodeServerUnavailable` rather
+than degrading silently.
 """
 from __future__ import annotations
 
@@ -48,7 +52,14 @@ NODE_HOST_EXEC_SLACK = 60.0
 
 
 class NodeClient:
-    """Async facade that dials the control process over Connect unary HTTP."""
+    """Async facade for the node control plane.
+
+    Default path: **in-process** — when the control plane is mounted in this
+    process (the normal D1 topology), calls dispatch straight to
+    ``node_server.unary_api.dispatch_unary`` with no network hop. Falls back to
+    Connect unary HTTP only when ``AGENT_COMPOSE_BASE_URL`` is explicitly set
+    (split-process / remote control plane).
+    """
 
     @property
     def _base_url(self) -> str:
@@ -68,18 +79,36 @@ class NodeClient:
 
         return max(1, settings.agent_compose_timeout)
 
+    def _in_process_service(self):
+        """Return the live in-process NodeService, or None if not mounted here.
+
+        D1 merged the control plane into main; ``node_server.wiring.get_service``
+        holds the singleton built in main's lifespan. When it is present we skip
+        the network entirely. A None here means either the control plane is
+        disabled (``node_server_enabled=false``) or this process is a pure data
+        deployment that dials a remote control plane over HTTP.
+        """
+        try:
+            from node_server.wiring import get_service
+        except Exception:  # noqa: BLE001 - node_server not importable in this context
+            return None
+        return get_service()
+
     @property
     def enabled(self) -> bool:
-        """True when a control base url + token are configured.
+        """True when control is reachable — in-process OR via configured remote.
 
-        Actual reachability of the control process is only checked on a call.
+        The in-process path is the normal D1 topology (no config needed). The
+        remote path requires an explicit ``AGENT_COMPOSE_BASE_URL`` + token; it
+        exists for split-process deployments where the control plane is not
+        mounted in this process.
         """
-        return bool(self._base_url and self._token)
+        return self._in_process_service() is not None or bool(self._base_url and self._token)
 
     def _require_remote(self) -> None:
         if not self._base_url or not self._token:
             raise NodeServerUnavailable(
-                "未配置控制面 agent_compose_base_url/token，无法连接节点控制服务"
+                "节点控制面未启用：本进程未挂载控制面，且未配置 agent_compose_base_url/token"
             )
 
     def _headers(self) -> dict[str, str]:
@@ -92,16 +121,34 @@ class NodeClient:
     async def _rpc(
         self, method: str, msg: dict | None = None, *, timeout: float | None = None
     ) -> dict[str, Any]:
-        """Call the control process using the Connect unary contract.
+        """Call one NodeService unary method.
 
-        Transport failures become ``NodeServerUnavailable`` so existing route
-        guards map them to a bounded 503 and node listings degrade safely.
-        Connect error envelopes preserve their domain code as ``RPCError``.
+        In-process (default): dispatch straight to the live NodeService — no
+        socket, no port, no token. The control plane's own ``asyncio.wait_for``
+        budgets own the timeout for every long op (host_exec / upgrade / install
+        ack windows), so no outer ``timeout`` is needed here.
 
-        ``timeout`` overrides the global ``agent_compose_timeout`` for calls
-        that legitimately run long (node-side installs wait for an ack that
-        only arrives after the node finishes downloading/extracting).
+        Remote fallback (split-process): dial the Connect unary HTTP contract
+        when an explicit ``AGENT_COMPOSE_BASE_URL`` is configured and the
+        in-process service is unavailable. Transport failures become
+        ``NodeServerUnavailable``; Connect error envelopes preserve their domain
+        code as ``RPCError``.
         """
+        # In-process fast path: same process, same loop, no network.
+        service = self._in_process_service()
+        if service is not None:
+            from node_server.service import RPCError as _SvcRPCError
+            from node_server.unary_api import dispatch_unary
+
+            try:
+                return await dispatch_unary(service, method, msg or {})
+            except _SvcRPCError as exc:
+                # node_server.service.RPCError carries the same (code, message)
+                # shape as the data-side RPCError; re-raise as the data-side
+                # type so callers catch one thing.
+                raise RPCError(str(exc.code), str(exc.message)) from exc
+
+        # Remote fallback: explicit config points at a separate control process.
         self._require_remote()
         import aiohttp
 
@@ -194,6 +241,20 @@ class NodeClient:
         resp = await self._rpc("DeleteNode", {"nodeId": node_id, "force": force})
         return {"deleted": bool(resp.get("deleted"))}
 
+    async def reset_node_credential(self, node_id: str) -> dict[str, Any]:
+        """为同一节点轮换 TOTP secret（不重新入驻），并踢掉其在线连接。
+
+        返回 ``{node_id, secret, otpauth_uri, disconnected}``；``secret`` 只在此
+        次响应可见（DB 只存密封副本），调用方必须立即交还给操作者，禁止落日志。
+        """
+        resp = await self._rpc("ResetNodeCredential", {"nodeId": node_id})
+        return {
+            "node_id": resp.get("nodeId") or "",
+            "secret": resp.get("secret") or "",
+            "otpauth_uri": resp.get("otpauthUri") or "",
+            "disconnected": bool(resp.get("disconnected")),
+        }
+
     async def onboard_node(
         self,
         role: str = "execution",
@@ -240,14 +301,19 @@ class NodeClient:
         resp = await self._rpc("MoveNode", {"nodeId": node_id, "managerNodeId": manager_node_id})
         return normalize_node_info(resp.get("node") or {})
 
-    async def manage_editor(self, node_id: str, editor: str, action: str) -> dict[str, Any]:
-        # 节点跑官方安装/升级命令（npm i -g …）可能数分钟；控制面 ack 窗口 600s，
-        # 数据面调用必须覆盖这个窗口，否则 30s 全局超时会先掐断 → 503「不可用」假象。
-        return await self._rpc(
-            "ManageEditor",
-            {"nodeId": node_id, "editor": editor, "action": action},
-            timeout=NODE_LONG_RPC_TIMEOUT,
-        )
+    async def rename_node(self, node_id: str, name: str) -> dict[str, Any]:
+        resp = await self._rpc("RenameNode", {"nodeId": node_id, "name": name})
+        return normalize_node_info(resp.get("node") or {})
+
+    async def manage_editor(self, node_id: str, editor: str, action: str, registry: str = "") -> dict[str, Any]:
+        # 节点跑官方安装/升级/卸载命令（npm i -g / npm rm -g …）可能数分钟；控制面
+        # ack 窗口 600s，数据面调用必须覆盖这个窗口，否则 30s 全局超时会先掐断 →
+        # 503「不可用」假象。registry 非空时下发给节点（npm --registry）：MIRROR_MODE=cn
+        # 时由 nodes_service 从 mirror_settings 取 npmmirror 带进来，海外为空不注入。
+        msg: dict[str, Any] = {"nodeId": node_id, "editor": editor, "action": action}
+        if registry:
+            msg["registry"] = registry
+        return await self._rpc("ManageEditor", msg, timeout=NODE_LONG_RPC_TIMEOUT)
 
     async def refresh_node_labels(self, node_id: str) -> dict[str, Any]:
         """RefreshNodeLabels：让在线节点重新探测全部能力标签并回传快照。
@@ -260,6 +326,31 @@ class NodeClient:
             "RefreshNodeLabels",
             {"nodeId": node_id},
             timeout=NODE_LONG_RPC_TIMEOUT,
+        )
+
+    async def record_editor_version(self, node_id: str, editor: str, version: str) -> dict[str, Any]:
+        """RecordEditorVersion：数据侧把「这个编辑器已装/已部署」落进台账。
+
+        CLI 编辑器的安装 ack 自带这个折叠（见控制面 _store_editor_version）；
+        内置运行时（lubricant）的部署是 HostExec 编排、不走 ManageEditor ack，
+        成功后必须显式调本方法，否则节点上报的 providers（启动时冻结）里
+        永远没有 lubricant，页面刷新一直显示「未安装」。"""
+        return await self._rpc(
+            "RecordEditorVersion",
+            {"nodeId": node_id, "editor": editor, "version": version},
+        )
+
+    async def unregister_editor_version(self, node_id: str, editor: str) -> dict[str, Any]:
+        """UnregisterEditorVersion：数据侧把「这个编辑器/运行时已卸载」从台账清掉。
+
+        与 :meth:`record_editor_version` 成对的卸载方向：CLI 编辑器卸载的 ack
+        自带反向折叠（见控制面 manage_editor）；内置运行时（lubricant）的卸载
+        是 HostExec 编排、不走 ManageEditor ack，成功后必须显式调本方法，否则
+        editor_version_lubricant 标签与 providers 折叠永远清不掉，页面刷新一直
+        显示「已安装」。"""
+        return await self._rpc(
+            "UnregisterEditorVersion",
+            {"nodeId": node_id, "editor": editor},
         )
 
     async def install_host_tool(
@@ -335,11 +426,31 @@ class NodeClient:
         envs = resp.get("environments") or []
         return [e for e in envs if isinstance(e, dict)]
 
-    async def manage_environment(self, node_id: str, env_id: str, action: str) -> dict[str, Any]:
-        """Create ("create") or remove ("remove") a shared-environment directory."""
-        return await self._rpc(
-            "ManageNodeEnvironment", {"nodeId": node_id, "envId": env_id, "action": action}
-        )
+    async def manage_environment(
+        self, node_id: str, env_id: str, action: str, git: dict | None = None,
+        target_path: str = "", repos: list[dict] | None = None, repo_name: str = "",
+    ) -> dict[str, Any]:
+        """Create ("create") / remove ("remove") a shared environment, or delete
+        one repo subdirectory ("remove_repo").
+
+        ``git`` 只在 create 时有意义：fresh/worktree 模式把项目仓库 clone 好，让
+        第一个任务只做 `git worktree add`（秒级）。``target_path``：空 = clone 进
+        环境共享检出（worktree 模式）；非空 = clone 进该绝对路径（fresh 模式）。
+        remove 与导入模式都不带这两者（目录本就存在/操作者自己的）。
+
+        ``repos``：多 git 配置的追加仓 ``[{name, git: {...}}]``（主仓约定第一且
+        同时填 ``git``）；``repo_name``：remove_repo 的目标子目录名。
+        """
+        payload = {"nodeId": node_id, "envId": env_id, "action": action}
+        if git:
+            payload["git"] = git
+        if target_path:
+            payload["target_path"] = target_path
+        if repos:
+            payload["repos"] = repos
+        if repo_name:
+            payload["repo_name"] = repo_name
+        return await self._rpc("ManageNodeEnvironment", payload)
 
     async def sync_environment(
         self, node_id: str, env_id: str, skills: list[dict], plugins: list[dict]
@@ -402,9 +513,21 @@ class NodeClient:
         return await self._rpc("IosDiscover", {"nodeId": node_id})
 
     async def ios_claim_device(
-        self, node_id: str, udid: str, device_label: str, pairing_code: str
+        self,
+        node_id: str,
+        udid: str,
+        device_label: str,
+        pairing_code: str,
+        *,
+        device_id: str = "",
+        device_token: str = "",
     ) -> dict[str, Any]:
-        """Claim an iOS device using a one-time pairing code."""
+        """Claim an iOS device.
+
+        Inline transport: pass ``device_id``/``device_token`` (server-minted
+        credential, no redeem on the node). Legacy: pass a ``pairing_code`` the
+        node redeems over HTTP.
+        """
         return await self._rpc(
             "IosClaimDevice",
             {
@@ -412,6 +535,8 @@ class NodeClient:
                 "udid": udid,
                 "deviceLabel": device_label,
                 "pairingCode": pairing_code,
+                "deviceId": device_id,
+                "deviceToken": device_token,
             },
         )
 
@@ -467,6 +592,135 @@ class NodeClient:
         """Retrieve the cached device inventory for one ios_host node."""
         return await self._rpc("GetIosDevices", {"nodeId": node_id})
 
+    # ── Android device management (Android USB 设备接入) ─────────────────────
+
+    async def android_discover(self, node_id: str) -> dict[str, Any]:
+        """Request a host to re-enumerate its attached Android devices."""
+        return await self._rpc("AndroidDiscover", {"nodeId": node_id})
+
+    async def android_claim_device(
+        self, node_id: str, serial: str, device_label: str, pairing_code: str
+    ) -> dict[str, Any]:
+        """Claim an Android device: hand the app a pairing code (the node
+        launches it via am start; the app redeems and the bind lands at redeem)."""
+        return await self._rpc(
+            "AndroidClaimDevice",
+            {
+                "nodeId": node_id,
+                "serial": serial,
+                "deviceLabel": device_label,
+                "pairingCode": pairing_code,
+            },
+        )
+
+    async def android_release_device(
+        self, node_id: str, device_id: str, serial: str, *, uninstall_apk: bool = False
+    ) -> dict[str, Any]:
+        """Release an Android device (reset init state; optionally uninstall APK)."""
+        return await self._rpc(
+            "AndroidReleaseDevice",
+            {
+                "nodeId": node_id,
+                "deviceId": device_id,
+                "serial": serial,
+                "uninstallApk": uninstall_apk,
+            },
+        )
+
+    async def android_start_job(
+        self,
+        node_id: str,
+        serial: str,
+        action: str = "prepare",
+        *,
+        apk_url: str = "",
+        apk_sha256: str = "",
+        apk_size_bytes: int = 0,
+        apk_version: str = "",
+        job_id: str = "",
+    ) -> dict[str, Any]:
+        """Dispatch one Android init job (prepare/probe/install_apk/enable_tcpip)."""
+        return await self._rpc(
+            "AndroidStartJob",
+            {
+                "nodeId": node_id,
+                "serial": serial,
+                "action": action,
+                "apkUrl": apk_url,
+                "apkSha256": apk_sha256,
+                "apkSizeBytes": int(apk_size_bytes or 0),
+                "apkVersion": apk_version,
+                "jobId": job_id,
+            },
+        )
+
+    async def android_cancel_job(self, node_id: str, job_id: str) -> dict[str, Any]:
+        """Cancel a running Android init job."""
+        return await self._rpc("AndroidCancelJob", {"nodeId": node_id, "jobId": job_id})
+
+    async def get_android_devices(self, node_id: str) -> dict[str, Any]:
+        """Retrieve the cached Android device inventory for one node."""
+        return await self._rpc("GetAndroidDevices", {"nodeId": node_id})
+
+    async def get_android_job_status(self, node_id: str, job_id: str) -> dict[str, Any]:
+        """Query an Android init job's registry snapshot."""
+        return await self._rpc("GetAndroidJobStatus", {"nodeId": node_id, "jobId": job_id})
+
+    # ── Emulator management (模拟器引擎与实例管理，平台无关) ──────────────────
+
+    async def emulator_engines(self, node_id: str) -> dict[str, Any]:
+        """Ask a node to (re)probe its emulator engines and report."""
+        return await self._rpc("EmulatorEngines", {"nodeId": node_id})
+
+    async def emulator_create(
+        self,
+        node_id: str,
+        platform: str,
+        image_id: str,
+        name_prefix: str,
+        count: int,
+        *,
+        auto_boot: bool = True,
+        headless: bool = True,
+        device_profile: str = "",
+    ) -> dict[str, Any]:
+        """Create count emulator instances from one image (optionally booting)."""
+        return await self._rpc(
+            "EmulatorCreate",
+            {
+                "nodeId": node_id,
+                "platform": platform,
+                "imageId": image_id,
+                "namePrefix": name_prefix,
+                "count": int(count or 1),
+                "autoBoot": bool(auto_boot),
+                "headless": bool(headless),
+                "deviceProfile": device_profile,
+            },
+        )
+
+    async def emulator_control(
+        self, node_id: str, platform: str, instance_id: str, action: str
+    ) -> dict[str, Any]:
+        """Boot/shutdown/delete one emulator instance (ack waits for completion)."""
+        return await self._rpc(
+            "EmulatorControl",
+            {
+                "nodeId": node_id,
+                "platform": platform,
+                "instanceId": instance_id,
+                "action": action,
+            },
+        )
+
+    async def get_emulator_engines(self, node_id: str) -> dict[str, Any]:
+        """Read the cached emulator engines report for one node."""
+        return await self._rpc("GetEmulatorEngines", {"nodeId": node_id})
+
+    async def get_emulator_jobs(self, node_id: str) -> dict[str, Any]:
+        """Read cached emulator create-job progress for one node."""
+        return await self._rpc("GetEmulatorJobs", {"nodeId": node_id})
+
     async def ios_start_wda_job(
         self,
         node_id: str,
@@ -496,6 +750,65 @@ class NodeClient:
             },
         )
 
+    async def ios_start_app_job(
+        self,
+        node_id: str,
+        job_id: str,
+        udid: str,
+        device_id: str,
+        action: str,
+        *,
+        url: str = "",
+        sha256: str = "",
+        size_bytes: int = 0,
+        bundle_id: str = "",
+        signing_profile: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch an iOS app install/uninstall job to an ios_host node.
+
+        Same lifecycle as WDA jobs (ack → progress events → one result). The
+        result/progress arrive on the shared iOS job snapshot channel keyed by
+        job_id.
+        """
+        return await self._rpc(
+            "IosStartAppJob",
+            {
+                "nodeId": node_id,
+                "jobId": job_id,
+                "udid": udid,
+                "deviceId": device_id,
+                "action": action,
+                "url": url,
+                "sha256": sha256,
+                "sizeBytes": size_bytes,
+                "bundleId": bundle_id,
+                "signingProfile": signing_profile,
+            },
+        )
+
+    async def ios_start_stream(
+        self, node_id: str, device_id: str, udid: str, stream_id: str,
+        *, fps: int = 10, quality: int = 0, scale: int = 0,
+    ) -> dict[str, Any]:
+        """Start one MJPEG screen stream (frames land on the realtime device
+        channel, target=device_id)."""
+        return await self._rpc(
+            "IosStartStream",
+            {
+                "nodeId": node_id,
+                "deviceId": device_id,
+                "udid": udid,
+                "streamId": stream_id,
+                "fps": fps,
+                "quality": quality,
+                "scale": scale,
+            },
+        )
+
+    async def ios_stop_stream(self, node_id: str, stream_id: str) -> dict[str, Any]:
+        """Stop one MJPEG screen stream."""
+        return await self._rpc("IosStopStream", {"nodeId": node_id, "streamId": stream_id})
+
     async def ios_cancel_wda_job(self, node_id: str, job_id: str) -> dict[str, Any]:
         """Cancel a running WDA job."""
         return await self._rpc("IosCancelWdaJob", {"nodeId": node_id, "jobId": job_id})
@@ -511,6 +824,13 @@ class NodeClient:
             "IosRunnerControl",
             {"nodeId": node_id, "deviceId": device_id, "udid": udid, "action": action},
         )
+
+    async def restart_elevated_node(self, node_id: str) -> dict[str, Any]:
+        """Relaunch a Windows node elevated (UAC "runas") via its autostart
+        launcher. Needed by the iOS 17.0–17.3 kernel-tunnel path. Returns after
+        the node acks receipt; the UAC confirmation happens on the node host.
+        """
+        return await self._rpc("RestartElevatedNode", {"nodeId": node_id})
 
     async def get_ios_wda_job_status(self, node_id: str, job_id: str) -> dict[str, Any]:
         """Query WDA job status from registry snapshot."""
@@ -533,6 +853,9 @@ class NodeClient:
         timeout_seconds: int = 0,
         artifact_name: str = "",
         artifact_version: str = "",
+        source_kind: str = "",
+        source_subdir: str = "",
+        source_no_proxy: bool = False,
     ) -> dict[str, Any]:
         """Dispatch a build job to a node that mounts the build runner.
 
@@ -555,6 +878,9 @@ class NodeClient:
                 "timeoutSeconds": int(timeout_seconds or 0),
                 "artifactName": artifact_name,
                 "artifactVersion": artifact_version,
+                "sourceKind": source_kind,
+                "sourceSubdir": source_subdir,
+                "sourceNoProxy": bool(source_no_proxy),
             },
         )
 
@@ -582,6 +908,11 @@ class NodeClient:
             timeout=NODE_LONG_RPC_TIMEOUT,
         )
 
+    async def get_node_upgrade_status(self, node_id: str) -> dict[str, Any]:
+        """升级进度快照（runtime + 节点程序两步）。纯内存读，默认超时即可；
+        节点重启窗口必须仍可查询，所以控制面侧不做在线检查。"""
+        return await self._rpc("GetNodeUpgradeStatus", {"nodeId": node_id})
+
     async def upgrade_node(
         self,
         node_id: str,
@@ -606,7 +937,7 @@ class NodeClient:
     # sending boundary as well as the control-server parser so mixed-version
     # deployments never emit `skills: null` or JSON-encoded strings like
     # `skills: "[]"` (JSONB/legacy rows can surface in that form).
-    _SESSION_REPEATED_FIELDS = ("mcps", "skills", "plugins", "env", "volumes")
+    _SESSION_REPEATED_FIELDS = ("mcps", "skills", "plugins", "env", "volumes", "repos")
 
     @staticmethod
     def _normalize_session_repeated(value: Any) -> list:
@@ -696,13 +1027,24 @@ class NodeClient:
     async def follow_session_events(self, session_id: str):
         """Stream a session's live events as decoded JSON dicts.
 
-        Consumes the control plane's ``FollowNodeSessionJSON`` NDJSON stream
-        (one JSON object per line) and yields one dict per event so callers
-        (the browser SSE bridge) never see protobuf. Each dict has a ``kind``
-        of ``output`` / ``structured`` / ``result``. The generator ends after
-        a ``result`` event or when the upstream stream closes.
+        In-process (default): consumes the control plane's session sink directly
+        (``node_server.stream_follow_json._stream_node_session``) — no network.
+        Split-process fallback: the ``FollowNodeSessionJSON`` NDJSON stream over
+        HTTP. Each dict has a ``kind`` of ``output`` / ``structured`` / ``result``.
+        The generator ends after a ``result`` event or when the stream closes.
         """
-        self._require_remote()
+        service = self._in_process_service()
+        if service is not None:
+            from node_server.service import RPCError as _SvcRPCError
+            from node_server.stream_follow_json import _stream_node_session
+
+            try:
+                async for decoded in _stream_node_session(service, session_id):
+                    yield decoded
+            except _SvcRPCError as exc:
+                raise RPCError(str(exc.code), str(exc.message)) from exc
+            return
+
         import aiohttp
 
         url = f"{self._base_url}/agentcompose.v2.NodeService/FollowNodeSessionJSON"
@@ -755,6 +1097,16 @@ class NodeClient:
         timeout_ms: int = 0,
         max_output_bytes: int = 0,
     ) -> dict[str, Any]:
+        # 载体 on_demand 唤醒（可选钩子）：节点离线且绑了 on_demand 载体时，
+        # 先让载体唤醒再下发（AI 沙箱可能要重跑安装）。普通节点/失败一律不阻断——
+        # 命令该失败就按控制面的 UNAVAILABLE 语义失败，不让载体异常冒泡成 host_exec 错。
+        try:
+            from ..carrier_service import ensure_node_awake_maybe
+
+            await ensure_node_awake_maybe(node_id)
+        except Exception:  # noqa: BLE001 - 载体层不可用（单测/早期启动）完全跳过
+            pass
+
         # 节点按请求自带的 timeout_ms 执行（默认 2 分钟、硬顶 10 分钟），
         # 数据面超时必须覆盖该预算 + 往返余量，否则长命令会被 30s 全局默认
         # 掐断（节点还在跑），报假 503。与 install_host_tool 同口径。
@@ -806,17 +1158,31 @@ class NodeClient:
     async def follow_tool_run_events(self, node_id: str, run_id: str):
         """Stream a tool run's live events as decoded dicts.
 
-        Consumes the control plane's ``FollowToolRunJSON`` NDJSON stream (one
-        JSON object per line) and yields one dict per event:
-        ``{kind: "stdout"|"stderr"|"exited", data: bytes, exit_code: int,
-        error: str, revision: int, pid: int}``. ``data`` arrives base64-encoded
-        (JSON cannot carry raw bytes) and is decoded back here so consumers see
-        the same bytes the node produced. The generator ends after an
-        ``exited`` event or when the upstream stream closes. Used by the tunnel
-        manager to capture cloudflared's trycloudflare domain from the
-        client's stdout.
+        In-process (default): consumes the control plane's tool-run sink directly
+        (``node_server.stream_follow_json._stream_tool_run``) — no network.
+        Split-process fallback: the ``FollowToolRunJSON`` NDJSON stream over HTTP.
+        Each dict is ``{kind: "stdout"|"stderr"|"exited", data: bytes, exit_code:
+        int, error: str, revision: int, pid: int}``; ``data`` is base64 on the
+        wire and decoded back to bytes. The generator ends after an ``exited``
+        event or when the stream closes. Used by the tunnel manager to capture
+        cloudflared's trycloudflare domain from the client's stdout.
         """
-        self._require_remote()
+        service = self._in_process_service()
+        if service is not None:
+            import base64
+
+            from node_server.service import RPCError as _SvcRPCError
+            from node_server.stream_follow_json import _stream_tool_run
+
+            try:
+                async for decoded in _stream_tool_run(service, node_id, run_id):
+                    decoded = dict(decoded)
+                    decoded["data"] = base64.b64decode(decoded.get("data") or "")
+                    yield decoded
+            except _SvcRPCError as exc:
+                raise RPCError(str(exc.code), str(exc.message)) from exc
+            return
+
         import base64
 
         import aiohttp

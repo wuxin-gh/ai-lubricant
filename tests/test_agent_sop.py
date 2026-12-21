@@ -2,7 +2,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOP_DIR = ROOT / "agent" / "sop"
+SOP_DIR = ROOT / "agent_service_v2" / "sop"
 
 
 REQUIRED_SOPS = {
@@ -35,10 +35,12 @@ REQUIRED_SOPS = {
         "# Browser SOP",
         "web",
         "operation",
-        "scan",
+        "read_page",
+        "watch_traffic",
         "execute",
         "tabs",
         "screenshot",
+        "fill_credential",
         "browser_mcp_not_configured",
         "Limitations",
     ],

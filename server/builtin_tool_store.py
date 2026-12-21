@@ -379,6 +379,30 @@ def _token_is_valid(row) -> bool:
     return True
 
 
+async def get_token_by_target(target_type: str, target_id: str | None) -> int | None:
+    """按 (target_type, target_id) 查已存在的 token id（不返回明文）。
+
+    任务=会话后不再每派发一张 task token；调用方用 agent 的身份 token（一张/agent，
+    长期有效）。此函数找目标已发的、仍有效的 token id；无则返回 None，由调用方
+    决定是现签还是降级。
+    """
+    from db import PostgresClient
+
+    if not PostgresClient.pool or target_id is None:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT id FROM builtin_tool_tokens
+            WHERE target_type=$1 AND target_id=$2 AND status='active'
+            ORDER BY id DESC LIMIT 1
+            """,
+            target_type,
+            str(target_id),
+        )
+    return int(row["id"]) if row else None
+
+
 async def resolve_token(token: str) -> dict | None:
     """统一鉴权入口：明文 token → principal、内置工具资源、外部服务或身份。
 
@@ -489,7 +513,7 @@ async def resolve_external_cdp_client(token: str) -> str | None:
         return None
     if not resource.get("enabled", True) or not resource.get("token_hash"):
         return None
-    return str(resource["id"])
+    return cdp_client_id_of(resource)
 
 
 async def resolve_external_device_id(token: str) -> str | None:
@@ -537,9 +561,10 @@ async def cdp_driver_clients() -> list[dict]:
     """产出 CDP driver 期望的 client 行列表：每个 cdp_client 资源一行。
 
     连接 token 存资源行（token_hash + token_hint 落 data；哈希非明文凭据，明文
-    永不落库）。``client_id = 资源行 id``。driver 的 TokenManager 按 token_hash 建
+    永不落库）。``client_id`` 是资源对外身份：新建=随机串（data.client_id），存量
+    行无该字段则回落资源行 id（旧值不变）。driver 的 TokenManager 按 token_hash 建
     索引（clients_by_hash），authenticate_client 据此把连接 token → client 行 →
-    client_id=资源id，会话池按 client_id 隔离（一个客户端=一个浏览器）。
+    client_id，会话池按 client_id 隔离（一个客户端=一个浏览器）。
 
     只产出 enabled 且有 token_hash 的 cdp_client 资源（撤销会清 token_hash 并停用，
     故被过滤，driver 侧对应 token 立即失效）。
@@ -549,7 +574,7 @@ async def cdp_driver_clients() -> list[dict]:
     for d in resources:
         if not d.get("enabled", True) or not d.get("token_hash"):
             continue
-        client_id = str(d["id"])
+        client_id = cdp_client_id_of(d)
         clients.append({
             "id": client_id,
             "instance_key": client_id,
@@ -572,24 +597,66 @@ async def cdp_driver_clients() -> list[dict]:
 
 
 def cdp_client_present(resource: dict | None) -> dict | None:
-    """CDP 客户端资源对外形状：strip token_hash，补 client_id=资源 id。"""
+    """CDP 客户端资源对外形状：strip token_hash，补 client_id（随机串，回落行 id）。"""
     if resource is None:
         return None
     result = dict(resource)
     result.pop("token_hash", None)  # 哈希不外泄
-    result["client_id"] = str(result.get("id") or "")
+    result["client_id"] = cdp_client_id_of(result)
     return result
+
+
+def new_cdp_client_id() -> str:
+    """CDP 客户端对外身份：cc_ + 16 字节 base64url（22 字符随机串）。
+
+    与 device 的 new_device_id 同范式——不透明、不可枚举，不暴露资源行自增 id。
+    """
+    import base64
+    import os
+
+    return "cc_" + base64.urlsafe_b64encode(os.urandom(16)).decode("ascii").rstrip("=")
+
+
+def cdp_client_id_of(resource: dict | None) -> str:
+    """取某 cdp_client 资源的对外 client_id：优先 data.client_id（随机），
+    存量行没有该字段就回落资源行 id 字符串（旧数据保持原值）。"""
+    if not resource:
+        return ""
+    return str(resource.get("client_id") or resource.get("id") or "")
+
+
+async def find_cdp_client(client_id: str) -> dict | None:
+    """按对外身份定位 cdp_client 资源：随机 client_id 或旧数字资源 id 都认。
+
+    新客户端 data.client_id 是随机串（cc_ 前缀），存量行没有该字段、其对外身份
+    就是资源行 id 字符串。两者都命中同一条查询，调用方不用关心是哪一代。
+    """
+    from db import PostgresClient
+
+    cid = (client_id or "").strip()
+    if not cid or not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT * FROM builtin_tool_resources "
+            "WHERE resource_type='cdp_client' "
+            "AND (data->>'client_id' = $1 OR id::text = $1) LIMIT 1",
+            cid,
+        )
+    return _resource_value(dict(row)) if row else None
 
 
 async def create_cdp_client(owner_user_id: str, name: str, extra: dict | None = None) -> tuple[dict, str]:
     """建一个浏览器客户端资源并签发连接 token。返回 (资源dict, 明文token)。
 
-    明文只此一次返回；DB 只存 token_hash + token_hint。client_id = 资源行 id。
+    明文只此一次返回；DB 只存 token_hash + token_hint。client_id = 随机串
+    （存 data.client_id），不再是可枚举的资源行自增 id。
     """
     token = generate_runtime_token()
     value = dict(extra or {})
     value["name"] = name
     value["enabled"] = True
+    value["client_id"] = new_cdp_client_id()
     value["token_hint"] = runtime_token_hint(token)
     value["token_hash"] = hash_runtime_token(token)
     resource = await create_resource(owner_user_id, "cdp_client", value)
@@ -686,6 +753,80 @@ async def authenticate_device(device_id: str, token: str) -> dict | None:
     return resource
 
 
+async def find_legacy_device_by_model(
+    owner_user_id: str, model: str
+) -> dict | None:
+    """旧行缺失 android_id 的兜底接回（0.3.6 之前建的设备行）。
+
+    仅当旧行 device_info 里完全没有 android_id 字段且**离线足够久（≥4h）**
+    才会匹配——避免在现役设备还连着时误把它接回另一台（多台同型号）。
+    同 owner 可能有多个同 model 行：取 id 最大的（最近建的）接回。
+    """
+    resources = await list_resources("device", owner_user_id=owner_user_id)
+    candidates = []
+    for r in resources:
+        if not r.get("enabled", True):
+            continue
+        info = r.get("device_info") if isinstance(r.get("device_info"), dict) else {}
+        if info.get("serial_number") or info.get("android_id"):
+            continue  # 已有标识的旧行走精确匹配路径
+        if str(info.get("model") or "").strip() != model:
+            continue
+        # 离线判据：没有 last_seen_at 或距现在超过 LEGACY_RECLAIM_GAP_HOURS
+        seen = r.get("last_seen_at")
+        if seen is None:
+            candidates.append(r)
+            continue
+        try:
+            from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+            if _dt.now(_tz.utc) - _dt.fromisoformat(seen) > _td(hours=LEGACY_RECLAIM_GAP_HOURS):
+                candidates.append(r)
+        except (ValueError, TypeError):
+            candidates.append(r)
+    if not candidates:
+        return None
+    candidates.sort(key=lambda r: int(r.get("id") or 0), reverse=True)
+    return candidates[0]
+
+
+LEGACY_RECLAIM_GAP_HOURS = 4  # 旧行离线≥4h才接回（兜底路径的安全阀）
+
+
+async def find_device_by_identity(
+    owner_user_id: str, serial: str
+) -> dict | None:
+    """按设备序列号找同 owner 的既有设备行（卸载重装/重置接回用）。
+
+    卸载重装清掉 app 私有存储（device_id/token 全丢），但设备序列号不变：
+    iOS 上报 udid，Android 上报 serial（Build.getSerial，取不到退 ANDROID_ID——
+    两者都满足"卸载重装不变"）。配对时服务端据此把新配对接回旧行：保留
+    device_id 与资源 id——网页设备历史/脚本部署/绑定关系全部保留，只换凭据。
+
+    兼容存量：早期行只有 android_id 字段（0.3.6 时代口径），按同值比对。
+    找到返回资源 dict；owner 不同/无匹配/标识为空 → None。
+    """
+    if not serial:
+        return None
+    resources = await list_resources("device", owner_user_id=owner_user_id)
+    for r in resources:
+        if not r.get("enabled", True):
+            continue  # 已解绑的行不复用（用户显式撤销过）
+        info = r.get("device_info") if isinstance(r.get("device_info"), dict) else {}
+        if str(info.get("serial_number") or "") == serial:
+            return r
+        # 存量兼容：早期行只有 android_id（0.3.6 时代口径）。
+        if str(info.get("android_id") or "") == serial:
+            return r
+    return None
+
+
+async def find_device_by_android_id(
+    owner_user_id: str, android_id: str
+) -> dict | None:
+    """[存量兼容] 按 ANDROID_ID 找旧行——保留给已部署的旧版 app 与测试使用。"""
+    return await find_device_by_identity(owner_user_id, android_id)
+
+
 async def create_device(
     owner_user_id: str, label: str = "", device_info: dict | None = None
 ) -> tuple[dict, str, str]:
@@ -693,10 +834,49 @@ async def create_device(
 
     返回 ``(资源dict, device_id, 明文token)``。明文只此一次返回；DB 只存
     token_hash + token_hint。
+
+    接回（2026-11-14）：``device_info.android_id`` 与同 owner 既有启用行一致
+    时视为卸载重装——**复用旧行**：保留 device_id/资源 id/绑定关系，就地轮换
+    token 并刷新 device_info。旧行凭据失效由换 hash 天然达成。
     """
     from mcp_builtin.device_control.store import (
         generate_token, hash_secret, new_device_id,
     )
+
+    # 卸载重装接回：同 owner + 同 android_id → 复用行，只换凭据。
+    android_id = str((device_info or {}).get("android_id") or "")
+    # 卸载重装/重置接回（2026-11-15 补齐 android_id 缺失的历史行）：
+    # 1) android_id 精确匹配（新版本心跳已上报的路径）。
+    # 2) fallback：旧行从未上报过 android_id（0.3.6 之前建的），用 device_info
+    #    里的 model 匹配同 owner 下「最近离线久（≥4h）且无 android_id 字段」
+    #    的旧行——成对覆盖「有行但缺标识」「新建后多了一条孤儿」两类缺口。
+    existing = None
+    # 统一身份键：serial_number（iOS=udid，Android=serial/ANDROID_ID 兜底）；旧包
+    # 只报 android_id 时退它，两代口径都能接回。
+    identity = str(
+        (device_info or {}).get("serial_number")
+        or (device_info or {}).get("android_id")
+        or ""
+    )
+    if identity:
+        existing = await find_device_by_identity(owner_user_id, identity)
+    model = str((device_info or {}).get("model") or "").strip()
+    if existing is None and model:
+        existing = await find_legacy_device_by_model(owner_user_id, model)
+    if existing is not None:
+        token = generate_token()
+        merged_info = dict(existing.get("device_info") or {})
+        merged_info.update(dict(device_info or {}))
+        updated = await update_resource(int(existing["id"]), {
+            # device 类型 secret_fields 为空：token 只以 hash+hint 落 data 列，
+            # 明文本就不入库（与 create_device 新建路径同口径）。
+            "token_hash": hash_secret(token),
+            "token_hint": runtime_token_hint(token),
+            "device_info": merged_info,
+            "enabled": True,
+        })
+        if updated is not None:
+            return device_present(updated), str(updated.get("device_id") or existing.get("device_id") or ""), token
 
     token = generate_token()
     device_id = new_device_id()
@@ -712,12 +892,52 @@ async def create_device(
     return device_present(resource), device_id, token
 
 
+async def get_device_resource_by_device_id(device_id: str) -> dict | None:
+    """协议 device_id → 设备资源行（扁平化 DTO）。未启用/不存在返回 None。
+
+    供平台侧按协议标识反查资源（读 platform/ios 块等）——与
+    ``authenticate_device`` 不同，这里不做 token 校验，只做存在性。
+    """
+    from db import PostgresClient
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT * FROM builtin_tool_resources
+            WHERE resource_type='device' AND data->>'device_id' = $1
+            """,
+            str(device_id or "").strip(),
+        )
+    if row is None:
+        return None
+    resource = _resource_value(dict(row))
+    if not resource.get("enabled", True):
+        return None
+    return resource
+
+
 async def revoke_device(resource_id: int) -> dict | None:
     """解除配对：清 token_hash 并停用。apply_config 后活连接被 close 4003。"""
     resource = await update_resource(int(resource_id), {
         "token_hash": "",
         "token_hint": "",
         "enabled": False,
+    })
+    return device_present(resource) if resource else None
+
+
+async def reset_device(resource_id: int) -> dict | None:
+    """重置连接（2026-11-14）：清凭据但**保持启用**——行留在列表里等设备重新配对。
+
+    与 revoke_device 的区别：revoke 是「用户显式放弃这台设备」（disabled，重装/
+    重新配对也不接回）；reset 是「凭据坏了/要换地址，重配时接回同一行」——
+    配合 create_device 的 android_id 接回逻辑，重配后 device_id/部署/绑定全保留。
+    """
+    resource = await update_resource(int(resource_id), {
+        "token_hash": "",
+        "token_hint": "",
+        "enabled": True,
     })
     return device_present(resource) if resource else None
 
@@ -824,9 +1044,24 @@ async def mail_query_for_resource(
         account.get("username") or "", account.get("password") or "",
         account.get("base_url") or "", account.get("secret_key") or "",
     )
-    session = aiohttp.ClientSession(
-        timeout=aiohttp.ClientTimeout(total=120), connector=make_insecure_connector(),
-    )
+    # 账户绑了代理池条目（proxy_id）就经共享 ProxyManager 路由（与 MCP 插件侧同口径，
+    # 五模式 + 热更新）；未绑保持直连原行为。mail 登录有 JWT 会话态，按账户 id 隔离。
+    proxy_id = str(account.get("proxy_id") or "").strip()
+    if proxy_id:
+        # 出站前回源刷新代理池：改成查询、不靠内存旧副本，改代理地址下一次查询即生效
+        # （否则依赖 EVENT_PROXY / 60s 对账，期间仍走旧代理）。
+        from proxy_utils import ensure_proxy_pool_fresh
+        await ensure_proxy_pool_fresh()
+        from providers.proxy_manager import get_proxy_manager
+        session = get_proxy_manager().session(
+            account_id=f"mail:{account.get('id') or resource_id}",
+            proxy_config_id=proxy_id,
+            default_timeout=aiohttp.ClientTimeout(total=120),
+        )
+    else:
+        session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=120), connector=make_insecure_connector(),
+        )
     try:
         messages = await client.list_mail(
             session, limit=limit, offset=offset,
@@ -846,3 +1081,4 @@ async def mail_query_for_resource(
         "received_address": source_address or normalized,
         "messages": messages, "count": len(messages), "limit": limit, "offset": offset,
     }
+

@@ -1,0 +1,95 @@
+{
+  "manifestVersion": 2,
+  "id": "orca-nps-remote",
+  "name": "Orca 远程控制中心",
+  "version": "0.2.0",
+  "description": "Orca 远程控制中心：用 nps 的 npc 客户端（配置文件模式）管理单进程多条 TCP 隧道，把本机端口（含 Orca 运行时）暴露到自己的 NPS 服务端；提供快捷入口、服务状态、手机/网页连接（复用 Orca 原生 runtime 配对与 Web 客户端）和已配对设备查看。vkey 只存插件加密 secrets，不落普通 storage、不进日志与 argv。",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "orca-nps-remote",
+        "title": "Orca 远程控制中心",
+        "icon": "globe",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "orca-nps-remote.refresh",
+        "title": "Orca 远程控制中心：刷新状态并推送快照"
+      },
+      {
+        "id": "orca-nps-remote.openSidebar",
+        "title": "Orca 远程控制中心：打开右侧面板",
+        "action": "sidebar.right.toggle"
+      }
+    ],
+    "settings": [
+      {
+        "key": "npsDomain",
+        "title": "NPS 服务端域名",
+        "description": "NPS 服务端的域名或 IP（不带端口，端口写在「bridge 端口」里）。默认 xxx.21497624.xyz，可改。",
+        "type": "string",
+        "default": "xxx.21497624.xyz"
+      },
+      {
+        "key": "bridgePort",
+        "title": "bridge 端口",
+        "description": "npc 连接 NPS 服务端的端口（nps.conf 里 bridge 段，默认 8024）。",
+        "type": "integer",
+        "default": 8024,
+        "minimum": 1,
+        "maximum": 65535
+      },
+      {
+        "key": "npcPath",
+        "title": "npc 二进制路径",
+        "description": "已有的 npc 可执行文件（复制自 nps 发行包或本机已有安装）。默认指向本机现有的 npc，可改成你机器上的任意路径。",
+        "type": "string",
+        "default": "/Users/wuxin/Documents/deepseek-harness/default-workspace/nps-manager/bin/npc"
+      },
+      {
+        "key": "orcaLocalPort",
+        "title": "本机 Orca 端口（一键暴露用）",
+        "description": "本机 Orca runtime 监听的端口，默认 6768。插件不会改 Orca 任何配置，只把 127.0.0.1:<该端口> 作为隧道目标。",
+        "type": "integer",
+        "default": 6768,
+        "minimum": 1,
+        "maximum": 65535
+      },
+      {
+        "key": "orcaBinary",
+        "title": "orca CLI 路径（可选）",
+        "description": "用于生成配对链接与查看已配对设备的 orca 可执行文件。留空依次用环境变量 ORCA_CLI_COMMAND、PATH 里的 orca；调用统一加 --environment local，只操作本机 Orca。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "legacyConfigPath",
+        "title": "旧 DSH nps-manager 配置路径（导入用）",
+        "description": "只在面板点击「从 DSH 配置导入」时读取该只读 JSON（默认 DSH nps-manager/config.json）；不会自动读取/导入，也不会改动该文件。导入的隧道默认停用，同一 vkey 只保留本插件这一个 npc。",
+        "type": "string",
+        "default": "/Users/wuxin/Documents/deepseek-harness/default-workspace/nps-manager/config.json"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}

@@ -52,11 +52,11 @@ def test_cdp_manifest_uses_uniform_resources_and_runtime_view():
     assert resources["clients"]["schema"]["properties"]["client_id"]["readOnly"] is True
     assert resources["clients"]["storage"]["configType"] == "cdp_client"
     assert resources["clients"]["storage"]["handler"] == "cdp-client"
-    # 方向翻转：可操作用户（多选）+ 可操作 agent 列表。
+    # 方向翻转：可操作用户（多选）。agent 授权已单轨化到 agent 侧 grants，
+    # cdp_client schema 不再携带 agent_ids 字段。
     assert resources["clients"]["schema"]["properties"]["user_ids"]["type"] == "array"
     assert resources["clients"]["schema"]["properties"]["user_ids"]["x-reference"] == "mcp_users"
-    assert resources["clients"]["schema"]["properties"]["agent_ids"]["type"] == "array"
-    assert resources["clients"]["schema"]["properties"]["agent_ids"]["x-reference"] == "agents"
+    assert "agent_ids" not in resources["clients"]["schema"]["properties"]
     assert "session_grants" not in resources
     assert m["config"]["actions"]["rotate_client_token"]["operation"] == "rotate-token"
     assert m["config"]["actions"]["revoke_client"]["operation"] == "revoke"
@@ -176,7 +176,7 @@ def test_list_tools_uses_cache(monkeypatch):
 
 def test_from_dict_decodes_jsonb_string_env():
     """MCPServerConfig.from_dict：env/args 为 JSONB 字符串时不再抛 ValueError。"""
-    from agent.mcp_client import MCPServerConfig
+    from agent_service_v2.mcp_client import MCPServerConfig
 
     cfg = MCPServerConfig.from_dict({
         "name": "x",

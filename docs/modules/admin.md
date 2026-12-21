@@ -13,6 +13,17 @@
 - 自定义 Provider 创建。
 - 模型路由和模型组。
 - 账号检查、初始化、测试。
+
+## 部署形态与路由归属
+
+**单体部署**（`docker-compose.yml`）：以上接口全部由 main 进程承载。
+
+**拆分部署**（`docker-compose.product.yml`，设 `LLM_CONTROL_REMOTE=true`）：供应商/模型域
+管理接口（`/admin/providers*`、`/admin/custom-providers*`、`/admin/model-*`、
+`/admin/header-templates`、`/admin/accounts/*`、`/admin/config/providers/*` 等）由 **LLM
+控制面**（`llm-scheduler` 进程内挂的 HTTP，8006）承载；鉴权仍由 main 的 `/admin-authz`
+负责，nginx 用 `auth_request` 串联。拆分边界在 `server/control_plane.py` 的
+`_PROVIDER_DOMAIN_PREFIXES`，新增供应商域前缀必须同时改它和 nginx 路由 regex。
 - 请求日志、仪表盘和统计。
 
 ## Session 机制

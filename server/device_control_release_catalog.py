@@ -13,11 +13,9 @@ from __future__ import annotations
 import asyncio
 import copy
 import datetime as _dt
-import json
 import os
 from typing import Any
 
-import aiohttp
 from loguru import logger
 
 from db import PostgresClient
@@ -25,8 +23,6 @@ from user_platform.marketplace import config as mp_config
 from user_platform.marketplace.validator import validate_device_control_release
 
 SNAPSHOT_KEY = "device_control_release_snapshot"
-MAX_FILE_BYTES = 256 * 1024
-FETCH_TIMEOUT_SECONDS = 20
 DEFAULT_SYNC_SECONDS = 600
 
 _lock = asyncio.Lock()
@@ -83,12 +79,6 @@ async def apply_release(release: dict[str, Any], *, publish: bool = True) -> dic
     return copy.deepcopy(_snapshot)
 
 
-def _raw_url() -> str:
-    from user_platform.marketplace import urls
-
-    return urls.consumer_raw_url("device-control-releases/version.json")
-
-
 def select_asset(latest: dict[str, Any], platform: str) -> dict[str, Any] | None:
     """从 version.json 选出指定平台（android=APK / ios=IPA）的资产；没有返回 None。"""
     for asset in (latest.get("assets") or []):
@@ -119,21 +109,22 @@ async def refresh(*, publish: bool = True) -> dict[str, Any]:
         return {"ok": False, "error": "设备控制版本源未启用", **await get_latest_release()}
     async with _lock:
         try:
-            from providers.proxy_manager import get_proxy_manager
+            # 统一源模型：从 device-control-versions 模块绑定的源读 version.json。
+            from user_platform.marketplace import storage as mp_storage
+            from user_platform.marketplace.storage import StorageError
 
-            resp = await get_proxy_manager().request(
-                url=_raw_url(),
-                method="GET",
-                headers={"User-Agent": "ai-lubricant-device-control-release"},
-                timeout=aiohttp.ClientTimeout(total=FETCH_TIMEOUT_SECONDS),
-                proxy_config_id=mp_config.settings.proxy_id or None,
+            path = "device-control-releases/version.json"
+            factory = getattr(mp_storage, "module_storage", None)
+            inst = (
+                factory("device-control-versions") if factory is not None
+                else mp_storage.meta_storage()
             )
-            if resp.status != 200:
-                raise RuntimeError(f"version.json returned HTTP {resp.status}")
-            raw = await resp.read()
-            if len(raw) > MAX_FILE_BYTES:
-                raise RuntimeError(f"version.json exceeds {MAX_FILE_BYTES} bytes")
-            data = json.loads(raw.decode("utf-8"))
+            try:
+                data, _sha = await inst.read_json(path, use_cache=False)
+            except StorageError as exc:
+                raise RuntimeError(str(exc)) from exc
+            if not isinstance(data, dict):
+                raise RuntimeError("version.json 不是对象")
             # 与节点/移动端侧同口径：入仓资产按消费侧平台渲染绝对 download_url 再校验落库。
             from user_platform.marketplace import urls
 

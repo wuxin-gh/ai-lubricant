@@ -97,7 +97,7 @@ async def _budget_ok(proxy_id=""):
 
 
 async def _budget_low(proxy_id=""):
-    return 120  # 低于默认阈值 500：触发预算护栏
+    return 120  # 低于默认保留线 1000：触发预算护栏
 
 
 # ── helper 本体 ─────────────────────────────────────────────────────────────
@@ -415,8 +415,15 @@ def test_sync_once_runs_full_without_rate_limit(monkeypatch):
 
 
 # ── 探针复用（零网络）与预算护栏 ─────────────────────────────────────────────
-def _hint(*, error="", fetched_at="2026-09-07T00:00:00+00:00", updated="2026-01-01T00:00:00+00:00"):
-    return {"probe_error": error, "fetched_at": fetched_at, "upstream_updated_at": updated,
+def _fresh_ts() -> str:
+    """默认 fetched_at 取「现在」——别硬编码日期：复用窗口 7 天，硬编码必然日期腐烂
+    （2026-09-07 的默认值在 09-14 后就让所有复用断言全红）。"""
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _hint(*, error="", fetched_at=None, updated="2026-01-01T00:00:00+00:00"):
+    return {"probe_error": error, "fetched_at": fetched_at or _fresh_ts(), "upstream_updated_at": updated,
             "stack": {"languages": {"Python": 10}}, "stack_tags": ["python"]}
 
 
@@ -447,6 +454,104 @@ def test_probe_reuse_disabled_via_env(monkeypatch):
     monkeypatch.setenv("LEADERBOARD_PROBE_MAX_AGE_DAYS", "0")
     external = {"upstream_updated_at": "2026-01-01T00:00:00+00:00"}
     assert _probe_reusable(_hint(), external) is False
+
+
+def test_probe_reusable_caches_permanent_repo_errors():
+    """死仓（HTTP 404/410/451）是稳态事实：未超龄 + 上游没变就缓存复用，不再每轮白烧配额；
+    瞬态/权限类错误（403、限流）照旧永远重试。"""
+    from user_platform.marketplace.leaderboard_sync import _probe_reusable
+
+    external = {"upstream_updated_at": "2026-01-01T00:00:00+00:00"}
+    # 仓库消失类错误 → 缓存复用
+    assert _probe_reusable(_hint(error="HTTP 404"), external) is True
+    assert _probe_reusable(_hint(error="HTTP 410"), external) is True
+    assert _probe_reusable(_hint(error="HTTP 451"), external) is True
+    # 死仓同样受年龄上限与上游变化约束。
+    assert _probe_reusable(_hint(error="HTTP 404", fetched_at="2026-01-01T00:00:00+00:00"), external) is False
+    assert _probe_reusable(_hint(error="HTTP 404"), {"upstream_updated_at": "2026-02-01T00:00:00+00:00"}) is False
+    # 瞬态/不明错误永远重试，不缓存。
+    assert _probe_reusable(_hint(error="HTTP 403"), external) is False
+    assert _probe_reusable(_hint(error="HTTP 500"), external) is False
+    assert _probe_reusable(_hint(error="GitHub API 限流：…"), external) is False
+
+
+def test_probe_age_caps_browse_board_relaxed(monkeypatch):
+    """仅浏览榜（frameworks/research）默认放宽到 30 天；全局逃生门 =0 时一齐归 0。"""
+    import user_platform.marketplace.leaderboard_sync as ls
+
+    assert ls._probe_age_caps() == (7.0, 30.0)
+    monkeypatch.setenv("LEADERBOARD_PROBE_BROWSE_MAX_AGE_DAYS", "14")
+    assert ls._probe_age_caps() == (7.0, 14.0)
+    monkeypatch.setenv("LEADERBOARD_PROBE_MAX_AGE_DAYS", "0")
+    assert ls._probe_age_caps() == (0.0, 0.0)
+
+
+def test_sync_once_degrades_to_metadata_when_reserve_hit_mid_round(monkeypatch):
+    """轮中跌破保留线：已探的照常落库，剩下的转只同步元数据——不是熔断整轮，
+    后续 board 照拉照落库，配额留给上传/发布。"""
+    import user_platform.marketplace.leaderboard_sync as ls
+    import user_platform.marketplace.leaderboard_probe as lp
+    import user_platform.marketplace.source_config as sc
+    import marketplace_leaderboard_store as store
+    import marketplace_sync_run_store as srs
+
+    async def fake_settings():
+        return {"leaderboard_repo": "o/r", "leaderboard_boards": "skills,mcp",
+                "leaderboard_sync_interval_hours": 24}
+
+    async def fake_is_enabled():
+        return True
+
+    fetched_boards = []
+
+    async def fake_fetch_board(session, repo, path, *, proxy_id=""):
+        fetched_boards.append(path)
+        tag = "s" if len(fetched_boards) == 1 else "m"
+        return {"repos": [
+            {"full_name": f"{tag}/a", "updated_at": "2026-03-01T00:00:00Z"},
+            {"full_name": f"{tag}/b", "updated_at": "2026-03-01T00:00:00Z"},
+            {"full_name": f"{tag}/c", "updated_at": "2026-03-01T00:00:00Z"},
+        ]}
+
+    probed_calls = []
+
+    async def fake_attach_probe(item, *, proxy_id=""):
+        probed_calls.append(item["repo_full_name"])
+        item["external_data"]["probe"] = {"error": ""}
+        return item
+
+    upserted = []
+
+    async def fake_upsert(item):
+        upserted.append(item["repo_full_name"])
+
+    # 第 1 次调用是轮前预检（余量充足），之后每次轮中复查都报跌破保留线。
+    budget_calls = []
+
+    async def fake_budget(proxy_id=""):
+        budget_calls.append(1)
+        return 4000 if len(budget_calls) == 1 else 900
+
+    monkeypatch.setattr(ls, "_settings", fake_settings)
+    monkeypatch.setattr(ls, "is_enabled", fake_is_enabled)
+    monkeypatch.setattr(ls, "_fetch_board", fake_fetch_board)
+    monkeypatch.setattr(lp, "attach_probe", fake_attach_probe)
+    monkeypatch.setattr(store, "upsert_item", fake_upsert)
+    monkeypatch.setattr(store, "load_probe_reuse_hints", _no_hints)
+    monkeypatch.setattr(ls, "_probe_budget_remaining", fake_budget)
+    monkeypatch.setattr(srs, "record_run", _async_noop)
+    monkeypatch.setattr(sc, "record_source_sync", _async_noop)
+    monkeypatch.setenv("LEADERBOARD_PROBE_CHECK_EVERY", "2")
+
+    result = asyncio.run(ls.sync_once())
+
+    # 只探了前 2 条（每 2 条查一次，第 2 条后余量 900 < 保留线 → 收手）。
+    assert probed_calls == ["s/a", "s/b"]
+    # 6 条元数据全部落库（包括跳过探针的 4 条与第二个 board）。
+    assert sorted(upserted) == ["m/a", "m/b", "m/c", "s/a", "s/b", "s/c"]
+    assert "配额不足跳过 4" in result["detail"]
+    assert result["ok"] is True
+    assert "提前结束" not in result["detail"]
 
 
 def test_sync_once_reuses_unchanged_probes_without_network(monkeypatch):

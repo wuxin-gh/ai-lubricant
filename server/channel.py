@@ -71,14 +71,28 @@ def resolve_upstream_stream(value, client_stream: bool) -> bool:
 # 不会追溯改名。切 "/" 前缀由 apply 内部先做，规则跑在切完之后。
 #
 # 规则可勾「只搜索」（search_only=True）：变成纯过滤条件——按**全量名**（含
-# owner/ 前缀，未切）re.search，命中即该模型保留，不参与改名。普通规则永远看
-# 不到前缀（先切再跑），所以「按 deepseek-ai/deepseek-v4 这种带前缀的全名精确
-# 过滤」的需求只能靠只搜索规则表达。
+# owner/ 前缀，未切）re.search，多条只搜索规则之间是 OR（任一条命中该模型即
+# 保留），不参与改名。普通规则永远看不到前缀（先切再跑），所以「按
+# deepseek-ai/deepseek-v4 这种带前缀的全名精确过滤」的需求只能靠只搜索规则表达。
+#
+# 过滤准入的分层（AND 只在模版内）：
+# - 列表层：条目之间是 **OR**——改名 / 只搜索 / 倍率都是普通过滤规则，彼此平等，
+#   任一条命中该模型即保留。nvidia 渠道「deepseek/glm/kimi/embed 各一条只搜索」、
+#   「倍率 < 0.15 一条」表达的都是这个。
+# - 模版层：模版**内部**的多条规则是 **AND**——引用一个模版 = 要求模版内全部
+#   规则都命中（模版是一个复合条件，改名/只搜索/倍率可混排）。「>=0.1 且 <=0.5
+#   表达区间」「名称匹配且倍率达标」这类联合语义，把那些规则配进一个模版来表达。
+#   引用多个模版时模版之间仍是 OR，每个模版内部各自 AND。
 MODEL_ID_RULE_FIELDS = ("name", "enabled", "pattern", "replacement", "search_only")
 MODEL_ID_TEMPLATE_FIELDS = ("kind", "template_id", "enabled")
+MODEL_ID_MULTIPLIER_FIELDS = ("kind", "name", "enabled", "op", "value")
 
 MODEL_ID_ENTRY_RULE = "rule"
 MODEL_ID_ENTRY_TEMPLATE = "template"
+MODEL_ID_ENTRY_MULTIPLIER = "multiplier"
+
+# 倍率过滤支持的比较运算符。命中即保留该模型（与「只搜索」同款准入语义）。
+_MULTIPLIER_OPS = (">", ">=", "<", "<=", "==")
 
 # 全局模型规则模版缓存：{template_id: [rule, ...]}。真相源是 app_config 表的
 # model_rule_templates，由 admin 写入后经 runtime_sync 广播回灌到这里。
@@ -140,7 +154,8 @@ def normalize_model_id_rewrite_rules(raw) -> list[dict]:
     for item in raw:
         if not isinstance(item, dict):
             continue
-        if str(item.get("kind") or MODEL_ID_ENTRY_RULE) == MODEL_ID_ENTRY_TEMPLATE:
+        kind = str(item.get("kind") or MODEL_ID_ENTRY_RULE)
+        if kind == MODEL_ID_ENTRY_TEMPLATE:
             template_id = str(item.get("template_id") or "").strip()
             if not template_id:
                 continue
@@ -148,6 +163,24 @@ def normalize_model_id_rewrite_rules(raw) -> list[dict]:
                 "kind": MODEL_ID_ENTRY_TEMPLATE,
                 "template_id": template_id,
                 "enabled": item.get("enabled", True) is not False,
+            })
+            continue
+        if kind == MODEL_ID_ENTRY_MULTIPLIER:
+            # 倍率过滤条目：op 必须是支持的比较符，value 必须是有限数字。
+            # 坏条目静默丢弃（运行时读配置不该因一条坏规则整体失败；保存侧
+            # compile_model_id_rewrite_rules 会显式报错拒绝）。
+            op = str(item.get("op") or "").strip()
+            if op not in _MULTIPLIER_OPS:
+                continue
+            value = item.get("value")
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            entries.append({
+                "kind": MODEL_ID_ENTRY_MULTIPLIER,
+                "name": str(item.get("name") or "").strip(),
+                "enabled": item.get("enabled", True) is not False,
+                "op": op,
+                "value": float(value),
             })
             continue
         pattern = item.get("pattern")
@@ -165,8 +198,18 @@ def normalize_model_id_rewrite_rules(raw) -> list[dict]:
 
 
 def is_model_id_template_entry(entry) -> bool:
-    """条目是否为模版引用。kind 缺省视为内联规则。"""
+    """条目是否为模版引用。kind 缺省视为内联规则。
+
+    注意：倍率过滤条目（kind="multiplier"）**不是**模版引用——它走
+    is_model_id_multiplier_entry 判定。两者都是「非内联改名规则」，展开与校验
+    时各自分支处理，不能混为一谈（模版引用要查模版缓存、倍率条目直接参与判定）。
+    """
     return isinstance(entry, dict) and entry.get("kind") == MODEL_ID_ENTRY_TEMPLATE
+
+
+def is_model_id_multiplier_entry(entry) -> bool:
+    """条目是否为倍率过滤规则。"""
+    return isinstance(entry, dict) and entry.get("kind") == MODEL_ID_ENTRY_MULTIPLIER
 
 
 def expand_model_id_rewrite_rules(raw) -> list[dict]:
@@ -199,13 +242,25 @@ def compile_model_id_rewrite_rules(raw) -> tuple[list[dict], list[str]]:
     保存前用这个做校验：任何一条正则不合法都应当被拒绝，而不是等到模型同步时
     才炸。错误信息带上行号与规则名，便于前端定位是哪一条坏了。
 
-    只校验内联规则的正则。模版引用不校验 template_id 是否存在——模版可以后建，
-    渠道也可能随渠道模板跨实例导入，引用先落库、模版后同步是合法状态。
+    只校验内联规则的正则与倍率条目的 op/value。模版引用不校验 template_id 是否存在
+    ——模版可以后建，渠道也可能随渠道模板跨实例导入，引用先落库、模版后同步是合法状态。
     """
     entries = normalize_model_id_rewrite_rules(raw)
     errors: list[str] = []
+    # 倍率条目的坏 op/value 会被 normalize 静默丢掉——保存侧必须显式报错，
+    # 否则用户配的过滤规则无声消失，还以为生效了。
+    for idx, item in enumerate(raw if isinstance(raw, list) else [], start=1):
+        if not isinstance(item, dict) or str(item.get("kind") or "") != MODEL_ID_ENTRY_MULTIPLIER:
+            continue
+        op = str(item.get("op") or "").strip()
+        value = item.get("value")
+        label = str(item.get("name") or "").strip() or f"第 {idx} 条"
+        if op not in _MULTIPLIER_OPS:
+            errors.append(f"{label}: 倍率比较符不合法（支持 {'/'.join(_MULTIPLIER_OPS)}）")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            errors.append(f"{label}: 倍率阈值必须是数字")
     for idx, entry in enumerate(entries, start=1):
-        if is_model_id_template_entry(entry):
+        if is_model_id_template_entry(entry) or is_model_id_multiplier_entry(entry):
             continue
         try:
             re.compile(entry["pattern"])
@@ -220,8 +275,8 @@ def apply_model_id_rewrite_rules(model_id: str, rules, *, strip_prefix: bool = T
 
     这是所有改写判定的唯一入口——不要在调用点自己切前缀、展开模版或跑 re.sub。
     模版引用在这里展开（活引用，取当前模版内容）。
-    只搜索规则（search_only）不参与改名，整条跳过——它只做过滤，判定在
-    model_id_matches_search_rules。
+    只搜索规则（search_only）与倍率过滤规则（multiplier）不参与改名，整条跳过
+    ——它们只做过滤，判定在 model_matches_filter_rules。
     单条规则抛异常时跳过该条并记日志，不让一个坏规则打断整轮模型同步。
     结果为空则回退到改写前的值，避免把模型名抹成空串。
     """
@@ -229,7 +284,7 @@ def apply_model_id_rewrite_rules(model_id: str, rules, *, strip_prefix: bool = T
     if not result:
         return result
     for rule in expand_model_id_rewrite_rules(rules):
-        if not rule["enabled"] or rule.get("search_only"):
+        if not rule["enabled"] or rule.get("search_only") or is_model_id_multiplier_entry(rule):
             continue
         try:
             rewritten = re.sub(rule["pattern"], rule["replacement"], result)
@@ -244,29 +299,116 @@ def apply_model_id_rewrite_rules(model_id: str, rules, *, strip_prefix: bool = T
     return result or strip_model_owner_prefix(model_id)
 
 
-def model_id_matches_search_rules(model_id: str, rules) -> bool:
-    """「只搜索」规则是否命中**全量**模型名（含 owner/ 前缀，未切）。
+def _iter_filter_units(rules):
+    """过滤准入的求值单元：逐个产出 (kind, rules)。
 
-    只搜索规则是纯过滤条件：命中即该模型保留，不参与改名。匹配对象是原始全量
-    名——普通规则跑在切完 "owner/" 前缀的结果上，带前缀的 pattern（如
-    deepseek-ai/deepseek-v4）在那里永远搜不到，这类按全名精确过滤的需求只有
-    只搜索规则能表达。命中口径与 re.sub 一致：pattern 在名字里出现即命中。
-    单条规则抛异常时跳过该条并记日志，不让一个坏规则打断整轮模型同步。
+    - ("inline", 单条规则)：内联规则（改名 / 只搜索 / 倍率），一条就是一个单元。
+    - ("template", [规则...])：模版引用展开成的一组规则——组内是且，整组全命中
+      才算这一个单元命中（组内可混排改名/只搜索/倍率）。
+
+    停用条目、指向不存在模版的引用、展开后没有任何生效规则的模版都不产出单元
+    （形同没配）。
+    """
+    for entry in normalize_model_id_rewrite_rules(rules):
+        if not entry["enabled"]:
+            continue
+        if is_model_id_template_entry(entry):
+            template_rules = get_model_rule_template(entry["template_id"])
+            if template_rules is None:
+                logger.warning(
+                    f"model_id 过滤准入跳过模版引用（模版不存在）template_id={entry['template_id']!r}"
+                )
+                continue
+            group = [rule for rule in template_rules if rule["enabled"]]
+            if group:
+                yield "template", group
+            continue
+        yield "inline", entry
+
+
+def _name_rule_hit(rule, full_name: str, chain_name: str) -> tuple[bool, str]:
+    """单条名称规则的命中判定，返回 (是否命中, 改写后的链上名字)。
+
+    改名规则命中时照常 re.sub（供链上后续规则继续判定，结果为空回退原名）；
+    只搜索规则按全量名匹配、不改名。坏正则 = 不命中、不改名。
+    """
+    try:
+        if rule.get("search_only"):
+            return bool(re.search(rule["pattern"], full_name)), chain_name
+        if re.search(rule["pattern"], chain_name):
+            rewritten = re.sub(rule["pattern"], rule["replacement"], chain_name)
+            return True, (rewritten.strip() or chain_name)
+    except re.error as exc:
+        logger.warning(
+            f"model_id 名称规则跳过（正则错误）name={rule.get('name') or '-'} "
+            f"pattern={rule.get('pattern')!r}: {exc}"
+        )
+    return False, chain_name
+
+
+def _multiplier_rule_hit(rule, multiplier: float | None) -> bool:
+    """单条倍率过滤规则的命中判定。倍率 None（上游没声明、库里没手填）= 不命中
+    （严格过滤，不臆造 1.0）；坏 op/value 静默不命中。"""
+    if multiplier is None:
+        return False
+    op = str(rule.get("op") or "").strip()
+    value = rule.get("value")
+    if op not in _MULTIPLIER_OPS or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if op == ">=":
+        return multiplier >= value
+    if op == ">":
+        return multiplier > value
+    if op == "<=":
+        return multiplier <= value
+    if op == "<":
+        return multiplier < value
+    return multiplier == value
+
+
+def model_matches_filter_rules(model_id: str, multiplier: float | None, rules) -> bool:
+    """过滤准入的唯一判定入口：**任一单元**命中，模型即保留（单元之间是 OR）。
+
+    「且」只存在于模版内部——引用系统配置模版时，模版里配的多条规则（改名 /
+    只搜索 / 倍率可混排）全部命中才算这个模版命中。倍率也是普通过滤规则：
+    列表里多条倍率之间是**或**（任一比较满足即留）；要「>=0.1 且 <=0.5 表达
+    区间」就把那些条目配进一个模版。
+
+    - 改名规则按改名链匹配：命中 = 正则在链上当前名字（切完前缀）匹配到；命中
+      后照常改写，供链上后续规则判定。
+    - 只搜索规则按**全量名**（含 owner/ 前缀，未切）匹配，不参与改名。
+    - 倍率规则拿倍率值比较；倍率 None 不命中任何倍率条目。
+    - 坏正则/坏倍率条目跳过该条（视为不命中），不让一个坏规则打断整轮模型同步。
+    - 没有任何可求值单元时返回 False——调用方用 has_model_id_rewrite_rules 区分
+      「配了没命中」与「没配」，没配时过滤整体放行（全量保留）。
     """
     if not model_id:
         return False
-    for rule in expand_model_id_rewrite_rules(rules):
-        if not rule["enabled"] or not rule.get("search_only"):
-            continue
-        try:
-            if re.search(rule["pattern"], model_id):
+    current = strip_model_owner_prefix(model_id)
+    for kind, unit_rules in _iter_filter_units(rules):
+        if kind == "inline":
+            if is_model_id_multiplier_entry(unit_rules):
+                if _multiplier_rule_hit(unit_rules, multiplier):
+                    return True
+                continue
+            hit, current = _name_rule_hit(unit_rules, model_id, current)
+            if hit:
                 return True
-        except re.error as exc:
-            logger.warning(
-                f"model_id 只搜索规则跳过（正则错误）name={rule['name'] or '-'} "
-                f"pattern={rule['pattern']!r}: {exc}"
-            )
             continue
+        # 模版组：组内规则全部命中该模版才算命中；有一条不命中即整组不命中。
+        group_hit = True
+        for rule in unit_rules:
+            if is_model_id_multiplier_entry(rule):
+                if not _multiplier_rule_hit(rule, multiplier):
+                    group_hit = False
+                    break
+                continue
+            hit, current = _name_rule_hit(rule, model_id, current)
+            if not hit:
+                group_hit = False
+                break
+        if group_hit:
+            return True
     return False
 
 
@@ -660,9 +802,7 @@ class Channel:
             image_path=merged.get("image_path") or "/v1/images/generations",
             video_path=merged.get("video_path") or "/v1/videos/generations",
             speech_path=merged.get("speech_path") or "/v1/audio/speech",
-            supports_tts=bool(merged.get("supports_tts", False)),
-            supports_image_generation=bool(merged.get("supports_image_generation", False)),
-            supports_video_generation=bool(merged.get("supports_video_generation", False)),
+            embeddings_path=merged.get("embeddings_path") or "/v1/embeddings",
             upstream_stream=upstream_stream,
             auto_update_models=merged.get("auto_update_models", True),
             model_id_rewrite_rules=normalize_model_id_rewrite_rules(merged.get("model_id_rewrite_rules")),
@@ -818,9 +958,12 @@ class Channel:
             for rule in expand_model_id_rewrite_rules(self.model_id_rewrite_rules)
         )
 
-    def matches_search_rules(self, model_id: str) -> bool:
-        """「只搜索」规则是否命中全量模型名——命中的行在自动更新/导入预览时保留。"""
-        return model_id_matches_search_rules(model_id, self.model_id_rewrite_rules)
+    def matches_filter_rules(self, model_id: str, multiplier: float | None = None) -> bool:
+        """过滤准入唯一入口：任一单元命中即保留（单元间 OR，模版内部 AND）。
+
+        倍率与改名/只搜索一样是普通过滤规则，同一套单元语义判定。
+        """
+        return model_matches_filter_rules(model_id, multiplier, self.model_id_rewrite_rules)
 
     # ── 渠道级 TTFT/响应时间统计 ──
     def record_ttft(self, ttft_ms: int | float | None) -> None:
@@ -851,11 +994,16 @@ class Channel:
         return self._ttft_ewma_ms
 
     # ── 冻结决策（策略已是渠道级，这里暴露）──
-    def match_freeze(self, *, status_code=None, headers=None, exception=None, error_code=None):
+    def match_freeze(self, *, status_code=None, headers=None, exception=None, error_code=None, body=None):
+        """按渠道冻结策略匹配规则。
+
+        body 是 condition="body" 的上游响应体上下文（原文 str / dict / 候选 list）——
+        不传时响应体规则一律跳过，所以失败收口处必须把上游响应体带进来。
+        """
         try:
             from limit_policy_store import get_effective_provider_policy_sync, match_freeze_rules
             policy = get_effective_provider_policy_sync(self.provider_name)
-            return match_freeze_rules(policy.get("freeze_policy"), status_code=status_code, headers=headers, exception=exception, error_code=error_code)
+            return match_freeze_rules(policy.get("freeze_policy"), status_code=status_code, headers=headers, exception=exception, error_code=error_code, body=body)
         except Exception:
             return None
 

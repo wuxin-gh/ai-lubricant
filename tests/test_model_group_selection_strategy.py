@@ -216,7 +216,7 @@ def _setup_two_members_two_accounts(monkeypatch, strategy):
     a2 = _StubAccountClient("u2", weight=1, priority=1)
     pool.clients = [a1, a2]
     monkeypatch.setattr(ModelClientPool, "_provider_pools", {"p1": pool})
-    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, m: _async_true()))
+    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, p, m: _async_true()))
     monkeypatch.setattr(ModelClientPool, "_model_provider_quota_available", classmethod(lambda cls, m, p: True))
     monkeypatch.setattr(ModelClientPool, "_candidate_weight", classmethod(lambda cls, p, c, m: {"score": 1.0, "weight": c.weight, "channel_score": 1.0, "priority_factor": 1.0, "quota_factor": 1.0, "headroom_factor": 1.0}))
     return a1, a2
@@ -243,7 +243,7 @@ def test_media_operation_filters_chat_only_provider(monkeypatch):
     pool1.clients = [chat_only]
     pool2.clients = [image_account]
     monkeypatch.setattr(ModelClientPool, "_provider_pools", {"p1": pool1, "p2": pool2})
-    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, m: _async_true()))
+    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, p, m: _async_true()))
     monkeypatch.setattr(ModelClientPool, "_model_provider_quota_available", classmethod(lambda cls, m, p: True))
     monkeypatch.setattr(ModelClientPool, "_candidate_weight", classmethod(lambda cls, p, c, m: {"score": 1.0, "weight": c.weight, "channel_score": 1.0, "priority_factor": 1.0, "quota_factor": 1.0, "headroom_factor": 1.0}))
     monkeypatch.setattr(ModelClientPool, "_weighted_pick", classmethod(lambda cls, candidates: candidates[0]))
@@ -288,7 +288,7 @@ def test_explicit_route_retries_another_account_in_same_entry(monkeypatch):
     pool = type("Pool", (), {})()
     pool.clients = [first, second]
     monkeypatch.setattr(ModelClientPool, "_provider_pools", {"p1": pool})
-    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, m: _async_true()))
+    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, p, m: _async_true()))
     monkeypatch.setattr(ModelClientPool, "_model_provider_quota_available", classmethod(lambda cls, m, p: True))
 
     import asyncio
@@ -315,7 +315,7 @@ def test_random_member_strategy_picks_different_start_member_across_calls(monkey
     pool2 = type("Pool", (), {})()
     pool2.clients = [_StubAccountClient("u2", weight=1, priority=0)]
     monkeypatch.setattr(ModelClientPool, "_provider_pools", {"p1": pool1, "p2": pool2})
-    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, m: _async_true()))
+    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, p, m: _async_true()))
     monkeypatch.setattr(ModelClientPool, "_model_provider_quota_available", classmethod(lambda cls, m, p: True))
 
     # 第一次 shuffle 反转列表（p2 优先），第二次不反转（p1 优先）
@@ -361,7 +361,7 @@ def test_explicit_route_uses_candidate_weight_without_legacy_override(monkeypatc
     account = _StubAccountClient("u1", weight=10, priority=9)
     pool.clients = [account]
     monkeypatch.setattr(ModelClientPool, "_provider_pools", {"p1": pool})
-    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, m: _async_true()))
+    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, p, m: _async_true()))
     monkeypatch.setattr(ModelClientPool, "_model_provider_quota_available", classmethod(lambda cls, m, p: True))
     monkeypatch.setattr(
         ModelClientPool,
@@ -415,7 +415,7 @@ def _setup_group_provider_routes(monkeypatch, strategy, providers):
         pool.clients = [_StubAccountClient(f"u-{provider}", weight=1, priority=0, provider_name=provider)]
         pools[provider] = pool
     monkeypatch.setattr(ModelClientPool, "_provider_pools", pools)
-    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, m: _async_true()))
+    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, p, m: _async_true()))
     monkeypatch.setattr(ModelClientPool, "_model_provider_quota_available", classmethod(lambda cls, m, p: True))
 
 

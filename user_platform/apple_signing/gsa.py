@@ -29,7 +29,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from . import anisette, tls
-from .errors import GsaError
+from .errors import GsaError, GsaTransientError
 
 # Apple 变体 SRP：SHA-256、2048-bit group、x 计算不含用户名。
 srp.rfc5054_enable()
@@ -39,16 +39,62 @@ _GS_LOOKUP = "https://gsa.apple.com/grandslam/GsService2/lookup"
 _XCODE_APP_INFO = "com.apple.gs.xcode.auth"
 _TIMEOUT = 30
 
+# 客户端身份（X-Mme-Client-Info）：Apple 的取舍在反复横跳，不再硬编码死一个——
+# 走「Windows 先行 + 遇拒自动换另一套」的自适应（见 _gs_request 的 _switch_identity）。
+# 历史：2026-10-12 起 GSA 边缘节点拒「anisette 由 Android 库生成、却报 Mac+Xcode
+# 身份」的组合，所有账号/网络第一个请求就回 -80045（AltStore/SideStore/iloader
+# 一起中招，iPASide CHANGELOG 记载）；改成 Windows 身份后同一个不存在的账号从
+# -80045 变成普通的 -20970「账号信息有误」。2026-11-13 又实测到反过来的风向：
+# GsService2 对 Windows 身份直接回 WAF 403（HTML，不是 GSA 应答），Mac 身份反而
+# 拿到正常 plist——规则再次翻转。所以登录请求遇「非 GSA 应答的 4xx/5xx」或
+# plist ec=-80045 都会切另一套身份重试一次，可用身份 sticky 到进程内，保证同一
+# session 后续请求（2FA/开发者服务）沿用同一身份。
+CLIENT_INFO_WINDOWS = "<Windows> <Windows;10.0;19045> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+
+# mid provisioning 端点（midStart/finishMachineProvisioning）恰好相反：**只要
+# Mac 身份**——Windows 身份被回 -29003「environment mismatch」（HTTP 401）。
+# 2026-11-13 实测（手动 WS provisioning 逐头试）：GSA 登录与 mid 供应是两个
+# 独立校验域，各用各的身份串不触发风控（本机 anisette 库 provisioning 一直是
+# Mac 身份，也佐证）。见 remote_anisette._base_request_headers。
+CLIENT_INFO_MAC = "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+
 # isideload GrandSlam base_headers：URL bag / gsService / mid / 2FA 端点的公共
-# 底座头。anisette 三头不进 HTTP 头——它们只随 cpd 走 body（isideload 同款）。
+# 底座头。anisette 三头**必须同时进 HTTP 头**（2026-11-23 实测定案：Apple 边缘
+# WAF 只认 HTTP 头里的 anisette，只随 cpd 走 body 会被 503 拦——这正是 11-21/23
+# 自动重登连败的根因；不带 X-Mme-Client-Info 的裸请求反而能拿 401/403 正常应答，
+# 证明不是 IP 被封，是请求特征被拦）。cpd body 继续保留（GsService2 仍要读它）。
 _BASE_HEADERS = {
     "Content-Type": "text/x-xml-plist",
     "Accept": "text/x-xml-plist",
-    "X-Mme-Client-Info": "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+    "X-Mme-Client-Info": CLIENT_INFO_WINDOWS,
     "User-Agent": "akd/1.0 CFNetwork/808.1.4",
     "X-Xcode-Version": "27.0 (27A5218g)",
     "X-Apple-App-Info": _XCODE_APP_INFO,
 }
+
+# 当前生效的 GSA 身份（Windows ↔ Mac 自适应切换后 sticky）。_BASE_HEADERS 是
+# 唯一出口（_base_request_headers 每次现拷），切身份即改这一个键。
+_ACTIVE_IDENTITY = CLIENT_INFO_WINDOWS
+
+
+def _switch_identity(used: str) -> bool:
+    """切到另一套身份串并 sticky；已经是另一套（并发请求已切过）则返回 False。"""
+    global _ACTIVE_IDENTITY
+    other = CLIENT_INFO_MAC if used == CLIENT_INFO_WINDOWS else CLIENT_INFO_WINDOWS
+    if other == used:
+        return False
+    _ACTIVE_IDENTITY = other
+    _BASE_HEADERS["X-Mme-Client-Info"] = other
+    return True
+
+
+def _is_gsa_plist(content: bytes) -> bool:
+    """响应是不是 GSA 的 plist 应答（WAF 的 403/503 是 HTML，解析必然失败）。"""
+    try:
+        plistlib.loads(content)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 # URL bag（isideload GrandSlam::new 启动取一次）：所有端点动态取，不硬编码——
 # 2FA 的 trustedDeviceSecondaryAuth/validateCode、gsService、mid 端点全在里面。
@@ -64,6 +110,12 @@ def _fetch_url_bag() -> dict[str, Any]:
     if _url_bag is not None:
         return _url_bag
     status, _hdrs, content = _http("GET", _GS_LOOKUP, _base_request_headers(), b"")
+    # 非 plist 应答（WAF HTML 403/503）= Apple 边缘拦截，瞬断可重试；不能当
+    # 「凭证失效」——URL bag 都不给开时重登同样必败。
+    if not _is_gsa_plist(content):
+        raise GsaTransientError(
+            f"URL bag 请求被 Apple 边缘拒绝 (HTTP {status})：{content[:200]!r}"
+        )
     if status >= 400:
         raise GsaError(f"URL bag 请求失败 (HTTP {status})：{content[:200]!r}")
     urls = plistlib.loads(content).get("urls")
@@ -91,14 +143,18 @@ def _http(method: str, url: str, headers: dict[str, str], body: bytes) -> tuple[
     """
     with requests.Session() as session:
         session.trust_env = False
-        resp = session.request(
-            method,
-            url,
-            headers=headers,
-            data=body,
-            timeout=_TIMEOUT,
-            verify=tls.ca_bundle(),
-        )
+        try:
+            resp = session.request(
+                method,
+                url,
+                headers=headers,
+                data=body,
+                timeout=_TIMEOUT,
+                verify=tls.ca_bundle(),
+            )
+        except requests.RequestException as exc:
+            # 连接/超时等传输层失败同样是瞬断：自动重登按可重试处理，不标凭证死亡。
+            raise GsaTransientError(f"Apple GSA 网络请求失败：{exc}") from exc
     return resp.status_code, dict(resp.headers), resp.content
 
 _PLIST_PROLOG = (
@@ -130,6 +186,20 @@ def _cpd(headers: dict[str, str]) -> dict[str, Any]:
     }
 
 
+def _anisette_http_headers(headers: dict[str, str]) -> dict[str, str]:
+    """anisette 头的 HTTP 侧副本（与 _twofa_headers 同口径）。
+
+    2026-11-23 实测：Apple 边缘 WAF 对 gsService 的 SRP 端点只认 HTTP 头里的
+    anisette——缺 ``X-Apple-I-MD-M`` 直接 503（cpd body 里有也不行）。带齐三头
+    （MD / MD-M / Device-Id）+ RINFO 立刻放行。
+    """
+    out: dict[str, str] = {}
+    for key in ("X-Mme-Device-Id", "X-Apple-I-MD", "X-Apple-I-MD-M"):
+        out[key] = headers.get(key, "")
+    out["X-Apple-I-MD-RINFO"] = headers.get("X-Apple-I-MD-RINFO", "")
+    return out
+
+
 def _gs_request(params: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
     # cpd 必须作为 Request 下的嵌套字典（"cpd": {...}），不可把它的字段平铺进
     # Request——isideload plist!{ "Request": {"cpd": cpd, ...}}。
@@ -137,11 +207,38 @@ def _gs_request(params: dict[str, Any], headers: dict[str, str]) -> dict[str, An
     request_body = dict(params)
     request_body["cpd"] = _cpd(headers)
     body = {"Header": {"Version": "1.0.1"}, "Request": request_body}
-    status, _hdrs, content = _http("POST", _bag_url("gsService"), _base_request_headers(), plistlib.dumps(body))
+    payload = plistlib.dumps(body)
+    anisette_headers = _anisette_http_headers(headers)
+
+    # 身份自适应：Apple 对 X-Mme-Client-Info 的校验规则反复翻转（见模块头注释）。
+    # 遇「非 GSA 应答」（WAF 的 HTML 403/503）或 plist ec=-80045，换另一套身份
+    # 重试一次；换成功后 sticky，后续请求直接用可用的那套。至多重试一次——
+    # 两个身份都被拒时再试也是白打。
+    used = _ACTIVE_IDENTITY
+    req_headers = {**_base_request_headers(), **anisette_headers}
+    status, _hdrs, content = _http("POST", _bag_url("gsService"), req_headers, payload)
+    retry = False
     if status >= 400:
+        retry = not _is_gsa_plist(content)  # WAF HTML：身份被边缘节点直接拒
+    elif not _is_gsa_plist(content):
+        retry = True  # 200 但不是 plist：同样不是 GSA 应答
+    else:
+        status_block = plistlib.loads(content).get("Response", {}).get("Status", {})
+        retry = str(status_block.get("ec")) == "-80045"
+    if retry and _switch_identity(used):
+        req_headers = {**_base_request_headers(), **anisette_headers}
+        status, _hdrs, content = _http("POST", _bag_url("gsService"), req_headers, payload)
+
+    if status >= 400 or not _is_gsa_plist(content):
         from . import anisette as _a
         src = "远程" if _a._remote_server else "本地库"
-        raise GsaError(f"Apple GSA 请求失败 (HTTP {status}，anisette 来源: {src})：{content[:200]!r}")
+        msg = f"Apple GSA 请求失败 (HTTP {status}，anisette 来源: {src})：{content[:200]!r}"
+        # WAF HTML / 非 plist 应答 = Apple 边缘拦截（IP 级风控），瞬断可重试；
+        # 正常 GSA plist 错误码才是账号/凭证问题。二者必须分开——把前者当
+        # 「会话过期」会误导用户去重登，而重登同样被拦。
+        if not _is_gsa_plist(content):
+            raise GsaTransientError(msg)
+        raise GsaError(msg)
     return plistlib.loads(content)["Response"]
 
 

@@ -40,47 +40,62 @@ _PRIVILEGED_ROLES = {"admin"}
 NOTIFY_CENTER_KIND = "notify_center"
 NOTIFY_CENTER_NAME = "通知中心"
 MOBILE_PUSH_KIND = "mobile_push"
+# 平台 Bot 渠道（统一接收端，target_id = mc_bots.id）；投递与测试走
+# bots.framework.deliver_notification（注册表通道 send_text），无 webhook_url。
+BOT_KIND = "bot"
 
-# Static notify event catalogue. Each entry carries a one-level ``category`` and
-# an ``owner_scope`` ("platform" = admin-only, "user" = configurable on the
-# user-side console). Legacy upstream types (task.*/vm.*/quota.*) are kept so
-# existing subscriptions and history do not break; new typed events are added
-# alongside them (spec: preserve prior events, don't discard).
+# Static notify event catalogue — 前端「添加事件」弹框的数据源。
+#
+# 两级结构：``category`` = 一级菜单（事件分类），``type`` = 二级菜单（具体事件）。
+# 只收录**真有发射点**的事件：目录里放一个没人发的事件，用户订阅了也永远收不到，
+# 等于在弹框里留死选项（2026-10 清理：vm.* / quota.* / account.unfrozen / model.new /
+# task.failed|idle|deleted|scheduled_failed 均无发射点，已移除）。
+#
+# ``owner_scope``："platform" = 运维分组的「系统通知」（平台/系统类事件：供应商、
+# 模型、DDNS、版本、安全……），"user" = 用户分组的「通知中心」（个人事件：任务、
+# 节点、iOS 设备）。两处分组的配置入口互不可见对方的事件。
 NOTIFY_EVENT_TYPES = (
-    # 账号
-    {"type": "account.frozen", "name": "账号已冻结", "category": "account", "owner_scope": "platform"},
-    {"type": "account.unfrozen", "name": "账号已解冻", "category": "account", "owner_scope": "platform"},
-    {"type": "account.created", "name": "账号新增", "category": "account", "owner_scope": "platform"},
-    {"type": "account.init_failed", "name": "账号初始化失败", "category": "account", "owner_scope": "platform"},
-    {"type": "account.logged_out", "name": "账号已退登", "category": "account", "owner_scope": "platform"},
-    # 渠道
+    # ── 供应商账号（系统通知：配置入口在运维分组的「系统通知」，个人侧不配）──
+    {"type": "account.frozen", "name": "供应商账号已冻结", "category": "account", "owner_scope": "platform"},
+    {"type": "account.credential_invalid", "name": "供应商账号凭证已失效", "category": "account", "owner_scope": "platform"},
+    {"type": "account.quota_exhausted", "name": "供应商账号额度已用尽", "category": "account", "owner_scope": "platform"},
+    {"type": "account.created", "name": "供应商账号新增", "category": "account", "owner_scope": "platform"},
+    {"type": "account.init_failed", "name": "供应商账号初始化失败", "category": "account", "owner_scope": "platform"},
+    {"type": "account.logged_out", "name": "供应商账号已退登", "category": "account", "owner_scope": "platform"},
+    # ── 供应商 ──
     {"type": "channel.frozen", "name": "渠道已冻结", "category": "channel", "owner_scope": "platform"},
     {"type": "channel.created", "name": "渠道已创建", "category": "channel", "owner_scope": "platform"},
-    # 密钥
+    # ── 模型（自动拉取才发，手动刷新不发；系统通知）──
+    {"type": "model.added", "name": "模型已新增", "category": "model", "owner_scope": "platform"},
+    {"type": "model.removed", "name": "模型已下线", "category": "model", "owner_scope": "platform"},
+    # ── 密钥 ──
     {"type": "api_key.created", "name": "密钥已创建", "category": "api_key", "owner_scope": "platform"},
     {"type": "api_key.modified", "name": "密钥已修改", "category": "api_key", "owner_scope": "platform"},
     {"type": "api_key.usage_threshold", "name": "密钥用量达阈值", "category": "api_key", "owner_scope": "platform"},
-    # 模型 / 节点 / 安全
-    {"type": "model.new", "name": "发现新模型", "category": "model", "owner_scope": "platform"},
-    {"type": "node.new_version", "name": "节点有新版本", "category": "node", "owner_scope": "platform"},
+    # ── 节点 ──
     {"type": "node.online", "name": "节点已上线", "category": "node", "owner_scope": "user"},
+    # ── 版本发布（各端升级包，管理端盯这些决定要不要通知运维）──
+    {"type": "node.new_version", "name": "节点有新版本", "category": "release", "owner_scope": "platform"},
+    {"type": "server.new_version", "name": "服务端有新版本", "category": "release", "owner_scope": "platform"},
+    {"type": "mobile.new_version", "name": "移动端有新版本", "category": "release", "owner_scope": "platform"},
+    {"type": "device_control.new_version", "name": "设备控制有新版本", "category": "release", "owner_scope": "platform"},
+    # ── iOS 设备与签名 ──
+    {"type": "ios.wda.auto_renew_failed", "name": "iOS 签名自动续期失败", "category": "device", "owner_scope": "user"},
+    {"type": "ios.wda.apple_session_expired", "name": "Apple ID 会话已过期", "category": "device", "owner_scope": "user"},
+    # ── 市场 ──
+    {"type": "marketplace.publish_failed", "name": "市场发布失败", "category": "marketplace", "owner_scope": "platform"},
+    # ── 安全 ──
     {"type": "security.warning", "name": "安全告警", "category": "security", "owner_scope": "platform"},
-    # 系统
+    # ── 系统 ──
     {"type": "log.cleanup_done", "name": "日志清理完成", "category": "system", "owner_scope": "platform"},
     {"type": "log.cleanup_failed", "name": "日志清理失败", "category": "system", "owner_scope": "platform"},
-    # 任务（用户侧）
-    {"type": "task.created", "name": "任务创建", "category": "task", "owner_scope": "user"},
-    {"type": "task.ended", "name": "任务结束", "category": "task", "owner_scope": "user"},
-    {"type": "task.failed", "name": "任务失败", "category": "task", "owner_scope": "user"},
-    {"type": "task.paused", "name": "任务暂停", "category": "task", "owner_scope": "user"},
-    {"type": "task.idle", "name": "任务停留", "category": "task", "owner_scope": "user"},
-    {"type": "task.deleted", "name": "任务已删除", "category": "task", "owner_scope": "user"},
-    # 旧事件保留（历史订阅/记录不失效）
-    {"type": "vm.expiring_soon", "name": "虚拟机即将到期", "category": "task", "owner_scope": "user"},
-    {"type": "quota.refreshed", "name": "配额刷新", "category": "task", "owner_scope": "user"},
-    {"type": "quota.basic_exhausted", "name": "基础配额耗尽", "category": "task", "owner_scope": "user"},
-    {"type": "quota.pro_exhausted", "name": "Pro 配额耗尽", "category": "task", "owner_scope": "user"},
-    {"type": "quota.ultra_exhausted", "name": "Ultra 配额耗尽", "category": "task", "owner_scope": "user"},
+    # ── 任务（用户侧；task.ended 由 node_server/task_finalize 发）──
+    {"type": "task.created", "name": "任务已创建", "category": "task", "owner_scope": "user"},
+    {"type": "task.ended", "name": "任务已结束", "category": "task", "owner_scope": "user"},
+    {"type": "task.paused", "name": "任务已暂停", "category": "task", "owner_scope": "user"},
+    # ── 域名解析（系统通知：DDNS 是运维资源，归平台桶配置）──
+    {"type": "ddns.changed", "name": "DDNS 解析变更", "category": "ddns", "owner_scope": "platform"},
+    {"type": "ddns.failed", "name": "DDNS 同步失败", "category": "ddns", "owner_scope": "platform"},
 )
 
 
@@ -537,6 +552,20 @@ class NotifyService:
             return True, ""
         if not channel.enabled:
             return False, "渠道已禁用"
+        # 平台 Bot 渠道：走 Bot 框架主动发送（target_id = mc_bots.id），与 outbox
+        # 投递同一条 deliver_notification 路径，不需要 webhook_url。
+        if channel.kind == BOT_KIND:
+            from .models_bot import Bot
+            from .bots import framework as bot_framework
+
+            bot = await Bot.get_or_none(id=str(channel.target_id or ""))
+            if bot is None:
+                return False, "绑定的 Bot 不存在（可能已删除）"
+            return await bot_framework.deliver_notification(
+                bot,
+                title="通知渠道测试",
+                message="这是一条来自平台的测试消息，收到即表示配置正确。",
+            )
         from .notify_dispatch import send_test
 
         return await send_test(
@@ -553,12 +582,19 @@ class NotifyService:
     def list_event_types(self, *, owner_scope: str | None = None) -> list[dict]:
         """Static list of supported notify event types (no DB access).
 
-        ``owner_scope="user"`` returns only user-configurable events (task/node
-        online), so the console cannot subscribe to admin-only platform events.
+        ``owner_scope`` filters by where the event may be subscribed:
+        - ``"platform"`` → entries whose scope is ``platform`` **or** ``both``
+        - ``"user"``     → entries whose scope is ``user`` **or** ``both``
+        ``both`` means the same event is configurable in the admin console and
+        the user console (e.g. supplier account/model events, which both sides
+        care about). ``None`` returns everything.
         """
         items = [dict(item) for item in NOTIFY_EVENT_TYPES]
         if owner_scope:
-            items = [it for it in items if it.get("owner_scope") == owner_scope]
+            items = [
+                it for it in items
+                if it.get("owner_scope") == owner_scope or it.get("owner_scope") == "both"
+            ]
         return items
 
     # ---- Configured events (primary path: event entity + channel bindings) ----
@@ -795,13 +831,13 @@ class NotifyService:
     @staticmethod
     def _event_allowed(event_type: str, owner_type: str) -> bool:
         """Platform owners may subscribe to any event; user/team owners only to
-        events flagged ``owner_scope='user'`` (task/node online)."""
+        events flagged ``owner_scope`` user or both."""
         entry = next((e for e in NOTIFY_EVENT_TYPES if e["type"] == event_type), None)
         if entry is None:
             return False
         if owner_type == "platform":
             return True
-        return entry.get("owner_scope") == "user"
+        return entry.get("owner_scope") in ("user", "both")
 
     # ---- Mobile push devices (mobile_push channel kind) --------------------
 

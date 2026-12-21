@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>出网代理</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 0; font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; color: #182033; background: #f4f6f9; }
+    .wrap { max-width: 860px; margin: 0 auto; padding: 20px 24px 40px; }
+    h1 { font-size: 18px; font-weight: 700; margin: 0; }
+    .topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+    .topbar .acts { display: flex; gap: 8px; }
+    .topbar button { height: 32px; padding: 0 14px; font-size: 13px; font-weight: 500; border-radius: 8px; background: #fff; color: #182033; border: 1px solid rgba(18, 24, 38, .12); box-shadow: 0 1px 2px rgba(0, 0, 0, .04); cursor: pointer; transition: all .12s ease; }
+    .topbar button:hover { border-color: rgba(18, 24, 38, .22); background: #fafbfc; }
+    .topbar button.primary { background: #168456; color: #fff; border-color: #168456; }
+    .topbar button.primary:hover { background: #14754c; }
+
+    .proxy-state { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; padding: 12px 16px; border-radius: 11px; font-size: 13px; border: 1px solid rgba(18, 24, 38, .08); background: #fff; }
+    .proxy-state.on { border-color: rgba(24, 160, 88, .35); background: rgba(24, 160, 88, .06); }
+    .proxy-state .dot { width: 9px; height: 9px; border-radius: 50%; background: #cbd2db; flex: 0 0 auto; }
+    .proxy-state.on .dot { background: #16a34a; box-shadow: 0 0 0 3px rgba(22, 163, 74, .15); }
+    .proxy-state .who { color: #6b7280; font-size: 12px; margin-left: auto; }
+
+    .proxy-list { display: flex; flex-direction: column; gap: 10px; }
+    .proxy-row { display: flex; align-items: center; gap: 14px; padding: 14px 16px; border: 1px solid rgba(18, 24, 38, .08); border-radius: 12px; background: #fff; transition: border-color .15s ease, box-shadow .15s ease; }
+    .proxy-row:hover { border-color: rgba(18, 24, 38, .16); box-shadow: 0 2px 6px rgba(0, 0, 0, .05); }
+    .proxy-row.active { border-color: rgba(24, 160, 88, .45); background: rgba(24, 160, 88, .03); }
+    .proxy-row .ic { flex: 0 0 auto; width: 38px; height: 38px; border-radius: 10px; background: #f0f2f5; display: flex; align-items: center; justify-content: center; font-size: 18px; }
+    .proxy-row .meta { flex: 1; min-width: 0; }
+    .proxy-row .u { font-weight: 650; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .proxy-row .d { font-size: 12px; color: #6b7280; margin-top: 2px; }
+    .proxy-row .acts { display: flex; gap: 8px; flex: 0 0 auto; }
+    .proxy-row .acts button { height: 30px; padding: 0 12px; font-size: 12px; border-radius: 7px; background: #eef1f5; color: #182033; box-shadow: none; border: none; cursor: pointer; }
+    .proxy-row .acts button:hover { background: #e3e8ee; }
+    .proxy-row .acts button.apply { background: #182033; color: #fff; }
+    .proxy-row .acts button.apply:hover { background: #28324a; }
+    .proxy-row .acts button.busy { background: #16a34a; color: #fff; cursor: default; }
+    .proxy-empty { color: #6b7280; font-size: 13px; padding: 40px 2px; text-align: center; background: #fff; border: 1px dashed rgba(18, 24, 38, .15); border-radius: 12px; }
+    .proxy-hint { color: #9aa3af; font-size: 12px; padding: 16px 2px 0; line-height: 1.6; }
+
+    /* 独立编辑页：与列表页互斥切换，自带顶部操作栏 */
+    .edit-view { background: #fff; border: 1px solid rgba(18, 24, 38, .1); border-radius: 14px; overflow: hidden; }
+    .edit-topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 13px 20px; border-bottom: 1px solid rgba(18, 24, 38, .07); background: #fafbfc; }
+    .edit-title { font-weight: 700; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .edit-actions { display: flex; gap: 8px; flex: 0 0 auto; }
+    .edit-actions button { height: 34px; padding: 0 18px; font-size: 13px; font-weight: 500; border-radius: 8px; border: none; cursor: pointer; background: #eef1f5; color: #182033; }
+    .edit-actions button:hover { background: #e3e8ee; }
+    .edit-actions button.primary { background: #168456; color: #fff; }
+    .edit-actions button.primary:hover { background: #14754c; }
+    .edit-actions button.danger { background: #fdecec; color: #b3261e; }
+    .edit-actions button.danger:hover { background: #fbe0e0; }
+    .edit-body { padding: 18px 20px 20px; }
+
+    .pf { margin-bottom: 14px; }
+    .pf > label { display: block; color: #5f6b7a; font-size: 11px; font-weight: 600; margin-bottom: 6px; letter-spacing: .02em; text-transform: uppercase; }
+    .pf input, .pf select, .pf textarea { width: 100%; height: 34px; border: 1px solid rgba(18, 24, 38, .15); border-radius: 8px; padding: 0 11px; font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; background: #fff; transition: border-color .15s ease, box-shadow .15s ease; }
+    .pf input:focus, .pf select:focus, .pf textarea:focus { border-color: #168456; outline: none; box-shadow: 0 0 0 3px rgba(22, 132, 86, .12); }
+    .pf textarea { height: 80px; padding: 8px 11px; resize: vertical; line-height: 1.5; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .pf .help { color: #9aa3af; font-size: 11px; line-height: 1.5; margin-top: 5px; }
+    .pf-3 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .pf-hint { color: #9aa3af; font-size: 12px; line-height: 1.5; margin: -6px 0 14px; }
+
+    .type-seg { display: flex; flex-wrap: wrap; gap: 8px; }
+    .type-seg button { flex: 1 1 auto; min-width: 96px; height: 36px; font-size: 13px; border-radius: 9px; background: #f0f2f5; color: #5f6b7a; box-shadow: none; border: 1px solid transparent; cursor: pointer; transition: all .12s ease; }
+    .type-seg button:hover { background: #e6eaf0; }
+    .type-seg button.on { background: #182033; color: #fff; border-color: #182033; }
+
+    /* 分流规则：一排一条，独立滚动区 */
+    .rules-toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+    .rule-search-input { flex: 1 1 auto; min-width: 0; height: 32px; border: 1px solid rgba(18, 24, 38, .15); border-radius: 8px; padding: 0 11px; font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; background: #fff; }
+    .rule-search-input:focus { border-color: #168456; outline: none; box-shadow: 0 0 0 3px rgba(22, 132, 86, .12); }
+    .rule-search-count { flex: 0 0 auto; font-size: 12px; color: #9aa3af; }
+    .rule-add { flex: 0 0 auto; height: 32px; padding: 0 14px; border: 1px solid rgba(18, 24, 38, .18); border-radius: 8px; background: #fff; color: #182033; font-size: 13px; cursor: pointer; }
+    .rule-add:hover { border-color: #168456; color: #168456; background: rgba(22, 132, 86, .03); }
+
+    .rules-scroll { max-height: 46vh; overflow-y: auto; border: 1px solid rgba(18, 24, 38, .08); border-radius: 10px; padding: 6px; background: #fff; }
+    .rule-list { display: flex; flex-direction: column; gap: 6px; }
+    .rule-row { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid rgba(18, 24, 38, .1); border-radius: 9px; background: #fafbfc; }
+    .rule-row .idx { flex: 0 0 auto; font: 11px ui-monospace, monospace; color: #9aa3af; min-width: 18px; text-align: center; }
+    .rule-row .rtype { flex: 0 0 104px; height: 30px; font-size: 12px; border: 1px solid rgba(18, 24, 38, .15); border-radius: 7px; padding: 0 8px; background: #fff; }
+    .rule-row .rpat { flex: 1 1 auto; min-width: 0; height: 30px; font-size: 12px; border: 1px solid rgba(18, 24, 38, .15); border-radius: 7px; padding: 0 9px; background: #fff; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .rule-row .rarrow { flex: 0 0 auto; color: #9aa3af; font-size: 12px; }
+    .rule-row .rtgt { flex: 0 0 180px; min-width: 0; height: 30px; font-size: 12px; border: 1px solid rgba(18, 24, 38, .15); border-radius: 7px; padding: 0 8px; background: #fff; }
+    .rule-row .rtype:focus, .rule-row .rpat:focus, .rule-row .rtgt:focus { border-color: #168456; outline: none; box-shadow: 0 0 0 3px rgba(22, 132, 86, .12); }
+    .rule-row .rc-del { flex: 0 0 30px; height: 30px; padding: 0; background: #fef2f2; color: #b3261e; border: none; border-radius: 7px; font-size: 15px; line-height: 1; cursor: pointer; }
+    .rule-row .rc-del:hover { background: #fde8e8; }
+    /* 裸 TLD 通配诊断行：*.google 这类只匹配 .google 结尾主机，常被误当域名后缀用 */
+    .rule-row-wrap { display: flex; flex-direction: column; gap: 4px; }
+    .rule-warn { font-size: 11px; line-height: 1.5; color: #b45309; background: rgba(245, 158, 11, .08); border: 1px solid rgba(245, 158, 11, .25); border-radius: 6px; padding: 5px 9px; }
+    .rule-warn[hidden] { display: none; }
+    .rule-empty { color: #9aa3af; font-size: 12px; text-align: center; padding: 14px; }
+
+    .imp-item { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid rgba(18, 24, 38, .08); border-radius: 11px; background: #fff; cursor: pointer; transition: border-color .12s ease, background .12s ease; }
+    .imp-item:hover { border-color: rgba(18, 24, 38, .18); }
+    .imp-item.on { border-color: rgba(22, 132, 86, .35); background: rgba(22, 132, 86, .04); }
+    .imp-item input { flex: 0 0 auto; width: 17px; height: 17px; margin: 0; accent-color: #168456; }
+    .imp-item .meta { flex: 1; min-width: 0; }
+    .imp-item .u { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .imp-item .d { font-size: 12px; color: #6b7280; }
+    .imp-badge { flex: 0 0 auto; font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 20px; background: #eef1f5; color: #5f6b7a; }
+    .imp-badge.fixed { background: #e0f2fe; color: #0369a1; }
+    .imp-badge.auto { background: #ede9fe; color: #6d28d9; }
+    .imp-badge.pac { background: #fef3c7; color: #b45309; }
+    .imp-badge.direct { background: #f0fdf4; color: #15803d; }
+    .imp-badge.system { background: #f1f5f9; color: #475569; }
+    .imp-src { display: flex; align-items: center; gap: 12px; padding: 16px; border: 1px solid rgba(18, 24, 38, .1); border-radius: 12px; background: #fff; cursor: pointer; margin-bottom: 10px; transition: border-color .12s ease, box-shadow .12s ease; }
+    .imp-src:hover { border-color: rgba(18, 24, 38, .2); box-shadow: 0 2px 6px rgba(0, 0, 0, .05); }
+    .imp-src .ic { flex: 0 0 auto; width: 42px; height: 42px; border-radius: 11px; background: #f0f2f5; display: flex; align-items: center; justify-content: center; font-size: 20px; }
+    .imp-src .meta { flex: 1; min-width: 0; }
+    .imp-src .u { font-weight: 650; font-size: 14px; }
+    .imp-src .d { font-size: 12px; color: #6b7280; margin-top: 2px; }
+    .imp-src .chev { color: #9aa3af; font-size: 20px; }
+
+    .toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%) translateY(8px); z-index: 1100; background: #182033; color: #fff; font-size: 13px; line-height: 1.4; padding: 11px 18px; border-radius: 10px; box-shadow: 0 8px 24px rgba(15, 23, 42, .3); opacity: 0; transition: opacity .18s ease, transform .18s ease; pointer-events: none; max-width: 80%; text-align: center; }
+    .toast.on { opacity: 1; transform: translateX(-50%) translateY(0); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <!-- 列表页 -->
+    <div id="listView">
+      <div class="topbar">
+        <h1>出网代理</h1>
+        <span class="acts">
+          <button id="proxyImportBtn">导入</button>
+          <button id="proxyRestore">还原直连</button>
+          <button id="proxyNewBtn" class="primary">＋ 新增配置</button>
+        </span>
+      </div>
+      <input type="file" id="proxyImportFile" accept=".bak,.json,application/json" hidden>
+      <div id="proxyState" class="proxy-state">
+        <span class="dot"></span>
+        <span id="proxyStateText">未启用</span>
+        <span class="who" id="proxyStateWho"></span>
+      </div>
+      <div id="proxyList" class="proxy-list"></div>
+      <div id="proxyHint" class="proxy-hint">切换后本浏览器全部请求走所选代理。管理端下发的代理（租约）到期会自动还原；你手动切换的优先级最高。</div>
+    </div>
+
+    <!-- 独立编辑页（编辑 / 新增 / 导入向导共用，与列表页互斥切换） -->
+    <div id="editView" class="edit-view" hidden>
+      <div class="edit-topbar">
+        <div class="edit-title" id="editTitle"></div>
+        <div class="edit-actions" id="editActions"></div>
+      </div>
+      <div class="edit-body" id="editBody"></div>
+    </div>
+  </div>
+  <div id="proxyToast" class="toast"></div>
+  <!-- proxy_match.js：PAC 匹配语义唯一实现（background/proxy.js 与本页共用），
+       匹配测试推演与真实 PAC 同源，避免两份手写语义漂移。 -->
+  <script src="proxy_match.js"></script>
+  <script src="proxy_window.js"></script>
+</body>
+</html>

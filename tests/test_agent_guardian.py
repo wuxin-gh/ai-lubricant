@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from agent.guardian import GOAL_CONTINUATION_PROMPT, GOAL_WRAP_UP_PROMPT, Guardian
+from agent_service_v2.guardian import GOAL_CONTINUATION_PROMPT, GOAL_WRAP_UP_PROMPT, Guardian
 from db import PostgresClient
 
 

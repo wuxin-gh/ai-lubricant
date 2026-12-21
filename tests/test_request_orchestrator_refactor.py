@@ -10,6 +10,7 @@ import pytest
 from fastapi import HTTPException
 
 import main
+from llm.gateway import endpoints as _gw
 from rate_limiter import ModelClientPool
 
 
@@ -40,7 +41,7 @@ def _patch_common(monkeypatch, *, retries=1):
     monkeypatch.setattr(main.config.Config, "stream_incomplete_error_enabled", lambda: False)
     monkeypatch.setattr(main.config.Config, "get_rate_limit_status_codes", lambda provider: asyncio.sleep(0, result=[]))
     monkeypatch.setattr(main.config.Config, "get_non_retryable_parameter_errors", lambda: {})
-    monkeypatch.setattr(main, "_request_defaults_from_metadata", _empty_defaults)
+    monkeypatch.setattr(_gw, "_request_defaults_from_metadata", _empty_defaults)
     monkeypatch.setattr(ModelClientPool, "get_model_providers", lambda model: ["p"])
     monkeypatch.setattr(ModelClientPool, "resolve_upstream_id", lambda provider, model: model)
     monkeypatch.setattr(ModelClientPool, "record_channel_failure", lambda *a, **k: None)
@@ -49,7 +50,7 @@ def _patch_common(monkeypatch, *, retries=1):
     monkeypatch.setattr(ModelClientPool, "record_channel_ttft", lambda *a, **k: None)
     monkeypatch.setattr(ModelClientPool, "get_provider_pool", lambda provider: None)
     monkeypatch.setattr(main.request_log_writer, "enqueue_started", lambda **kwargs: None)
-    monkeypatch.setattr(main, "_finalize_channel_attempt_log", lambda **kwargs: asyncio.sleep(0))
+    monkeypatch.setattr(_gw, "_finalize_channel_attempt_log", lambda **kwargs: asyncio.sleep(0))
 
 
 def test_dispatch_builds_request_context_without_applying_model_defaults(monkeypatch):
@@ -62,8 +63,8 @@ def test_dispatch_builds_request_context_without_applying_model_defaults(monkeyp
         defaults_called.append(model)
         return kwargs
 
-    monkeypatch.setattr(main, "_validate_chat_request", validate)
-    monkeypatch.setattr(main, "_apply_global_request_defaults", defaults)
+    monkeypatch.setattr(_gw, "_validate_chat_request", validate)
+    monkeypatch.setattr(_gw, "_apply_global_request_defaults", defaults)
 
     body = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": False}
     dispatch = asyncio.run(main.dispatch_entry(
@@ -92,7 +93,7 @@ def test_attempt_defaults_use_selected_routed_model_and_fresh_snapshot(monkeypat
         seen_defaults.append((model, snapshot.generation))
         return {"temperature": 0.7}
 
-    monkeypatch.setattr(main, "_request_defaults_from_metadata", defaults)
+    monkeypatch.setattr(_gw, "_request_defaults_from_metadata", defaults)
 
     class Client:
         username = "acct"
@@ -108,7 +109,7 @@ def test_attempt_defaults_use_selected_routed_model_and_fresh_snapshot(monkeypat
         accounts.append(account)
         return (Client(), "p", account), {}
 
-    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+    monkeypatch.setattr(_gw, "_acquire_client_with_routing_timing", acquire)
 
     async def collect():
         return [x async for x in main._chat_with_retry_for_model("requested", [], False)]
@@ -151,7 +152,7 @@ def test_attempt_preserves_explicit_endpoint_path_over_routed_protocol_row(monke
     async def acquire(**kwargs):
         return (Client(), "p", account), {}
 
-    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+    monkeypatch.setattr(_gw, "_acquire_client_with_routing_timing", acquire)
 
     async def collect():
         return [chunk async for chunk in main._chat_with_retry_for_model(
@@ -186,7 +187,7 @@ def test_empty_non_stream_response_retries_same_account(monkeypatch):
     async def acquire(**kwargs):
         return (Client(), "p", account), {}
 
-    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+    monkeypatch.setattr(_gw, "_acquire_client_with_routing_timing", acquire)
 
     async def collect():
         return [chunk async for chunk in main._chat_with_retry_for_model("m", [], False)]
@@ -244,8 +245,8 @@ def test_response_model_reloads_with_attempt_snapshot(monkeypatch):
         rewritten.append((model, rewrite_nested))
         return chunk
 
-    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
-    monkeypatch.setattr(main, "_stream_chunk_with_public_model", rewrite)
+    monkeypatch.setattr(_gw, "_acquire_client_with_routing_timing", acquire)
+    monkeypatch.setattr(_gw, "_stream_chunk_with_public_model", rewrite)
 
     async def collect():
         return [x async for x in main._chat_with_retry_for_model(
@@ -275,7 +276,7 @@ def test_stream_error_after_downstream_started_does_not_retry(monkeypatch):
         acquire_calls += 1
         return (Client(), "p", account), {}
 
-    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+    monkeypatch.setattr(_gw, "_acquire_client_with_routing_timing", acquire)
 
     async def collect():
         chunks = []
@@ -323,7 +324,7 @@ def test_incomplete_stream_before_output_retries_next_candidate(monkeypatch):
         acquire_calls += 1
         return (Client(), "p", account), {}
 
-    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+    monkeypatch.setattr(_gw, "_acquire_client_with_routing_timing", acquire)
 
     async def collect():
         return [chunk async for chunk in main._chat_with_retry_for_model("m", [], True)]
@@ -355,7 +356,7 @@ def test_incomplete_stream_after_downstream_started_does_not_retry(monkeypatch):
         acquire_calls += 1
         return (Client(), "p", account), {}
 
-    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+    monkeypatch.setattr(_gw, "_acquire_client_with_routing_timing", acquire)
 
     async def collect():
         chunks = []
@@ -396,7 +397,7 @@ def test_non_retryable_4xx_passthrough_without_retry(monkeypatch):
         acquire_calls += 1
         return (Client(), "p", account), {}
 
-    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+    monkeypatch.setattr(_gw, "_acquire_client_with_routing_timing", acquire)
 
     async def collect():
         with_status = None
@@ -436,7 +437,7 @@ def test_unknown_404_switches_outer_candidate_without_inner_retry(monkeypatch):
         accounts.append(account)
         return (Client(), "p", account), {}
 
-    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+    monkeypatch.setattr(_gw, "_acquire_client_with_routing_timing", acquire)
 
     async def collect():
         return [x async for x in main._chat_with_retry_for_model("m", [], False)]
@@ -469,7 +470,7 @@ def test_repeated_404_uses_exact_global_attempt_budget_then_returns_429(monkeypa
         account = _Account({"provider": "p", "account": f"acct-{acquire_calls}", "routed_model": "m"})
         return (Client(), "p", account), {}
 
-    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+    monkeypatch.setattr(_gw, "_acquire_client_with_routing_timing", acquire)
 
     async def collect():
         try:
@@ -512,7 +513,7 @@ def test_channel_retry_count_four_retries_same_account_before_outer(monkeypatch)
         acquire_calls += 1
         return (Client(), "p", account), {}
 
-    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+    monkeypatch.setattr(_gw, "_acquire_client_with_routing_timing", acquire)
 
     async def collect():
         return [x async for x in main._chat_with_retry_for_model("m", [], False)]
@@ -553,7 +554,7 @@ def test_configured_extra_status_code_retries_same_account(monkeypatch):
         acquire_calls += 1
         return (Client(), "p", account), {}
 
-    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+    monkeypatch.setattr(_gw, "_acquire_client_with_routing_timing", acquire)
 
     async def collect():
         return [x async for x in main._chat_with_retry_for_model("m", [], False)]
@@ -590,7 +591,7 @@ def test_global_retry_count_drives_outer_loop_not_channel(monkeypatch):
         acquire_calls += 1
         return (Client(), "p", account), {}
 
-    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
+    monkeypatch.setattr(_gw, "_acquire_client_with_routing_timing", acquire)
 
     async def collect():
         try:

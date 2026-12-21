@@ -84,7 +84,7 @@ async def install_script(node_id: str, request: Request, method: str | None = No
         if resolved_method not in {"standalone", "docker", "docker-compose"}:
             return PlainTextResponse("# unsupported node install method\n", status_code=400)
         bootstrap = {**bootstrap, "startup_method": resolved_method}
-    install_assets = await _collect_install_assets()
+    install_assets = await _collect_install_assets(public_base_url=_public_base_url(request))
     execution_assets = install_assets["execution"]
     management_assets = install_assets["management"]
     ios_host_assets = install_assets["ios_host"]
@@ -144,7 +144,7 @@ async def install_bat(node_id: str, request: Request):
             "rem node bootstrap not found or expired; re-onboard the node to get a fresh install command\r\n",
             status_code=404,
         )
-    install_assets = await _collect_install_assets()
+    install_assets = await _collect_install_assets(public_base_url=_public_base_url(request))
     execution_assets = install_assets["execution"]
     management_assets = install_assets["management"]
     ios_host_assets = install_assets["ios_host"]
@@ -250,6 +250,31 @@ async def public_download_node_binary(name: str):
         path,
         filename=path.name,
         media_type="application/octet-stream",
+        content_disposition_type="attachment",
+    )
+
+# 模拟器版 WDA runner（Appium 官方预编译 zip）。**刻意不走 /binaries/{name}**：
+# 那个解析器把「含白名单文件的最浅目录」当二进制根，WDA zip 混进去会让
+# node-runtime 等节点包解析到错误根而 404（2026-11-22 实测）。这里独立路径 +
+# 独立目录（<bin_root>/../wda-sim/），与节点发行包彻底解耦。
+_WDA_SIM_ARCHES = {"arm64", "x86_64"}
+
+
+@router.get("/wda-simulator/{arch}")
+async def public_download_simulator_wda(arch: str):
+    """预编译模拟器 WDA runner zip（simctl install 免签名）。"""
+    if arch not in _WDA_SIM_ARCHES:
+        return PlainTextResponse("unsupported arch\n", status_code=404)
+    base = config.settings.agent_compose_node_bin_dir or ""
+    if not base:
+        return PlainTextResponse("wda runner not configured\n", status_code=404)
+    path = Path(base).expanduser().parent / "wda-sim" / f"WebDriverAgentRunner-Build-Sim-{arch}.zip"
+    if not path.is_file():
+        return PlainTextResponse("wda runner not found\n", status_code=404)
+    return FileResponse(
+        path,
+        filename=path.name,
+        media_type="application/zip",
         content_disposition_type="attachment",
     )
 

@@ -94,7 +94,7 @@ async def run_security_check(version_id: int) -> dict:
         return updated or {"id": version_id, "security_status": "failed", "security_report": report}
 
     cfg, model = await _resolve_security_llm()
-    from agent.llm_bridge import LLMBridge
+    from agent_service_v2.llm_bridge import LLMBridge
 
     bridge = LLMBridge(cfg, model, session_id=f"mcp-security-{version_id}")
     messages = [

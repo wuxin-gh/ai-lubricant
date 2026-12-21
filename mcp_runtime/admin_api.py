@@ -175,18 +175,21 @@ async def stop_service_core(service_id: int) -> dict:
 
 @router.get("/services")
 async def list_services(request: Request):
+    """列出所有 MCP 服务记录。仅管理端。"""
     await _require_admin(request)
     return await mcp_plugin_store.list_services()
 
 
 @router.get("/services/{service_id}/versions")
 async def list_versions(service_id: int, request: Request):
+    """列出某 MCP 服务的全部插件版本。仅管理端。"""
     await _require_admin(request)
     return await mcp_plugin_store.list_versions(service_id)
 
 
 @router.get("/versions/{version_id}")
 async def get_version(version_id: int, request: Request):
+    """读取单个插件版本详情（含代码与配置快照）。仅管理端。"""
     await _require_admin(request)
     v = await mcp_plugin_store.get_version(version_id)
     if not v:
@@ -203,6 +206,7 @@ class CreateVersionPayload(BaseModel):
 
 @router.post("/services/{service_id}/versions")
 async def create_version(service_id: int, payload: CreateVersionPayload, request: Request):
+    """为 MCP 服务新建一个插件版本（代码 + 配置快照，落库待审查）。仅管理端。"""
     await _require_admin(request)
     return await create_version_core(service_id, payload)
 
@@ -222,12 +226,18 @@ async def create_version_core(service_id: int, payload: CreateVersionPayload) ->
 
 @router.post("/versions/{version_id}/security-check")
 async def security_check(version_id: int, request: Request):
+    """对插件版本执行安全审查（静态扫描 verdict/risk_level），通过后才能发布。仅管理端。"""
     await _require_admin(request)
     return await run_security_check(version_id)
 
 
 @router.post("/versions/{version_id}/activate")
 async def activate(version_id: int, request: Request):
+    """把指定版本设为 active 并热加载到 runtime（替换当前运行实例）。
+
+    前置：security_status 必须是 passed 且版本带代码，否则 409/400。
+    加载成功会回写 tools_cache。仅管理端。
+    """
     await _require_admin(request)
     return await activate_core(version_id)
 
@@ -266,6 +276,11 @@ async def activate_core(version_id: int) -> dict:
 
 @router.post("/services/{service_id}/reload")
 async def reload_service(service_id: int, request: Request):
+    """热重载 MCP 服务运行配置（env/auth/manifest），不停止服务。
+
+    builtin 仅原地更新 env/auth/resources；custom 用 active version 重新激活；
+    内置 cdp-bridge 重载后还会广播一次可操作 agent 列表变更。仅管理端。
+    """
     await _require_admin(request)
     return await reload_service_core(service_id)
 
@@ -353,6 +368,13 @@ async def reload_service_core(service_id: int) -> dict:
         await mcp_plugin_store.activate_version(int(version_id), tools_cache=tools_cache)
     else:
         await mcp_plugin_store.mark_runtime_status(service_id, "loaded", tools_cache=tools_cache)
+    # 管理端资源 API（MCP 市场里改 cdp_client 的 agent_ids 等）走的是这条 reload 链，
+    # 不经 resync_builtin_service——所以通知也要在这里发一次，否则已连接的浏览器
+    # 面板不会知道可操作 agent 列表变了。
+    if is_builtin and name == "cdp-bridge":
+        from .configuration import notify_cdp_agents_changed
+
+        notify_cdp_agents_changed()
     return {"ok": True, "status": "reloaded", "tools": len(plugin.tools)}
 
 
@@ -382,6 +404,11 @@ async def _dispatch_service_capability(service_id: int, kind: str, key: str, arg
 
 @router.post("/services/{service_id}/actions/{action_key}")
 async def execute_service_action(service_id: int, action_key: str, request: Request, response: Response):
+    """执行 MCP 服务 runtime 插件声明的 action（实时直达，不经落库）。
+
+    响应带 no-store 头防缓存；调用参数取 body 的 ``value`` 字段（无该字段时整个 body 作参数）。
+    action 未在 manifest 声明返回 404，binding 无效返回 500。仅管理端。
+    """
     await _require_admin(request)
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     response.headers["Pragma"] = "no-cache"
@@ -393,6 +420,137 @@ async def execute_service_action(service_id: int, action_key: str, request: Requ
 
 @router.get("/services/{service_id}/views/{view_key}")
 async def query_service_view(service_id: int, view_key: str, request: Request):
+    """查询 MCP 服务 runtime 插件声明的 view（实时只读，query 参数作过滤条件）。仅管理端。"""
     await _require_admin(request)
     data = await _dispatch_service_capability(service_id, "view", view_key, dict(request.query_params))
     return {"data": data, "meta": {"realtime": True}}
+
+
+# ── 运行时连接状态（跨进程读）──────────────────────────────────────────────
+# 拆分部署后 CDP 浏览器/设备的真实连接只活在 MCP runtime 进程内存；main 上的
+# 管理接口若直接 import driver 读自己内存，永远拿不到状态（浏览器全显离线）。
+# 这里把运行态快照暴露成 HTTP，main 侧「MCP 拆出时走 HTTP、内嵌时本地读」。
+@router.get("/runtime-state")
+async def runtime_state(request: Request):
+    """本进程的运行时连接快照：CDP 客户端 + 设备在线 + 浏览器代理 Profile。
+
+    供数据服务（main）在 MCP 拆分部署时拉取（内嵌部署直接本地读，不走这）。
+    鉴权走内部 token（AGENT_INTERNAL_TOKEN），不走管理员鉴权——这是进程间调用。
+    """
+    import os
+    expected = (os.environ.get("AGENT_INTERNAL_TOKEN") or "").strip()
+    got = (request.headers.get("x-internal-token") or "").strip()
+    if expected and got != expected:
+        raise HTTPException(status_code=401, detail="invalid internal token")
+
+    cdp_contexts: list = []
+    try:
+        from mcp_builtin.cdp_bridge import server as cdp_server
+        cdp_contexts = cdp_server.get_driver().snapshot_contexts() or []
+    except Exception:  # noqa: BLE001 — 插件未加载/无连接：返回空即可
+        cdp_contexts = []
+
+    device_online_ids: list = []
+    device_snapshots: list = []
+    try:
+        from mcp_builtin.device_control import driver as dc_driver
+        drv = dc_driver.get_driver()
+        if drv is not None:
+            device_online_ids = [str(x) for x in drv.online_ids()]
+            device_snapshots = drv.snapshot_devices()
+    except Exception:  # noqa: BLE001
+        device_online_ids = []
+
+    return {
+        "cdp_contexts": cdp_contexts,
+        "device_online_ids": device_online_ids,
+        "device_snapshots": device_snapshots,
+        "pid": os.getpid(),
+    }
+
+
+# ── 内置服务配置重下发（跨进程）────────────────────────────────────────────
+# 拆分部署后 registry/driver 在本进程（8005），而「新建/轮换 CDP 客户端」等操作在
+# data 服务（main）里发生。main 侧的 resync_builtin_service 只更新 main 的 registry
+# （空），本进程 driver 永远收不到新配置 → 浏览器 WS 用旧 clients_by_hash 鉴权失败、
+# 掉线。data 服务在 MCP 拆分时 POST 本端点，让配置真正下发到跑 driver 的进程。
+@router.post("/resync-builtin/{service_name}")
+async def resync_builtin(service_name: str, request: Request):
+    """重下发某内置服务（cdp-bridge / mail / device-control）的最新配置到本进程 driver。
+
+    内部 token 鉴权（AGENT_INTERNAL_TOKEN），走进程间调用，不走管理员鉴权。
+    """
+    import os
+    expected = (os.environ.get("AGENT_INTERNAL_TOKEN") or "").strip()
+    got = (request.headers.get("x-internal-token") or "").strip()
+    if expected and got != expected:
+        raise HTTPException(status_code=401, detail="invalid internal token")
+    from .configuration import resync_builtin_service
+    ok = await resync_builtin_service(service_name)
+    return {"ok": bool(ok), "service": service_name, "pid": os.getpid()}
+
+
+class _DeviceCommandReq(BaseModel):
+    device_id: str
+    cmd: str
+    args: dict | None = None
+    timeout_ms: int | None = None
+
+
+@router.post("/device-command")
+async def device_command_rpc(body: _DeviceCommandReq, request: Request):
+    """进程间下发设备命令（data 服务 / device_sync 子进程用）。
+
+    拆分部署后 device-control driver 只在本进程（8005）加载，main 里的 driver 是 None，
+    控制台的「设备命令」会永远 409。内部 token 鉴权，不走管理员鉴权。
+    """
+    import os
+    expected = (os.environ.get("AGENT_INTERNAL_TOKEN") or "").strip()
+    got = (request.headers.get("x-internal-token") or "").strip()
+    if expected and got != expected:
+        raise HTTPException(status_code=401, detail="invalid internal token")
+    from mcp_builtin.device_control import driver as dc_driver
+    from mcp_builtin.device_control import protocol as proto
+    if body.cmd not in proto.COMMANDS:
+        return JSONResponse({"error": "unsupported_command", "detail": f"不支持的命令：{body.cmd}"}, status_code=400)
+    driver = dc_driver.get_driver()
+    ctx = driver.get(body.device_id) if driver is not None else None
+    if ctx is None or ctx.closed:
+        return JSONResponse({"error": "offline", "detail": "设备离线，连上服务端后才能操作"}, status_code=409)
+    try:
+        data = await ctx.call(body.cmd, body.args or {}, body.timeout_ms)
+    except dc_driver.DeviceOffline:
+        return JSONResponse({"error": "offline", "detail": "设备连接已断开"}, status_code=409)
+    except proto.DeviceError as exc:  # 设备说「不」，协议层正常答复
+        return JSONResponse(
+            {"error": "device_error", "code": int(getattr(exc, "code", 0) or 0),
+             "detail": str(getattr(exc, "message", "") or "")},
+            status_code=502,
+        )
+    return {"cmd": body.cmd, "data": data}
+
+
+# ── 跨进程浏览器门 ─────────────────────────────────────────────────────────
+# 渠道代码在 gateway/scheduler/main 里跑，但真实 CDP 连接只在本进程。别的进程调这里
+# 执行门动作（在线判定 / tab 托管 / run_js），调用方只传 owner + 业务约束。
+@router.post("/cdp/rpc")
+async def cdp_rpc(request: Request):
+    """浏览器门跨进程入口（内部 token 鉴权，与 /runtime-state 同口径）。"""
+    from .cdp_door_host import dispatch, verify_internal_token
+
+    try:
+        verify_internal_token(request.headers)
+    except PermissionError:
+        raise HTTPException(status_code=401, detail="invalid internal token") from None
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 - 解析失败按 400 回，别 500
+        raise HTTPException(status_code=400, detail="invalid json body") from None
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="invalid json body")
+
+    return await dispatch(
+        str(body.get("owner_user_id") or ""),
+        str(body.get("verb") or ""),
+        body.get("args") if isinstance(body.get("args"), dict) else {},
+    )

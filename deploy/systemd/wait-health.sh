@@ -10,7 +10,7 @@
 # 解释器，shell 语义就是 shell 语义。
 #
 # 用法：wait-health.sh <port> <path> [timeout_seconds]
-#   例：wait-health.sh 8003 /health 120
+#   例：wait-health.sh 8001 /mcp/health 120
 set -eu
 
 PORT="${1:?用法: wait-health.sh <port> <path> [timeout]}"

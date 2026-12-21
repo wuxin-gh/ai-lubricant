@@ -1,10 +1,14 @@
-"""节点升级代理解析、下载目标解析、可达性探测。
+"""节点升级代理解析、下载目标解析。
 
 节点自升级二进制的地址来自服务端缓存的 ``node-releases/version.json``
 （见 :mod:`node_release_catalog`），由 :func:`select_upgrade_assets` 按节点
 role/os/arch 选出；Node.js 宿主工具归档的地址/哈希由
 :func:`resolve_nodejs_asset` 按镜像 ``SHASUMS256.txt`` 实时解析。本模块还
-负责代理池条目到升级帧 ``proxy_*`` 字段的转换与下载前可达性探测。
+负责代理池条目到升级帧 ``proxy_*`` 字段的转换。
+
+曾经的「下载前可达性探测」（probe_asset）已删除（2026-11-09）：探测跑在
+服务端、下载跑在节点，两套网络两条出口——服务端探不通不代表节点下不动，
+实测把能成的升级全拦死；可达性真相由节点下载器的进度快照如实呈现。
 
 「上次成功升级用的代理」记忆已迁到节点记录的 ``last_proxy_config_id`` 列
 （见 :mod:`node_server.store` 的 ``set_node_last_proxy`` / 控制面
@@ -21,6 +25,18 @@ import aiohttp
 
 _PROBE_TIMEOUT_SECONDS = 20
 
+# Sentinel a client sends as ``proxy_config_id`` when the operator explicitly
+# chose "直连（不使用代理）". It must be distinguishable from an empty string:
+# empty means "not specified, fall back to the node's persistent binding",
+# while this means "force direct, ignore that binding". Resolved to an
+# explicit ``proxy_mode="direct"`` rather than three empty proxy fields,
+# because the node treats an all-empty triple as "the frame carried no proxy"
+# and silently falls back to its persisted egress-proxy snapshot
+# (nodes/common/agent/runtimeupgrade.go) — the same reason the Xcode install
+# job stamps an explicit direct (see nodes_service.start_xcode_install_job).
+# Keep in sync with the frontend's ``DIRECT = "__direct__"``.
+DIRECT_PROXY_ID = "__direct__"
+
 
 class UpgradeTargetError(Exception):
     """A target could not be resolved or is not reachable. Message is user-facing."""
@@ -36,6 +52,12 @@ async def resolve_proxy(proxy_config_id: str | None) -> dict:
     wanted = (proxy_config_id or "").strip()
     if not wanted:
         return {}
+    # The explicit "force direct" sentinel is not a pool entry. Callers that
+    # accept it (upgrade_node) handle it themselves; reaching here means a
+    # caller forwarded it unhandled, which would otherwise resolve to a
+    # nonexistent id error and confuse the operator.
+    if wanted == DIRECT_PROXY_ID:
+        return {"proxy_mode": "direct"}
     from config import CONFIG_STORE
     from proxy_utils import (
         canonical_url_prefix,
@@ -157,33 +179,30 @@ async def resolve_nodejs_asset(
     }
 
 
-async def probe_asset(download_url: str, proxy_fields: dict) -> None:
-    """Verify the asset is fetchable, through the same route the node will use."""
-    mode = proxy_fields.get("proxy_mode") or ""
-    target = download_url
-    request_kwargs: dict[str, Any] = {}
-    if mode == "url_prefix":
-        prefix = str(proxy_fields.get("proxy_url_prefix") or "").rstrip("/")
-        target = f"{prefix}/{download_url.lstrip('/')}"
-    elif mode == "network":
-        request_kwargs["proxy"] = proxy_fields.get("proxy_url")
+# Android platform-tools（adb）下载源。dl.google.com 只有「latest」直链，没有
+# 版本清单可查——见 resolve_adb_asset。
+_ADB_ASSET_BASE = "https://dl.google.com/android/repository"
 
-    timeout = aiohttp.ClientTimeout(total=_PROBE_TIMEOUT_SECONDS)
-    # Range-limited GET rather than HEAD: GitHub release redirects to object
-    # storage, and some proxies answer HEAD differently than GET.
-    headers = {"Range": "bytes=0-0", "User-Agent": "ai-lubricant-node-upgrade-probe"}
-    try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(target, headers=headers, **request_kwargs) as response:
-                if response.status >= 400:
-                    raise UpgradeTargetError(
-                        f"探测下载地址失败: HTTP {response.status}"
-                        f"{'（经代理）' if mode else '（直连）'}，请更换代理后重试"
-                    )
-                await response.content.read(1)
-    except UpgradeTargetError:
-        raise
-    except Exception as exc:
+
+def resolve_adb_asset(os_name: str, proxy_fields: dict[str, Any] | None = None) -> dict[str, str]:
+    """解析 adb（Android platform-tools）归档直链。
+
+    dl.google.com 只发布「latest」直链（platform-tools-latest-{windows,darwin,
+    linux}.zip，全平台 zip、顶层 platform-tools/ 包裹目录），没有版本清单可查
+    ——所以返回 latest 直链且不带 sha256（节点端走 TLS + zip 自带 CRC；归档帧
+    带显式 sha256 时节点端强制校验）。url_prefix 代理照例重写目标。
+    """
+    platform = {"windows": "windows", "darwin": "darwin", "linux": "linux"}.get(
+        str(os_name or "").strip().lower()
+    )
+    if not platform:
         raise UpgradeTargetError(
-            f"探测下载地址失败{'（经代理）' if mode else '（直连）'}: {exc}，请更换代理后重试"
-        ) from exc
+            f"不支持在 {os_name} 节点上安装 adb（platform-tools 无此平台归档）"
+        )
+    url = f"{_ADB_ASSET_BASE}/platform-tools-latest-{platform}.zip"
+    fields = proxy_fields or {}
+    if fields.get("proxy_mode") == "url_prefix":
+        prefix = str(fields.get("proxy_url_prefix") or "").rstrip("/")
+        if prefix:
+            url = f"{prefix}/{url.lstrip('/')}"
+    return {"download_url": url, "sha256": "", "target_version": "latest"}

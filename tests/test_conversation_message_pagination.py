@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from agent import conversation_store
+from agent_service_v2 import conversation_store
 
 
 class _Client:

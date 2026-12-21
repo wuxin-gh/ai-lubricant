@@ -48,11 +48,14 @@ def test_env_updates_includes_pg_and_redis_keys():
 
 
 def test_env_updates_includes_control_plane_defaults():
-    """Native single-host shapes must wire main→node_server without env_bootstrap."""
+    """Native single-host shapes must wire main→控制面回环 without env_bootstrap.
+
+    D1 后控制面并入主进程，回环即主服务自身端口（8001），不再写 NODE_CONTROL_*。
+    """
     updates = lifecycle.env_updates(DepsConfig())
-    assert updates["AGENT_COMPOSE_BASE_URL"] == "http://127.0.0.1:8003"
-    assert updates["NODE_CONTROL_HOST"] == "127.0.0.1"
-    assert updates["NODE_CONTROL_PORT"] == "8003"
+    assert updates["AGENT_COMPOSE_BASE_URL"] == "http://127.0.0.1:8001"
+    assert "NODE_CONTROL_HOST" not in updates
+    assert "NODE_CONTROL_PORT" not in updates
     assert updates["AI_LUBRICANT_COMPAT_ENABLED"] == "true"
 
 

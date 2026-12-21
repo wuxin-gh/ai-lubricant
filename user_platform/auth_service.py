@@ -75,12 +75,19 @@ class AuthService:
         return _to_authed(user)
 
     async def password_login(self, email: str, password: str) -> tuple[AuthedUser, str]:
-        """Validate credentials; return (user, session_cookie) on success."""
+        """Validate credentials; return (user, session_cookie) on success.
+
+        封禁（``is_blocked``）与「注册后待审核启用」（status != active）是两种
+        不同的不可登录原因，分别抛 ``user_disabled`` / ``user_pending``，让登录页
+        能给出准确文案。
+        """
         user = await User.filter(email=email, is_deleted=False).first()
         if user is None or not user.password:
             raise ValueError("invalid_credentials")
-        if user.is_blocked or user.status != "active":
+        if user.is_blocked:
             raise ValueError("user_disabled")
+        if user.status != "active":
+            raise ValueError("user_pending")
         if not verify_password(password, user.password):
             raise ValueError("invalid_credentials")
         cookie = await self.issue_session(user)

@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bot 指挥台+</title>
+  <link rel="stylesheet" href="./panel.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="panel-header">
+      <div class="panel-top-row">
+        <div class="panel-title-wrap">
+          <span class="panel-title">Bot 指挥台+</span>
+        </div>
+        <div class="panel-actions">
+          <button type="button" class="icon-btn" id="reviewsBtn" title="汇总所有 Bot 与项目的待审查">
+            所有待审<span class="count-chip" id="reviewsBtnCount">0</span>
+          </button>
+          <button type="button" class="icon-btn" id="floatBtn" title="打开并展开小窗">小窗</button>
+          <button type="button" class="icon-btn" id="managerBtn" title="群组管理">群组</button>
+          <button type="button" class="icon-btn" id="refreshBtn" title="刷新 Bot 状态">
+            <span class="spin-icon">↻</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <section class="manager-drawer hidden" id="managerDrawer" aria-label="群组管理">
+      <div class="manager-head">
+        <span class="manager-title">群组管理</span>
+        <button type="button" class="danger-btn" id="closeManagerBtn">收起</button>
+      </div>
+      <div class="manager-create">
+        <input type="text" class="manager-icon-input" id="newGroupIcon" value="👥" maxlength="4" aria-label="群组图标" />
+        <input type="text" class="manager-name-input" id="newGroupName" placeholder="新建自定义分组" title="同一个 Bot 可加入多个自定义分组，已有群聊成员不变" />
+        <button type="button" class="primary-btn" id="addGroupBtn">新建</button>
+      </div>
+      <div class="manager-list" id="managerList"></div>
+      <div class="manager-footer">
+        <button type="button" class="primary-btn" id="saveGroupsBtn">保存自定义分组</button>
+      </div>
+    </section>
+
+    <main class="panel-scroll" id="panelScroll"></main>
+
+    <section class="chats-drawer hidden" id="chatsDrawer" aria-label="Bot 历史会话"></section>
+  </div>
+
+  <div class="modal-scrim hidden" id="modalScrim" aria-hidden="true"></div>
+  <section class="modal hidden" id="modal" role="dialog" aria-modal="true" aria-label="详情"></section>
+
+  <div class="toast hidden" id="toast" role="status"></div>
+
+  <script type="module" src="./panel.js"></script>
+</body>
+</html>

@@ -13,13 +13,37 @@ from fastapi import APIRouter, HTTPException, Header
 from pydantic import BaseModel, Field
 
 from .api_common import (
-    PrincipalParamReq, ReplacePrincipalParamsReq,
+    PrincipalParamReq, ReplacePrincipalGrantsReq, ReplacePrincipalParamsReq,
     _reload_service, _reload_services, _require_admin, _resync_builtin_principals,
     _runtime_public_base, _runtime_settings,
 )
 
 router = APIRouter(prefix="/mcp", tags=["mcp"])
-_RESERVED_SERVICE_NAMES = frozenset({"marketplace-status"})
+_RESERVED_SERVICE_NAMES = frozenset({"marketplace-status", "worktask", "collab", "squad"})
+
+
+def _service_tools_for_grants(service_name: str) -> list[dict]:
+    """从运行期 registry 投影授权编辑器需要的方法目录（name/description/kind）。
+
+    未加载的服务返回空（runtime 尚未 restore 时 options 仍可列服务，只是暂不渲染
+    方法区）。不把 params schema 下发给授权界面——界面只需决定能不能调，不负责调用。
+    """
+    try:
+        from mcp_runtime.registry import registry
+
+        plugin = registry.get(service_name)
+    except Exception:  # noqa: BLE001 — registry 启动期不可用时退化为空目录
+        plugin = None
+    if plugin is None:
+        return []
+    return [
+        {
+            "name": t.name,
+            "description": t.description or "",
+            "kind": getattr(t, "kind", "read"),
+        }
+        for t in plugin.tools
+    ]
 
 
 async def _reject_reserved_grants(service_ids: list[int]) -> None:
@@ -95,6 +119,29 @@ async def get_runtime_settings(authorization: str | None = Header(None)) -> dict
     return settings
 
 
+@router.get("/users/{user_id}/connection-info")
+async def get_user_connection_info(user_id: int, authorization: str | None = Header(None)) -> dict:
+    """读取某 MCP 用户的连接信息（MCP 接入基址 + 明文 token），供「复制 MCP 地址」。
+
+    token 是敏感值：仅管理端、仅按 id 定点取（列表接口仍一律脱敏）。前端用它拼
+    `<base>/mcp/<服务名>/sse?token=<token>`。token 列为空（hash-only，新链路明文
+    不落库）时 token 返回空串，前端降级为提示轮换后才能复制完整地址。
+    """
+    await _require_admin(authorization)
+    row = await mcp_plugin_store.get_mcp_user(user_id, mask_token=False)
+    if row is None:
+        raise HTTPException(404, f"MCP user {user_id} not found")
+    token = row.get("token") or ""
+    masked = bool(row.get("masked"))
+    return {
+        "user_id": user_id,
+        "name": row.get("name"),
+        "token": "" if masked else token,
+        "token_status": row.get("token_status") or "active",
+        "connection_base": _runtime_public_base(),
+    }
+
+
 @router.put("/runtime-settings")
 async def update_runtime_settings(payload: MCPRuntimeSettingsRequest, authorization: str | None = Header(None)) -> dict:
     """保存 MCP 对外连接显示设置（端口 + IP）。
@@ -127,6 +174,11 @@ async def update_runtime_settings(payload: MCPRuntimeSettingsRequest, authorizat
 
 @router.get("/market-settings")
 async def get_market_settings(authorization: str | None = Header(None)) -> dict:
+    """读取市场授权矩阵：平台用户（含各自 service_ids）+ 服务的 enabled/auth_enabled。
+
+    只列 usage_type 为 external 的平台级 principal 与非保留服务；每服务的 auth 状态
+    与每用户的服务授权并发批量拉取，避免逐条往返。仅管理端。
+    """
     await _require_admin(authorization)
     # 管理端口径一致：只列平台级 external principal（agent/task 是会话级身份，
     # 由系统自动管理服务授权，不在管理端授权矩阵里手动配）。
@@ -162,6 +214,11 @@ async def set_market_user_services(
     payload: UpdateMCPUserServicesRequest,
     authorization: str | None = Header(None),
 ) -> dict:
+    """全量替换某用户被授权访问的 MCP 服务集合。
+
+    落库后对变更前后并集触发热下发（保证授权方立即生效、撤销方立即停服），
+    reserved 服务名（marketplace-status）禁止手工授权。仅管理端。
+    """
     await _require_admin(authorization)
     if not await mcp_plugin_store.get_mcp_user(user_id):
         raise HTTPException(404, f"MCP user {user_id} not found")
@@ -181,6 +238,10 @@ async def set_market_user_services(
 
 @router.get("/users")
 async def list_users(authorization: str | None = Header(None)) -> list[dict]:
+    """列出平台级 MCP 用户（owner_user_id IS NULL，token 脱敏）。
+
+    agent/task 类型是会话级身份，归用户侧可见，不在管理端混显。仅管理端。
+    """
     await _require_admin(authorization)
     # 管理端只列平台级 principal（owner IS NULL）。agent/task 类型是会话级身份，
     # 归用户侧可见（list_owned_mcp_principals），不在管理端混显。
@@ -211,10 +272,21 @@ async def list_user_authorization_options(authorization: str | None = Header(Non
             "description": item.get("description") or "",
             "tool_count": item.get("tool_count") or 0,
             "transport": item.get("transport") or "",
+            "kind": item.get("kind") or "stdio",
+            "required_param": item.get("required_param") or "",
+            "stdio": (item.get("kind") or "stdio") == "stdio",
+            "source": "admin",
+            # 服务名 + 方法清单（含 kind）——授权编辑器的「方法区」据此按 read/write/
+            # execute 分组渲染单个方法授权。方法由插件运行期提供，DB 无目录，故从
+            # registry 取（未加载则空列表，前端不渲染方法区）。
+            "service_name": item.get("name"),
+            "tools": _service_tools_for_grants(item.get("name") or ""),
             "children": [],
         }
         for item in services if item.get("enabled", True)
     ]
+    # 只列可授权的内置实例类型（与用户侧 routes_mcp_principals 同口径）；site 是
+    # 旧声明式站点的遗留行（已停用），mail_address 是邮箱账户的子项，都不下发。
     resources.extend([
         {
             "resource_kind": "builtin_resource",
@@ -224,9 +296,13 @@ async def list_user_authorization_options(authorization: str | None = Header(Non
             "children": [],
         }
         for resource in await builtin_tool_store.list_resources(owner_user_id=None)
-        if resource.get("enabled", True)
+        if resource.get("resource_type") in ("cdp_client", "mail_account", "device")
+        and resource.get("enabled", True)
     ])
-    return {"resources": resources}
+    return {
+        "resources": resources,
+        "param_kinds": mcp_plugin_store.param_kind_catalog(),
+    }
 
 
 @router.post("/users")
@@ -257,6 +333,7 @@ async def create_user(payload: MCPUserRequest, authorization: str | None = Heade
 
 @router.patch("/users/{user_id}")
 async def update_user(user_id: int, payload: UpdateMCPUserRequest, authorization: str | None = Header(None)) -> dict:
+    """更新平台级 MCP 用户的名称/描述/enabled/chat_enabled 等字段。仅管理端。"""
     await _require_admin(authorization)
     result = await mcp_plugin_store.update_mcp_user(
         user_id,
@@ -272,6 +349,7 @@ async def update_user(user_id: int, payload: UpdateMCPUserRequest, authorization
 
 @router.delete("/users/{user_id}")
 async def delete_user(user_id: int, authorization: str | None = Header(None)) -> dict:
+    """删除平台级 MCP 用户（并从各资源实例的 user_ids 中剔除该用户）。仅管理端。"""
     await _require_admin(authorization)
     if not await mcp_plugin_store.delete_mcp_user(user_id):
         raise HTTPException(404, f"MCP user {user_id} not found")
@@ -333,10 +411,45 @@ async def replace_user_params(
     return {"params": params}
 
 
+# ── MCP 用户（principal）的统一授权（mcp_grants）──
+# 与用户侧 /api/v1/users/mcp-principals/{id}/grants 对齐，共用 mcp_plugin_store。
+# 服务行 + 实例 param 行 + 方法授权行一次提交；管理端授权编辑器（卡片式）走这里。
+
+@router.get("/users/{user_id}/grants")
+async def list_user_grants(user_id: int, authorization: str | None = Header(None)) -> dict:
+    """列出 principal 的全部授权行（service / param / tool / tool_kind）。仅管理端。"""
+    await _require_admin(authorization)
+    if await mcp_plugin_store.get_mcp_user(user_id) is None:
+        raise HTTPException(404, f"MCP user {user_id} not found")
+    return {"grants": await mcp_plugin_store.list_principal_grants(user_id)}
+
+
+@router.put("/users/{user_id}/grants")
+async def replace_user_grants(
+    user_id: int,
+    payload: ReplacePrincipalGrantsReq,
+    authorization: str | None = Header(None),
+) -> dict:
+    """全量替换 principal 的授权行（服务 + 实例 + 方法）。保存后重下发内置服务快照。"""
+    await _require_admin(authorization)
+    try:
+        grants = await mcp_plugin_store.set_principal_grants(
+            user_id, [g.model_dump() for g in payload.grants],
+        )
+    except LookupError as exc:
+        raise HTTPException(404, f"MCP user {user_id} not found") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc) or "请求参数无效") from exc
+    # param 行可能变了（实例收窄），重下发保证活跃 driver 与刚保存的授权一致。
+    await _resync_builtin_principals()
+    return {"grants": grants}
+
+
 # ── 服务 ↔ 用户 授权关系 ──
 
 @router.get("/services/{service_id}/users")
 async def list_service_users(service_id: int, authorization: str | None = Header(None)) -> dict:
+    """读取服务当前的授权用户 id 列表与 auth_enabled 开关。仅管理端。"""
     await _require_admin(authorization)
     if not await mcp_plugin_store.get_service(service_id):
         raise HTTPException(404, f"MCP service {service_id} not found")

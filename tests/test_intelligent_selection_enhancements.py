@@ -357,7 +357,7 @@ def test_global_stress_prefers_high_success_channel():
     bad = ModelClientPool._session_anti_affinity_factor("sess-1", "bad", client)
     assert good > bad
     assert good == pytest.approx(1.0)          # 成功率 100% 不被压
-    assert bad == pytest.approx(ModelClientPool.GLOBAL_STRESS_FLOOR)  # 0.2**2=0.04，命中 0.05 地板
+    assert bad == pytest.approx(ModelClientPool.GLOBAL_STRESS_FLOOR)  # 0.2**2=0.04，命中地板
 
 
 def test_global_stress_changes_both_selection_scores():

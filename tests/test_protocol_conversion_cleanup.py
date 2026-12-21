@@ -46,6 +46,57 @@ def test_anthropic_to_openai_payload_drops_source_protocol_fields():
     }
 
 
+def test_anthropic_to_openai_keeps_reasoning_effort():
+    """跨协议客户端（Anthropic thinking / output_config.effort）的思考档必须到得了上游。
+
+    回归 2026-12-11：网关 _convert_thinking_for_protocol 已把档位算成
+    kwargs["reasoning_effort"]，但 OPENAI_FROM_ANTHROPIC_PAYLOAD_KEYS 不含该键，
+    _copy_present 把它整条丢掉 —— DSH 打 openai 协议的 loomy 渠道时上游收到的请求
+    完全没有 effort（客户端发的是 {thinking:{type:enabled}, output_config:{effort:high}}）。
+    """
+    provider = _provider("openai", "opencode")
+
+    payload = provider._build_openai_payload(
+        "opus",
+        [{"role": "user", "content": "hi"}],
+        True,
+        _from_anthropic=True,
+        max_tokens=256000,
+        reasoning_effort="high",
+    )
+
+    assert payload["reasoning_effort"] == "high"
+
+
+def test_anthropic_to_openai_without_effort_omits_the_key():
+    """关闭思考在转换层表达为「省略该键」，出站不得出现 reasoning_effort:none。"""
+    provider = _provider("openai", "opencode")
+
+    payload = provider._build_openai_payload(
+        "opus",
+        [{"role": "user", "content": "hi"}],
+        True,
+        _from_anthropic=True,
+    )
+
+    assert "reasoning_effort" not in payload
+
+
+def test_responses_to_openai_keeps_reasoning_effort():
+    """Responses 客户端（reasoning.effort）跨到 openai 渠道同样要保住档位。"""
+    provider = _provider("openai", "opencode")
+
+    payload = provider._build_openai_payload(
+        "gpt-5.5",
+        [{"role": "user", "content": "hi"}],
+        True,
+        _from_responses=True,
+        reasoning_effort="xhigh",
+    )
+
+    assert payload["reasoning_effort"] == "xhigh"
+
+
 def test_cross_protocol_openai_headers_skip_client_preset():
     provider = _provider("openai", "claude-code")
 

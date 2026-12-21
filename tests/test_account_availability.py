@@ -126,3 +126,81 @@ def _coro(value):
     async def _inner():
         return value
     return _inner()
+
+# ==================== 真实模型：供应商策略按渠道标签判 ====================
+
+def _install_pool_with_tags(monkeypatch, name, usernames, models, tags, *, enabled=True, row_enabled=True):
+    clients = [_FakeClient(u) for u in usernames]
+    channel = _FakeChannel([
+        {"provider": name, "model_id": m, "upstream_model_id": m, "enabled": row_enabled}
+        for m in models
+    ])
+    channel.tags = frozenset(tags)
+    channel.enabled = enabled
+    pool = _FakePool(clients, channel)
+    monkeypatch.setattr(
+        admin.ModelClientPool, "get_provider_pool",
+        classmethod(lambda cls, n: pool if n == name else None),
+    )
+    return clients
+
+
+@pytest.mark.asyncio
+async def test_availability_real_model_policy_hits_channel_tags(monkeypatch):
+    """真实模型的供应商策略是**渠道标签**交集，不是渠道名。
+
+    历史实现拿渠道名去比白名单：标签命中时也会被判成「被过滤」（误报不可用），
+    这条锁住按标签判定的口径。
+    """
+    _install_pool_with_tags(monkeypatch, "ch-a", ["u1"], ["m1"], ["tagA"])
+    monkeypatch.setattr(config.Config, "is_model_group", classmethod(lambda cls, m, **kw: _coro(False)))
+    monkeypatch.setattr(
+        config.Config, "get_real_model_provider_filter",
+        classmethod(lambda cls, m, **kw: _coro(({"tagA"}, set()))),
+    )
+    monkeypatch.setattr(
+        LimitManager, "account_available_locked",
+        classmethod(lambda cls, *a, **kw: _coro(LimitDecision(True))),
+    )
+
+    resp = await admin._provider_accounts_availability("ch-a", {}, "m1")
+    assert resp["accounts"][0]["status"] == "available"
+    assert resp["channel_tags"] == ["tagA"]
+    assert resp["matching_model_rows"][0]["model_id"] == "m1"
+
+
+@pytest.mark.asyncio
+async def test_availability_real_model_policy_reports_tags_in_reason(monkeypatch):
+    """标签无交集 → provider_filtered，且原因里带上双方的标签值（便于一眼定位）。"""
+    _install_pool_with_tags(monkeypatch, "ch-a", ["u1"], ["m1"], ["tagA"])
+    monkeypatch.setattr(config.Config, "is_model_group", classmethod(lambda cls, m, **kw: _coro(False)))
+    monkeypatch.setattr(
+        config.Config, "get_real_model_provider_filter",
+        classmethod(lambda cls, m, **kw: _coro(({"tagB"}, set()))),
+    )
+
+    resp = await admin._provider_accounts_availability("ch-a", {}, "m1")
+    assert resp["accounts"][0]["status"] == "provider_filtered"
+    assert "tagA" in resp["accounts"][0]["reason"] and "tagB" in resp["accounts"][0]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_availability_reports_disabled_channel_and_model_row(monkeypatch):
+    """渠道停用 / 模型行停用 各有独立结论，不再混成 no_model_route。"""
+    monkeypatch.setattr(config.Config, "is_model_group", classmethod(lambda cls, m, **kw: _coro(False)))
+    monkeypatch.setattr(
+        config.Config, "get_real_model_provider_filter",
+        classmethod(lambda cls, m, **kw: _coro((set(), set()))),
+    )
+    monkeypatch.setattr(
+        LimitManager, "account_available_locked",
+        classmethod(lambda cls, *a, **kw: _coro(LimitDecision(True))),
+    )
+
+    _install_pool_with_tags(monkeypatch, "ch-off", ["u1"], ["m1"], [], enabled=False)
+    resp = await admin._provider_accounts_availability("ch-off", {}, "m1")
+    assert resp["accounts"][0]["status"] == "channel_disabled"
+
+    _install_pool_with_tags(monkeypatch, "ch-row", ["u1"], ["m1"], [], row_enabled=False)
+    resp = await admin._provider_accounts_availability("ch-row", {}, "m1")
+    assert resp["accounts"][0]["status"] == "model_row_disabled"

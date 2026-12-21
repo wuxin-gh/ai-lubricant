@@ -1,0 +1,153 @@
+{
+  "manifestVersion": 2,
+  "id": "modelscope-studio",
+  "name": "ModelScope 创空间",
+  "version": "0.1.0",
+  "description": "把 ModelScope 创空间当托管宿主：一键部署「Orca 远端服务器」或「网页终端」两种模板，共用一套随机令牌鉴权网关；列表、唤醒、停止、日志都在面板里。",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "modelscope-studio",
+        "title": "ModelScope 创空间",
+        "icon": "cloud",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "modelscope-studio.refresh",
+        "title": "ModelScope 创空间：刷新列表并唤醒休眠的托管创空间"
+      },
+      {
+        "id": "modelscope-studio.openSidebar",
+        "title": "ModelScope 创空间：打开右侧面板",
+        "action": "sidebar.right.toggle"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "studio-summary",
+        "text": "创空间",
+        "icon": "cloud",
+        "tone": "neutral",
+        "tooltip": "ModelScope 创空间：点击刷新",
+        "command": "modelscope-studio.refresh"
+      }
+    ],
+    "settings": [
+      {
+        "key": "refreshIntervalSec",
+        "title": "自动刷新间隔（秒）",
+        "description": "面板打开时轮询创空间状态的间隔。每次刷新会顺带唤醒（deploy）休眠中的托管创空间。",
+        "type": "integer",
+        "default": 60,
+        "minimum": 15,
+        "maximum": 600
+      },
+      {
+        "key": "autoWake",
+        "title": "自动唤醒休眠的托管创空间",
+        "description": "免费档闲置会休眠。开启后刷新时对「插件建的、处于休眠/停止」的创空间自动 deploy 唤醒；只碰本插件建的（有账本记录或 orca- 前缀），不碰你的其它创空间。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "wakeCooldownSec",
+        "title": "唤醒冷却（秒）",
+        "description": "同一个创空间两次自动唤醒之间的最短间隔，避免刚 deploy 完又叠一次构建。",
+        "type": "integer",
+        "default": 600,
+        "minimum": 60,
+        "maximum": 3600
+      },
+      {
+        "key": "allowPublic",
+        "title": "允许创建 public（代码公开）创空间",
+        "description": "默认只允许 protected（体验页公开、代码不公开）。public 会把仓库代码也公开，开启前请确认仓库里没有任何不该公开的内容。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "defaultTemplate",
+        "title": "新建时默认模板",
+        "description": "两者都要（推荐）：同一容器同时跑 ttyd 网页终端与 orcad 远端 Orca。Orca 远端服务器：容器内跑 orcad，配对后就是一台远端 Orca。网页终端：容器内跑 ttyd，浏览器里直接是服务器终端。",
+        "type": "string",
+        "default": "both",
+        "enum": [
+          "orca",
+          "ttyd",
+          "both"
+        ],
+        "enumLabels": [
+          "Orca 远端服务器",
+          "网页终端（ttyd）",
+          "两者都要（推荐）"
+        ]
+      },
+      {
+        "key": "defaultVisibility",
+        "title": "新建时默认可见性",
+        "description": "protected：体验页对外、代码不公开（推荐，无中继只能直连公网地址）。private：都需要登录，外部客户端打不开。",
+        "type": "string",
+        "default": "protected",
+        "enum": [
+          "protected",
+          "private",
+          "public"
+        ],
+        "enumLabels": [
+          "protected（体验公开、代码隐藏）",
+          "private（都不公开）",
+          "public（代码也公开）"
+        ]
+      },
+      {
+        "key": "orcaRuntimeUrl",
+        "title": "Orca 服务器发行包地址（模板 A 构建期下载）",
+        "description": "留空用默认值：https://github.com/stablyai/orca/releases/download/v<版本>/orca-server-linux-x64.tar.gz。创空间构建机在国内，GitHub 慢时可换成镜像地址。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "orcaRuntimeVersion",
+        "title": "Orca 服务器发行版本",
+        "description": "留空用默认 1.4.312。改版本时请同时确认「发行包地址」指向该版本。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "orcaRuntimeSha256",
+        "title": "Orca 服务器发行包 SHA256（可选）",
+        "description": "填了就在构建期校验下载包；留空跳过校验。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "ttydUrl",
+        "title": "ttyd 二进制地址（模板 B 构建期下载）",
+        "description": "留空用默认值（tsl0922/ttyd 的 Linux x86_64 发行文件）。",
+        "type": "string",
+        "default": ""
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}

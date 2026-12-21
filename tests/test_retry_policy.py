@@ -4,6 +4,7 @@ import json
 from fastapi import HTTPException
 
 import main
+from llm.gateway import endpoints as _gw
 from db import PostgresClient
 from message_utils import openai_messages_to_responses_payload, parse_sse_event, responses_usage_to_openai_usage, convert_stream_to_responses, iter_sse_payloads
 from providers.base import BaseProvider
@@ -739,7 +740,7 @@ def test_finalize_failed_attempt_does_not_store_response_body(monkeypatch):
     async def _fake_finalize_channel_attempt_log(**kwargs):
         captured.update(kwargs)
 
-    monkeypatch.setattr(main, "_finalize_channel_attempt_log", _fake_finalize_channel_attempt_log)
+    monkeypatch.setattr(_gw, "_finalize_channel_attempt_log", _fake_finalize_channel_attempt_log)
 
     route_info = {"provider": "p1", "account": "a1", "response_model": "opus"}
     error = main.IncompleteStreamError(main.UPSTREAM_ZERO_COMPLETION_MESSAGE, "upstream_incomplete_usage")
@@ -1324,6 +1325,57 @@ def test_http_exception_handler_normalizes_openai_error_shape():
     assert "Function id" not in payload["error"]["message"]
 
 
+def test_http_exception_handler_quota_exhausted_reports_insufficient_quota():
+    """额度/积分耗尽对客户端报 429 + insufficient_quota，而不是 403（客户端会把 403
+    渲染成「令牌失效/无权限」，掩盖「积分用尽」真因）。"""
+    from providers.base import QuotaExhausted
+
+    class FakeURL:
+        path = "/v1/chat/completions"
+
+    class FakeRequest:
+        url = FakeURL()
+
+    response = asyncio.run(main.openai_http_exception_handler(
+        FakeRequest(), QuotaExhausted("千问办公积分/额度已用尽（上游 402）")))
+    payload = json.loads(response.body.decode("utf-8"))
+
+    assert response.status_code == 429
+    assert payload["error"]["code"] == "insufficient_quota"
+    assert payload["error"]["type"] == "insufficient_quota"
+    assert payload["error"]["kind"] == "quota_exhausted"
+    assert payload["error"]["message"] == main.TERMINAL_ERROR_MESSAGES["quota_exhausted"]
+
+
+def test_http_exception_handler_quota_exhausted_anthropic_path():
+    """/v1/messages 没有 insufficient_quota 类型：429 归 rate_limit_error，code 保语义。"""
+    from providers.base import QuotaExhausted
+
+    class FakeURL:
+        path = "/v1/messages"
+
+    class FakeRequest:
+        url = FakeURL()
+
+    response = asyncio.run(main.openai_http_exception_handler(
+        FakeRequest(), QuotaExhausted("积分用尽")))
+    payload = json.loads(response.body.decode("utf-8"))
+
+    assert response.status_code == 429
+    assert payload["error"]["type"] == "rate_limit_error"
+    assert payload["error"]["code"] == "insufficient_quota"
+
+
+def test_stream_error_from_exception_maps_quota_exhausted():
+    """流已开始后撞上额度耗尽：错误帧也要报 insufficient_quota，不落成笼统限流。"""
+    from providers.base import QuotaExhausted
+
+    err = main._stream_error_from_exception(QuotaExhausted("积分用尽"))
+    assert err.status_code == 429
+    assert err.code == "insufficient_quota"
+    assert err.error_type == "insufficient_quota"
+
+
 def test_invalid_request_error_is_retryable_unless_configured():
     error = HTTPException(
         status_code=400,
@@ -1506,9 +1558,9 @@ def test_request_4xx_only_cools_when_freeze_policy_matches_but_rate_limit_and_se
     async def finalize(**kwargs):
         return None
 
-    monkeypatch.setattr(main, "_acquire_client_with_routing_timing", acquire)
-    monkeypatch.setattr(main, "_finalize_channel_attempt_log", finalize)
-    monkeypatch.setattr(main, "_is_non_retryable_upstream_error", lambda error: False)
+    monkeypatch.setattr(_gw, "_acquire_client_with_routing_timing", acquire)
+    monkeypatch.setattr(_gw, "_finalize_channel_attempt_log", finalize)
+    monkeypatch.setattr(_gw, "_is_non_retryable_upstream_error", lambda error: False)
     monkeypatch.setattr(main.config.Config, "system_debug_enabled", classmethod(lambda cls: False))
     monkeypatch.setattr(main.request_log_writer, "enqueue_started", lambda **kwargs: None)
     monkeypatch.setattr(main.config.Config, "is_model_group", classmethod(false_group))
@@ -1769,3 +1821,24 @@ def test_get_request_log_detail_returns_attempts_list(monkeypatch):
     assert detail["actual_model"] == "m1"
     assert detail["total_duration_ms"] == 200
     assert detail["actual_attempt_count"] == 2
+
+
+def test_admin_test_error_detail_reads_business_error_envelope():
+    """上游业务信封（errorCode/errorMsg，无 message/detail 键）也能抽出可读原因。
+
+    2026-12-17 用户实测：DevEco 账号测试回 {"errorCode":4016,"errorMsg":"invalid accessToken."}，
+    管理端只显示「✗[openai] 测试失败（未返回具体原因）」。原因就在 errorMsg，必须抽出来。
+    """
+    import admin
+
+    envelope = {"errorCode": 4016, "errorMsg": "invalid accessToken.", "session": {}, "id": "x"}
+    assert admin._format_admin_error(envelope) == "invalid accessToken."
+    # 字符串形态（HTTPException detail 是 JSON 原文）也抽成可读原因，而不是整段 JSON
+    assert admin._format_admin_error(json.dumps(envelope)) == "invalid accessToken."
+    # 其它别名（msg / error_msg / error）也要能取到，且不改变既有 error.message 口径
+    assert admin._format_admin_error({"msg": "quota exceeded"}) == "quota exceeded"
+    assert admin._format_admin_error({"error": "plain error"}) == "plain error"
+    assert admin._format_admin_error({"error": {"message": "boom"}}) == "boom"
+    # 空错误体也要给可读文案，绝不返回空串（前端会显示「测试失败（未返回具体原因）」）
+    assert admin._format_admin_error({}) == "上游返回了错误但未提供原因"
+    assert admin._format_admin_error("") == "上游返回了错误但未提供原因"

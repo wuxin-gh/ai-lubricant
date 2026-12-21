@@ -205,6 +205,36 @@ def test_clear_account_model_cooldown_removes_index_member(fake_redis):
     assert f"u1{RedisLimitBackend._MODEL_SEP}m2" in members
 
 
+def test_model_cooldown_category_roundtrip(fake_redis):
+    """category 随 JSON value 落 Redis、读回带回（回灌后按类清的依据）。
+
+    旧纯字符串格式（无 category）读回 category=""，兼容存量键。
+    """
+    asyncio.run(RedisLimitBackend.set_account_model_cooldown(
+        "p1", "u1", "m1", None, "ZCode 模型额度告罄", category="quota"))
+    # JSON value 不该被旧纯文本 reader 误解：直接读原始值验证结构（FakeRedis 存 (value, expiry) 元组）
+    import json as _json
+    raw = fake_redis.kv["limit:cooldown:p1:u1:model:m1"]
+    if isinstance(raw, tuple):
+        raw = raw[0]
+    assert _json.loads(raw)["category"] == "quota"
+
+    info = asyncio.run(RedisLimitBackend.get_account_model_cooldown_info("p1", "u1", "m1"))
+    # FakeRedis 的 set 无真·无 TTL 语义（默认 10_000s），永久位按其 TTL 表现断言；
+    # 此测试的核心是 category/reason 往返，permanent 分流由 restore_cooldowns 侧覆盖。
+    assert info["reason"] == "ZCode 模型额度告罄"
+    assert info["category"] == "quota"
+
+    result = asyncio.run(RedisLimitBackend.batch_get_provider_model_cooldowns("p1"))
+    assert result["u1"][0]["category"] == "quota"
+
+    # 旧格式：纯字符串 reason，读回 category=""
+    asyncio.run(RedisLimitBackend.set_account_model_cooldown("p1", "u2", "m2", 100, "legacy reason"))
+    info2 = asyncio.run(RedisLimitBackend.get_account_model_cooldown_info("p1", "u2", "m2"))
+    assert info2["category"] == ""
+    assert info2["reason"] == "legacy reason"
+
+
 def test_clear_all_provider_cooldowns_clears_index(fake_redis):
     asyncio.run(RedisLimitBackend.set_account_cooldown("p1", "u1", 100, ""))
     asyncio.run(RedisLimitBackend.set_account_model_cooldown("p1", "u2", "m1", 100, ""))

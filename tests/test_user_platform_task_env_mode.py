@@ -49,33 +49,33 @@ def _live(online: bool = True, system_env: str | None = None) -> dict:
     return {"online": online, "capabilities": caps}
 
 
-def test_build_session_isolated_omits_env_fields():
+async def test_build_session_isolated_omits_env_fields():
     """isolated/空档不下发 env_mode：节点默认就是 isolated，省字段更干净。"""
-    s = TaskService()._build_session({"cli_name": "claude"}, _task(None, None))
+    s = await TaskService()._build_session({"cli_name": "claude"}, _task(None, None))
     assert "envMode" not in s
     assert "envId" not in s
 
 
-def test_build_session_shared_carries_env_id():
-    s = TaskService()._build_session({"cli_name": "claude"}, _task("shared", "prod"))
+async def test_build_session_shared_carries_env_id():
+    s = await TaskService()._build_session({"cli_name": "claude"}, _task("shared", "prod"))
     assert s["envMode"] == "shared"
     assert s["envId"] == "prod"
 
 
-def test_build_session_system_carries_mode_only():
-    s = TaskService()._build_session({"cli_name": "claude"}, _task("system", None))
+async def test_build_session_system_carries_mode_only():
+    s = await TaskService()._build_session({"cli_name": "claude"}, _task("system", None))
     assert s["envMode"] == "system"
     assert "envId" not in s
 
 
-def test_build_session_shared_without_env_id_is_rejected():
+async def test_build_session_shared_without_env_id_is_rejected():
     """shared 必须带 env_id，否则派发到节点会被解析成空目录——在服务端就拦。"""
     with pytest.raises(ValueError, match="env_id"):
-        TaskService()._build_session({"cli_name": "claude"}, _task("shared", None))
+        await TaskService()._build_session({"cli_name": "claude"}, _task("shared", None))
 
 
-def test_build_session_shared_active_skill_subset():
-    s = TaskService()._build_session(
+async def test_build_session_shared_active_skill_subset():
+    s = await TaskService()._build_session(
         {"cli_name": "claude"},
         _task_with("shared", "prod", active_skills=["one", "two"], active_plugins=["plug"]),
     )
@@ -83,29 +83,29 @@ def test_build_session_shared_active_skill_subset():
     assert s["activePlugins"] == ["plug"]
 
 
-def test_build_session_system_active_skill_subset():
-    s = TaskService()._build_session(
+async def test_build_session_system_active_skill_subset():
+    s = await TaskService()._build_session(
         {"cli_name": "claude"},
         _task_with("system", active_skills=["operator-skill"]),
     )
     assert s["activeSkills"] == ["operator-skill"]
 
 
-def test_build_session_active_empty_means_environment_default():
-    s = TaskService()._build_session(
+async def test_build_session_active_empty_means_environment_default():
+    s = await TaskService()._build_session(
         {"cli_name": "claude"},
         _task_with("shared", "prod", active_skills=[]),
     )
     assert "activeSkills" not in s
 
 
-def test_build_session_rejects_unknown_mode():
+async def test_build_session_rejects_unknown_mode():
     with pytest.raises(ValueError, match="unsupported env_mode"):
-        TaskService()._build_session({"cli_name": "claude"}, _task("kubernetes", "x"))
+        await TaskService()._build_session({"cli_name": "claude"}, _task("kubernetes", "x"))
 
 
-def test_build_session_normalizes_case():
-    s = TaskService()._build_session({"cli_name": "claude"}, _task("SHARED", "prod"))
+async def test_build_session_normalizes_case():
+    s = await TaskService()._build_session({"cli_name": "claude"}, _task("SHARED", "prod"))
     assert s["envMode"] == "shared"
 
 
@@ -168,3 +168,6 @@ async def test_system_env_guard_skips_non_system_modes(monkeypatch):
     await TaskService()._require_system_env_allowed("node-1", None)
     await TaskService()._require_system_env_allowed("node-1", "isolated")
     await TaskService()._require_system_env_allowed("node-1", "shared")
+
+
+pytestmark = pytest.mark.asyncio

@@ -98,8 +98,9 @@ async def test_permanent_account_freeze_emits_account_event(monkeypatch):
     assert note["params"]["account_username"] == "acct1"
     assert note["params"]["provider_name"] == "custom"
     assert note["params"]["permanent"] is True
-    # 永久冻结需人工介入，去重窗口放宽到 1 小时。
-    assert note["dedupe_window_seconds"] == 3600
+    # 永久冻结/禁用是持续态：去重窗口 24h，同账号重复触发合并为一行，避免攒重复通知
+    # （2026-11-15：体检/刷新周期把条件态清掉又置上，1h 窗口拦不住，同账号攒了 10 行）。
+    assert note["dedupe_window_seconds"] == 86400
 
 
 @pytest.mark.asyncio

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Magpie 插件目录",
+    "description": "设置窗口里的只读分区：列出 Magpie 的全部插件（官方 + 三方 + GitHub 打标未收录），带图标、名称、简介、star 数，以及本仓是否已有对应渠道 spec。",
+    "detail": "docs/DETAIL.md"
+  }
+}

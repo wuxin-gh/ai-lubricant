@@ -96,11 +96,12 @@ def test_cleanup_aggregates_before_deleting_runtime(monkeypatch):
     monkeypatch.setattr(rate_limiter.config.Config, "keep_response_hours", lambda: 720)
     monkeypatch.setattr(rate_limiter.config.Config, "get_log_retention_days", lambda: 30)
     monkeypatch.setattr(rate_limiter.config.Config, "get_log_retention_max_entries", lambda: 0)
+    monkeypatch.setattr(rate_limiter.config.Config, "get_cleanup_interval_hours", lambda: 1)
     monkeypatch.setattr(ModelClientPool, "_aggregate_hourly_stats", _fake_aggregate)
     monkeypatch.setattr(PostgresClient, "cleanup_request_logs", _fake_cleanup)
     monkeypatch.setattr(ModelClientPool, "_cleanup_payload_store", _fake_payload)
     monkeypatch.setattr(notify_core, "emit_notification", _fake_emit)
 
-    asyncio.run(ModelClientPool.clean_response_data("daily"))
+    asyncio.run(ModelClientPool.clean_response_data("scheduled"))
 
     assert order == ["aggregate", "cleanup"]

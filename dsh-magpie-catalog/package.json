@@ -1,0 +1,22 @@
+{
+  "name": "@local/dsh-magpie-catalog",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A read-only section inside DSH's Settings that lists every Magpie plugin — official, third-party, and GitHub-tagged — with icon, name, summary and whether this repository already has a matching channel spec.",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.js", "client.js", "cordis.patch.yml", "catalog.json", "locale/*.json", "docs", "icon.svg"],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-settings"]
+    }
+  }
+}

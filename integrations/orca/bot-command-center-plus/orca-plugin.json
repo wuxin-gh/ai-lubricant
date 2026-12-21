@@ -1,0 +1,101 @@
+{
+  "manifestVersion": 2,
+  "id": "bot-command-center-plus",
+  "name": "Bot 指挥台+",
+  "version": "0.2.0",
+  "description": "把「Bot 指挥台」原生 HTML 面板整体搬过来（头像、群组堆叠头像、折叠 caret、进群聊、群内预览、等你/运行徽标全部保留），并在其上新增：卡片不再跳转、独立的「跳转」按钮、卡片下方「待审查/会话」两个可点数字弹层、项目也做成 Bot 卡、右上角「所有待审」。",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "command-center",
+        "title": "Bot 指挥台+",
+        "icon": "bot",
+        "entry": "src/web/panel.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "bot-status-summary",
+        "text": "Bot 指挥台+",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "Bot 指挥台+：点击刷新",
+        "command": "bot-command-center-plus.refresh"
+      }
+    ],
+    "commands": [
+      {
+        "id": "bot-command-center-plus.refresh",
+        "title": "Bot 指挥台+：刷新 Bot、项目与待审查"
+      },
+      {
+        "id": "bot-command-center-plus.toggleSidebar",
+        "title": "Bot 指挥台+：切换右侧边栏",
+        "action": "sidebar.right.toggle"
+      }
+    ],
+    "settings": [
+      {
+        "key": "refreshIntervalSec",
+        "title": "自动刷新间隔（秒）",
+        "description": "后台自动轮询刷新 Bot 列表、项目与待审状态的时间间隔。",
+        "type": "integer",
+        "default": 30,
+        "minimum": 5,
+        "maximum": 300
+      },
+      {
+        "key": "showLastReply",
+        "title": "显示助手最后回复摘要",
+        "description": "在「待审查」弹层中展示助手最后一条回复的前几行。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "hiddenWorkspaces",
+        "title": "忽略的工作区名称",
+        "description": "不想在待审查队列里跟踪的工作区名称，多个名称用英文逗号或中文逗号隔开。",
+        "type": "string",
+        "default": "",
+        "placeholder": "例如：归档项目, 临时草稿"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}

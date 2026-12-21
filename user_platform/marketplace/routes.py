@@ -35,13 +35,15 @@ from ..deps import get_current_user
 from ..git_clients import GitClientError
 from ..models import User
 from . import config as mp_config
-from .github import MarketplaceGitHub
+from .storage import MarketStorage
+from .urls import absolute_download_url
 from .source_config import (
     get_source_config_async,
     public_view,
     update_source_config,
 )
 from .community_config import (
+    admin_view as community_admin_view,
     get_community_config_async,
     public_view as community_public_view,
     update_community_config,
@@ -70,6 +72,7 @@ from .validator import (
 # 定时同步，天然只反映「已发布」状态。
 MOBILE_VERSION_SCHEMA = "ai-lubricant.mobile-version/v1"
 DEVICE_CONTROL_VERSION_SCHEMA = "ai-lubricant.device-control-version/v1"
+SERVER_VERSION_SCHEMA = "ai-lubricant.server-version/v1"
 
 router = APIRouter(prefix="/api/v1/marketplace", tags=["marketplace"])
 
@@ -98,8 +101,12 @@ async def _require_admin(user: User = Depends(get_current_user)) -> User:
     return user
 
 
-def _client() -> MarketplaceGitHub:
-    return MarketplaceGitHub(mp_config.settings)
+def _client() -> MarketStorage:
+    """meta zone 主源（走存储注册表）。P0 绑定恒为 github，行为不变；P1 起按
+    zone 绑定配置路由到其它后端。"""
+    from . import storage as mp_storage
+
+    return mp_storage.meta_storage()
 
 
 # 发行模块（节点/移动端/设备控制 App 版本）是升级链路核心设施，不随内容模块白名单开关：
@@ -350,7 +357,7 @@ async def consumer_mobile_version() -> dict:
         "release_tag": str(snapshot.get("release_tag") or ""),
         "android": {
             "version": str(android.get("version") or snapshot.get("version") or ""),
-            "download_url": str(android.get("download_url") or ""),
+            "download_url": absolute_download_url(android),
             "proxy_download_url": android_proxy,
             "digest": str(android.get("digest") or ""),
             "size_bytes": int(android.get("size_bytes") or 0),
@@ -359,6 +366,41 @@ async def consumer_mobile_version() -> dict:
             "version": str(ios.get("version") or ""),
             "store_url": str(ios.get("store_url") or ""),
         },
+        "updated_at": str(snapshot.get("updated_at") or ""),
+        "stale": bool(snapshot.get("stale")),
+    }
+
+
+@router.get("/consumer/server-version")
+async def consumer_server_version() -> dict:
+    """服务端自身版本信息：消费侧视图，供升级检测比对。
+
+    与 ``/consumer/device-control-version`` 同构且同样公开：部署实例（含其他实例）
+    轮询它拿「社区已发布的最新版本 + 升级包直链」，与本地 VERSION 文件比对后按
+    「社区配置 → 升级检测逻辑」决定是否提示。**升级包直链本就公开**，无敏感信息。
+
+    ``proxy_download_url`` 是服务端代理下载的站内路径——部署机不一定要能直连
+    GitHub，优先走它。
+    """
+    import server_release_catalog as src
+
+    # 只读内存快照（启动加载 PG 快照 + 后台 sync_loop 刷新），绝不在请求线程现拉。
+    snapshot = await src.get_latest_release()
+    filename = str(snapshot.get("filename") or "").replace('"', "").replace("/", "")
+    if not filename and snapshot.get("download_url"):
+        filename = str(snapshot["download_url"]).rsplit("/", 1)[-1].split("?", 1)[0]
+    proxy = ""
+    if snapshot.get("download_url"):
+        base = "/api/v1/marketplace/consumer/download/server"
+        proxy = f"{base}/{filename}" if filename else base
+    return {
+        "version": str(snapshot.get("version") or ""),
+        "version_notes": str(snapshot.get("version_notes") or ""),
+        "release_tag": str(snapshot.get("release_tag") or ""),
+        "download_url": absolute_download_url(snapshot),
+        "proxy_download_url": proxy,
+        "digest": str(snapshot.get("digest") or ""),
+        "size_bytes": int(snapshot.get("size_bytes") or 0),
         "updated_at": str(snapshot.get("updated_at") or ""),
         "stale": bool(snapshot.get("stale")),
     }
@@ -390,7 +432,7 @@ async def consumer_device_control_version() -> dict:
             proxy = f"{base}/{filename}" if filename else base
         return {
             "version": str(asset.get("version") or snapshot.get("version") or ""),
-            "download_url": str(asset.get("download_url") or ""),
+            "download_url": absolute_download_url(asset),
             "proxy_download_url": proxy,
             "digest": str(asset.get("digest") or ""),
             "size_bytes": int(asset.get("size_bytes") or 0),
@@ -421,14 +463,45 @@ def _proxy_download_path(module: str) -> str:
 
 async def _proxy_stream_release_asset(
     url: str, *, filename: str, media_type: str = "application/vnd.android.package-archive",
-    fallback_size: int = 0,
+    fallback_size: int = 0, cache_id: str = "",
 ) -> StreamingResponse:
-    """服务端经市场代理出网拉取发行资产，流式回传客户端（浏览器/手机）。
+    """``/consumer/download/...`` 实现：**本地缓存优先**，未命中才回源 GitHub。
 
-    透传上游 Content-Length（缺失时用发布时记录的 size_bytes 兜底，手机下载进度条
-    靠它）；Content-Disposition 带 Release 资产文件名。客户端中途断开时生成器被
-    关闭，finally 归还上游连接。
+    - ``cache_id`` 非空时先查本地缓存（``asset_cache.find``，size 必须与
+      manifest 一致），命中直接从磁盘流式回传——GitHub 直连被墙/代理抖动都不
+      影响设备更新（缓存是发布时落盘的，见各 upload worker 的 asset_cache.store）。
+    - 未命中回源：上游整包下载落盘成缓存（原子替换），再从磁盘回传——多请求
+      并发回源时后写的赢，前面的请求各用各的 tmp 文件不受影响。
+    - 透传 Content-Length（缺失时用发布时记录的 size_bytes 兜底）。
     """
+    import hashlib as _hashlib
+    from . import asset_cache
+
+    content_length = str(max(fallback_size, 0))
+
+    async def _serve_local(path) -> StreamingResponse:
+        async def _iter_file():
+            with open(path, "rb") as fh:
+                while True:
+                    chunk = fh.read(256 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+
+        return StreamingResponse(
+            _iter_file(), media_type=media_type,
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Content-Length": content_length,
+            },
+        )
+
+    # 1) 缓存命中：直接回传（下载热路径，不出网）。
+    if cache_id:
+        cached = asset_cache.find(cache_id, filename, expected_size=fallback_size)
+        if cached is not None:
+            return await _serve_local(cached)
+
     from providers.proxy_manager import get_proxy_manager
 
     resp = await get_proxy_manager().request(
@@ -440,33 +513,48 @@ async def _proxy_stream_release_asset(
     )
     try:
         if resp.status < 200 or resp.status >= 300:
-            raise HTTPException(status_code=502, detail=f"上游下载失败（HTTP {resp.status}）")
+            hint = "" if not cache_id else "（本地无缓存，需服务端可访问 GitHub Release；可重试或检查出口代理）"
+            raise HTTPException(status_code=502, detail=f"上游下载失败（HTTP {resp.status}）{hint}")
 
-        async def stream():
-            try:
+        # 2) 回源整包落盘成缓存（写 tmp + 原子替换），随后从磁盘回传——比边流
+        #    边转发可靠（上游中断时客户端拿到的是 5xx 而不是半截 APK）。
+        import tempfile
+
+        local_path = None
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix="mkt-dl-", suffix=f"-{filename}")
+        os.close(tmp_fd)
+        digest = _hashlib.sha256()
+        size = 0
+        try:
+            with open(tmp_name, "wb") as fh:
                 async for chunk in resp.iter_any():
-                    yield chunk
-            finally:
-                await resp.__aexit__(None, None, None)
+                    fh.write(chunk)
+                    digest.update(chunk)
+                    size += len(chunk)
+            if fallback_size and size != fallback_size:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"上游资产大小不符（manifest {fallback_size}，实际 {size}）",
+                )
+            if cache_id:
+                local_path = asset_cache.cache_path(cache_id, filename)
+                os.replace(tmp_name, local_path)
+                tmp_name = None
+            else:
+                local_path = tmp_name
+                tmp_name = None
+        finally:
+            await resp.__aexit__(None, None, None)
+            if tmp_name and os.path.isfile(tmp_name):
+                os.unlink(tmp_name)
 
-        headers: dict[str, str] = {"Content-Disposition": f'attachment; filename="{filename}"'}
-        upstream_len = ""
-        for key, value in (resp.headers or {}).items():
-            if str(key).lower() == "content-length":
-                upstream_len = str(value).strip()
-                break
-        if upstream_len.isdigit() and int(upstream_len) > 0:
-            headers["Content-Length"] = upstream_len
-        elif fallback_size > 0:
-            headers["Content-Length"] = str(fallback_size)
-        return StreamingResponse(
-            stream(),
-            media_type=media_type,
-            headers=headers,
-        )
+        return await _serve_local(local_path)
     except BaseException:
         # 拿到上游响应但没流出去（上游 4xx/5xx / 构造响应失败）：先关连接再抛。
-        await resp.__aexit__(None, None, None)
+        try:
+            await resp.__aexit__(None, None, None)
+        except Exception:  # noqa: BLE001
+            pass
         raise
 
 
@@ -485,13 +573,14 @@ async def _proxy_download_mobile_android_apk() -> StreamingResponse:
     # 只读内存快照（后台 sync_loop 负责 warm），绝不在请求线程现拉。
     snapshot = await mrc.get_latest_release()
     android = mrc.select_android_asset(snapshot) or {}
-    url = str(android.get("download_url") or "")
+    url = absolute_download_url(android)
     if not url:
         raise HTTPException(status_code=404, detail="暂未发布 Android 安装包")
     filename = str(android.get("filename") or "").replace('"', "") or f"ai-lubricant-{snapshot.get('version')}-android.apk"
     return await _proxy_stream_release_asset(
         url, filename=filename, media_type="application/vnd.android.package-archive",
         fallback_size=int(android.get("size_bytes") or 0),
+        cache_id=f"mobile-v{snapshot.get('version')}",
     )
 
 
@@ -507,7 +596,7 @@ async def _proxy_download_device_control(platform: str) -> StreamingResponse:
     # 只读内存快照（后台 sync_loop 负责 warm），绝不在请求线程现拉。
     snapshot = await dcrc.get_latest_release()
     asset = dcrc.select_asset(snapshot, platform) or {}
-    url = str(asset.get("download_url") or "")
+    url = absolute_download_url(asset)
     if not url:
         label = "Android" if platform == "android" else "iOS"
         raise HTTPException(status_code=404, detail=f"暂未发布 {label} 安装包")
@@ -519,6 +608,7 @@ async def _proxy_download_device_control(platform: str) -> StreamingResponse:
     return await _proxy_stream_release_asset(
         url, filename=filename, media_type=_DC_PROXY_MEDIA_TYPES[platform],
         fallback_size=int(asset.get("size_bytes") or 0),
+        cache_id=f"device-control-v{snapshot.get('version')}-{platform}",
     )
 
 
@@ -626,19 +716,23 @@ async def get_community_config_public() -> dict:
 
 @router.get("/admin/community-config")
 async def get_community_config_route(_: User = Depends(_require_admin)) -> dict:
-    """管理端读取社区运营配置（与公开视图同形）。"""
-    return community_public_view(await get_community_config_async())
+    """管理端读取社区运营配置：公开视图 + 升级检测配置（用户侧看不到后者）。"""
+    return community_admin_view(await get_community_config_async())
 
 
 @router.put("/admin/community-config")
 async def update_community_config_route(
     body: dict = Body(...), _: User = Depends(_require_admin)
 ) -> dict:
-    """保存社区运营配置：``groups`` / ``notice`` 整段替换，未传的不动。"""
+    """保存社区运营配置：``groups`` / ``notice`` 整段替换，未传的不动。
+
+    也可只传 ``upgrade_check_mode``（升级检测逻辑：ignore/ask/once）或
+    ``upgrade_acked_version``（「不再提醒」记住已确认的版本）。
+    """
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="配置必须是对象")
     config = await update_community_config(body)
-    return {"ok": True, **community_public_view(config)}
+    return {"ok": True, **community_admin_view(config)}
 
 
 # ── 节点公网 IP 探测备份（市场管理 → 节点公网 IP tab）──────────────────────────
@@ -717,6 +811,12 @@ async def catalog(
     fresh: bool = Query(False, description="保留参数：读取恒为本地 store，不再绕过出网缓存"),
     _: User = Depends(_require_admin),
 ) -> dict:
+    """管理端条目目录：只读本地 store（PG 真相源），绝不在请求线程出网拉 GitHub。
+
+    支持 ``q`` 关键字与 ``kind`` 类型过滤；保留 hidden（可逆隐藏），只剔物理删除的
+    deleted。store 尚未 bootstrap 完成时返回空目录——管理员点「刷新」或显式 resync
+    才会从仓库回填。附带 publish 计数（镜像进度）。
+    """
     if not _valid_module(module):
         raise HTTPException(status_code=400, detail=f"unknown module: {module}")
     import marketplace_store as store
@@ -738,6 +838,7 @@ async def catalog(
 
 @admin_router.get("/admin/items/{module}/{item}")
 async def get_item(module: str, item: str, _: User = Depends(_require_admin)) -> dict:
+    """读取单条 manifest（管理端视图）。只读本地 store，缺失直接 404，不现拉 GitHub。"""
     if not _valid_module(module):
         raise HTTPException(status_code=400, detail=f"unknown module: {module}")
     safe = safe_item_id(item)
@@ -759,6 +860,10 @@ async def export(
     fresh: bool = Query(False, description="保留参数：读取恒为本地 store，不再绕过出网缓存"),
     _: User = Depends(_require_admin),
 ) -> dict:
+    """导出全部（或指定模块）条目的 index + manifest 快照，可用于备份或迁移导入。
+
+    只读本地 store；store 尚未 bootstrap 完成时各模块为空，不现拉 GitHub。
+    """
     import marketplace_store as store
 
     # 导出只读本地 store；store 尚未 bootstrap 完成时各模块为空，不现拉 GitHub。
@@ -995,6 +1100,10 @@ async def start_channel_import_job(
 
 @admin_router.get("/admin/channels/import-jobs/{job_id}")
 async def get_channel_import_job(job_id: str, _: User = Depends(_require_admin)) -> dict:
+    """轮询渠道模板后台导入任务的进度（phase / per-item 状态）。
+
+    job 是内存态：不存在、已过期或服务重启过都返回 404。
+    """
     from . import channel_import_jobs
     job = channel_import_jobs.get_job(job_id)
     if job is None:
@@ -1161,8 +1270,6 @@ async def _run_github_transfer(job_id: str) -> None:
     index / version.json 由 publisher 从 store 投影），不再存任何二进制。
     """
     from . import upload_jobs
-    from . import github as mp_github
-    from . import release_repos
     import marketplace_store as store
 
     job = upload_jobs.get_job(job_id)
@@ -1189,21 +1296,18 @@ async def _run_github_transfer(job_id: str) -> None:
                 prior_assets = [a for a in (existing_manifest[0].get("assets") or []) if isinstance(a, dict)]
         prior_by_key = {(a.get("role"), a.get("platform"), a.get("arch")): a for a in prior_assets}
 
-        release_repo = release_repos.load_node_release_repo()
+        # 发行后端走 zone 注册表（P0 恒 github，行为不变）；settings 保留给
+        # enabled 判断与错误文案，资产上传经 backend 抽象。
+        from . import storage as mp_storage
+
+        backend = mp_storage.release_backend("node")
+        release_repo = backend.settings
         if not release_repo.enabled:
             raise RuntimeError("节点发行仓库未配置（NODE_RELEASE_REPO_URL 与 token）")
         # 已存在则复用（支持补传/重试），否则创建。test/draft 用 prerelease 标记而非
         # draft：draft Release 的资产直链未公开，会拿到打不开的 download_url。
-        release_info = await mp_github.get_release_by_tag(
-            release_repo.github_owner, release_repo.github_repo, release_repo.github_token, tag,
-        ) or await mp_github.create_release(
-            owner=release_repo.github_owner,
-            repo=release_repo.github_repo,
-            token=release_repo.github_token,
-            tag=tag,
-            name=f"节点程序套件 v{version}",
-            body=version_notes,
-            prerelease=(test_version or status == "draft"),
+        release_info = await backend.ensure_release(
+            version, body=version_notes, prerelease=(test_version or status == "draft"),
         )
 
         for f in job["files"]:
@@ -1230,15 +1334,16 @@ async def _run_github_transfer(job_id: str) -> None:
             try:
                 with open(f["tmp_path"], "rb") as fh:
                     data = fh.read()
-                asset_resp = await mp_github.upload_release_asset(
-                    upload_url=release_info["upload_url"],
-                    token=release_repo.github_token,
+                asset_resp = await backend.upload_asset(
+                    release_info,
                     filename=f["filename"],
                     content=data,
                     content_type=f.get("content_type") or "application/octet-stream",
                 )
+                _schedule_control_mirror(asset_resp, data)
                 new_assets.append(_node_release_asset(
                     f, asset_resp, "sha256:" + hashlib.sha256(data).hexdigest(), f["size"],
+                    backend_id=backend.backend_id,
                 ))
                 upload_jobs.set_file_state(job_id, f["filename"], "done")
             except Exception as exc:  # noqa: BLE001
@@ -1281,9 +1386,40 @@ def _component_for_role(role: str) -> str:
     return "agent-compose" if role == "runtime" else "node"
 
 
-def _node_release_asset(f: dict, asset_resp: dict, digest: str, size: int) -> dict:
-    """节点文件模式的 asset 形态：记 GitHub Release 资产直链 ``download_url``。"""
+def _storage_asset_extra(backend_id: str, asset_resp: dict) -> dict:
+    """非 github 后端的 asset 附加字段：backend_id + zone + storage_key。
+
+    github 路径（asset_resp 无 ``storage_key``）返回空 dict——manifest 与 P0
+    逐字节同形态。download_url 取舍（直链优先、回落平台中转）由
+    :func:`_storage_download_url` 统一处理。
+    """
+    storage_key = str(asset_resp.get("storage_key") or "").strip()
+    if not storage_key:
+        return {}
     return {
+        "storage_backend": backend_id,
+        "zone": "control",
+        "storage_key": storage_key,
+    }
+
+
+def _storage_download_url(backend_id: str, asset_resp: dict) -> str:
+    """storage_key 资产的 download_url：直链优先，回落平台中转地址。"""
+    direct = str(asset_resp.get("browser_download_url") or "").strip()
+    if direct:
+        return direct
+    storage_key = str(asset_resp.get("storage_key") or "").strip()
+    from . import urls as mp_urls
+
+    return mp_urls.storage_relay_url(
+        backend_id, "control", storage_key, base=mp_urls.storage_public_base(),
+    )
+
+
+def _node_release_asset(f: dict, asset_resp: dict, digest: str, size: int, backend_id: str = "github") -> dict:
+    """节点文件模式的 asset 形态：github 记 Release 资产直链；非 github 记
+    storage_backend/zone/storage_key 三字段 + 直链或平台中转地址。"""
+    asset = {
         "filename": f["filename"], "component": _component_for_role(f["role"]),
         "role": f["role"], "platform": f["platform"], "arch": f["arch"],
         "format": "tar.gz" if f["role"] == "runtime" else "executable",
@@ -1291,6 +1427,11 @@ def _node_release_asset(f: dict, asset_resp: dict, digest: str, size: int) -> di
         "digest": digest,
         "size_bytes": int(asset_resp.get("size") or size),
     }
+    asset.update(_storage_asset_extra(backend_id, asset_resp))
+    if asset.get("storage_key"):
+        # 非 github：直链优先（public_base），否则平台中转地址。
+        asset["download_url"] = _storage_download_url(backend_id, asset_resp)
+    return asset
 
 
 def _start_github_transfer(job_id: str) -> None:
@@ -1563,8 +1704,6 @@ async def _run_mobile_github_transfer(job_id: str) -> None:
     两种模式都只把 manifest 落 store，marketplace 仓库镜像由 publisher 异步推送。
     """
     from . import upload_jobs
-    from . import github as mp_github
-    from . import release_repos
     import marketplace_store as store
 
     job = upload_jobs.get_job(job_id)
@@ -1591,7 +1730,11 @@ async def _run_mobile_github_transfer(job_id: str) -> None:
                 prior_assets = [a for a in (existing_manifest[0].get("assets") or []) if isinstance(a, dict)]
         prior_by_key = {a.get("platform"): a for a in prior_assets}
 
-        release_repo = release_repos.load_mobile_release_repo()
+        # 发行后端走 zone 注册表（P0 恒 github，行为不变）。
+        from . import storage as mp_storage
+
+        backend = mp_storage.release_backend("mobile")
+        release_repo = backend.settings
         # 文件模式才需要出网创建 Release；URL 模式只下载校验，不碰 GitHub Release。
         release_info: dict | None = None
         if any(f.get("source") != "url" for f in job["files"]):
@@ -1599,16 +1742,8 @@ async def _run_mobile_github_transfer(job_id: str) -> None:
                 raise RuntimeError("移动端发行仓库未配置（MOBILE_RELEASE_REPO_URL 与 token）")
             # 已存在则复用（支持补传/重试）；draft 用 prerelease 标记而非 draft：
             # draft Release 的资产直链未公开，会拿到打不开的 download_url。
-            release_info = await mp_github.get_release_by_tag(
-                release_repo.github_owner, release_repo.github_repo, release_repo.github_token, tag,
-            ) or await mp_github.create_release(
-                owner=release_repo.github_owner,
-                repo=release_repo.github_repo,
-                token=release_repo.github_token,
-                tag=tag,
-                name=f"移动控制端 v{version}",
-                body=version_notes,
-                prerelease=(status == "draft"),
+            release_info = await backend.ensure_release(
+                version, body=version_notes, prerelease=(status == "draft"),
             )
 
         for f in job["files"]:
@@ -1646,15 +1781,25 @@ async def _run_mobile_github_transfer(job_id: str) -> None:
                 else:
                     with open(f["tmp_path"], "rb") as fh:
                         data = fh.read()
-                    asset_resp = await mp_github.upload_release_asset(
-                        upload_url=release_info["upload_url"],
-                        token=release_repo.github_token,
+                    # 发布时顺手落本地缓存（consumer 下载优先读缓存）。
+                    try:
+                        from . import asset_cache
+                        asset_cache.store(
+                            f"mobile-v{version}", f["filename"], data,
+                            expected_digest="sha256:" + hashlib.sha256(data).hexdigest(),
+                        )
+                    except Exception as cache_exc:  # noqa: BLE001
+                        logger.warning("[marketplace] mobile asset cache store failed: {}", cache_exc)
+                    asset_resp = await backend.upload_asset(
+                        release_info,
                         filename=f["filename"],
                         content=data,
                         content_type=f.get("content_type") or "application/vnd.android.package-archive",
                     )
+                    _schedule_control_mirror(asset_resp, data)
                     new_assets.append(_mobile_release_asset(
                         f, asset_resp, "sha256:" + hashlib.sha256(data).hexdigest(), f["size"],
+                        backend_id=backend.backend_id,
                     ))
                 upload_jobs.set_file_state(job_id, f["filename"], "done")
             except Exception as exc:  # noqa: BLE001
@@ -1694,14 +1839,19 @@ async def _run_mobile_github_transfer(job_id: str) -> None:
         upload_jobs.mark_failed(job_id, f"转传任务异常: {exc}")
 
 
-def _mobile_release_asset(f: dict, asset_resp: dict, digest: str, size: int) -> dict:
-    """移动端文件模式的 asset 形态：记 GitHub Release 资产直链 ``download_url``。"""
-    return {
+def _mobile_release_asset(f: dict, asset_resp: dict, digest: str, size: int, backend_id: str = "github") -> dict:
+    """移动端文件模式的 asset 形态：github 记 Release 直链；非 github 记
+    storage 三字段 + 直链或平台中转地址。"""
+    asset = {
         "filename": f["filename"], "platform": f["platform"], "format": f["format"],
         "download_url": str(asset_resp.get("browser_download_url") or ""),
         "digest": digest,
         "size_bytes": int(asset_resp.get("size") or size),
     }
+    asset.update(_storage_asset_extra(backend_id, asset_resp))
+    if asset.get("storage_key"):
+        asset["download_url"] = _storage_download_url(backend_id, asset_resp)
+    return asset
 
 
 def _start_mobile_github_transfer(job_id: str) -> None:
@@ -1921,8 +2071,6 @@ async def _run_device_control_github_transfer(job_id: str) -> None:
     两种模式都只把 manifest 落 store，仓库 version.json 镜像由 publisher 异步推送。
     """
     from . import upload_jobs
-    from . import github as mp_github
-    from . import release_repos
     import marketplace_store as store
 
     job = upload_jobs.get_job(job_id)
@@ -1943,7 +2091,11 @@ async def _run_device_control_github_transfer(job_id: str) -> None:
             prior_assets = [a for a in (prior_row["manifest"].get("assets") or []) if isinstance(a, dict)]
         prior_by_key = {a.get("platform"): a for a in prior_assets}
 
-        release_repo = release_repos.load_device_control_release_repo()
+        # 发行后端走 zone 注册表（P0 恒 github，行为不变）。
+        from . import storage as mp_storage
+
+        backend = mp_storage.release_backend("device-control")
+        release_repo = backend.settings
         # 文件模式才需要出网创建 Release；URL 模式只下载校验，不碰 GitHub Release
         # （与移动端口径一致）。
         release_info: dict | None = None
@@ -1952,17 +2104,8 @@ async def _run_device_control_github_transfer(job_id: str) -> None:
                 raise RuntimeError("设备控制发行仓库未配置（DEVICE_CONTROL_RELEASE_REPO_URL 与 token）")
             # 已存在则复用（支持补传/重试）；draft 用 prerelease 标记而非 draft：
             # draft Release 的资产直链未公开，会拿到打不开的 download_url。
-            release_info = await mp_github.get_release_by_tag(
-                release_repo.github_owner, release_repo.github_repo,
-                release_repo.github_token, tag,
-            ) or await mp_github.create_release(
-                owner=release_repo.github_owner,
-                repo=release_repo.github_repo,
-                token=release_repo.github_token,
-                tag=tag,
-                name=f"设备控制 App v{version}",
-                body=version_notes,
-                prerelease=(status == "draft"),
+            release_info = await backend.ensure_release(
+                version, body=version_notes, prerelease=(status == "draft"),
             )
 
         for f in job["files"]:
@@ -1994,15 +2137,34 @@ async def _run_device_control_github_transfer(job_id: str) -> None:
                         max_bytes=_DEVICE_CONTROL_URL_MAX_BYTES,
                     )
                     f["size"] = size
+                    # URL 模式：已下载到 tmp，顺手落缓存（consumer 下载优先读缓存）。
+                    try:
+                        from . import asset_cache
+                        asset_cache.store_file(
+                            f"device-control-v{version}-{f.get('platform')}",
+                            f["filename"], tmp_path, expected_size=size,
+                        )
+                    except Exception as cache_exc:  # noqa: BLE001
+                        logger.warning("[marketplace] device-control url asset cache failed: {}", cache_exc)
                     new_assets.append(_device_control_url_asset(f, "sha256:" + digest_hex, size))
                 else:
                     if not release_repo.enabled:
                         raise RuntimeError("设备控制发行仓库未配置（DEVICE_CONTROL_RELEASE_REPO_URL / token）")
                     with open(f["tmp_path"], "rb") as fh:
                         data = fh.read()
-                    asset_resp = await mp_github.upload_release_asset(
-                        upload_url=release_info["upload_url"],
-                        token=release_repo.github_token,
+                    # 发布时顺手落本地缓存：consumer 下载（设备/App 检查更新）优先
+                    # 读缓存，GitHub Release 直连被墙也不影响分发。
+                    try:
+                        from . import asset_cache
+                        asset_cache.store(
+                            f"device-control-v{version}-{f.get('platform')}",
+                            f["filename"], data,
+                            expected_digest="sha256:" + hashlib.sha256(data).hexdigest(),
+                        )
+                    except Exception as cache_exc:  # noqa: BLE001 — 缓存失败不阻断发布
+                        logger.warning("[marketplace] asset cache store failed: {}", cache_exc)
+                    asset_resp = await backend.upload_asset(
+                        release_info,
                         filename=f["filename"],
                         content=data,
                         content_type=f.get("content_type") or (
@@ -2010,8 +2172,10 @@ async def _run_device_control_github_transfer(job_id: str) -> None:
                             else "application/octet-stream"
                         ),
                     )
+                    _schedule_control_mirror(asset_resp, data)
                     new_assets.append(_device_control_release_asset(
                         f, asset_resp, "sha256:" + hashlib.sha256(data).hexdigest(), f["size"],
+                        backend_id=backend.backend_id,
                     ))
                 upload_jobs.set_file_state(job_id, f["filename"], "done")
             except Exception as exc:  # noqa: BLE001
@@ -2051,6 +2215,23 @@ async def _run_device_control_github_transfer(job_id: str) -> None:
         upload_jobs.mark_failed(job_id, f"转传任务异常: {exc}")
 
 
+def _schedule_control_mirror(asset_resp: dict, data: bytes) -> None:
+    """control zone 上传成功后异步镜像到绑定的镜像源。
+
+    仅非 github 主源（返回体带 storage_key）才入队；github 主源无 storage_key，
+    天然跳过。无镜像绑定时 schedule_mirror 内部即 no-op——零行为变化。
+    """
+    storage_key = str(asset_resp.get("storage_key") or "").strip()
+    if not storage_key:
+        return
+    try:
+        from .storage_mirror import schedule_mirror
+
+        schedule_mirror("control", storage_key, data)
+    except Exception as exc:  # noqa: BLE001 - 镜像失败绝不影响发布主链路
+        logger.warning("[marketplace] control mirror schedule failed: {}", exc)
+
+
 def _find_release_asset(release_info: dict, filename: str) -> dict | None:
     """从 Release 信息里按文件名找现有 asset；用于重试时复用已传资产。"""
     for asset in (release_info.get("assets") or []):
@@ -2059,14 +2240,19 @@ def _find_release_asset(release_info: dict, filename: str) -> dict | None:
     return None
 
 
-def _device_control_release_asset(f: dict, asset_resp: dict, digest: str, size: int) -> dict:
-    """文件模式的 asset 形态：记 GitHub Release 资产直链 ``download_url``。"""
-    return {
+def _device_control_release_asset(f: dict, asset_resp: dict, digest: str, size: int, backend_id: str = "github") -> dict:
+    """文件模式的 asset 形态：github 记 Release 直链；非 github 记
+    storage 三字段 + 直链或平台中转地址。"""
+    asset = {
         "filename": f["filename"], "platform": f["platform"], "format": f["format"],
         "download_url": str(asset_resp.get("browser_download_url") or ""),
         "digest": digest,
         "size_bytes": int(asset_resp.get("size") or size),
     }
+    asset.update(_storage_asset_extra(backend_id, asset_resp))
+    if asset.get("storage_key"):
+        asset["download_url"] = _storage_download_url(backend_id, asset_resp)
+    return asset
 
 
 def _start_device_control_github_transfer(job_id: str) -> None:
@@ -2147,10 +2333,318 @@ async def server_release_upgrade(
     return result
 
 
+# ── 服务端版本（第 4 条发行线）────────────────────────────────────────────
+#
+# 与节点/移动端/设备控制同构：上传升级包 → 发布到 GitHub Release → manifest 落
+# store → publisher 渲染 server-releases/version.json 到市场仓 → 部署实例轮询比对。
+#
+# 包由 publish_github.sh 第 4 步在打 tag 时生成（自包含：主仓 + node_server +
+# user-frontend + VERSION），**VERSION 在打包时就写进去**。管理方像创建节点版本
+# 一样把这个包传上来；也可填外链（URL 模式）。
+#
+# 发行仓就是主仓 ai-lubricant 自己（包是主仓产物，不另建仓）。
+
+_SERVER_URL_MAX_BYTES = 2 * 1024 * 1024 * 1024
+
+
+@admin_router.post("/admin/server-versions/upload")
+@_github_write_guard("上传服务端版本")
+async def upload_server_version(
+    version: str = Form(...),
+    version_notes: str = Form(...),
+    status: str = Form("published"),
+    files: list[UploadFile] | None = File(None),
+    download_url: str = Form(""),
+    _: User = Depends(_require_admin),
+) -> dict:
+    """第①阶段：收升级包或外链地址、暂存，起后台第②阶段发布到主仓 Release。
+
+    两种模式二选一（与移动端/设备控制同口径）：
+    - 文件模式：传 ``ai-lubricant-<version>.tar.gz``（publish 脚本产出），第②阶段
+      上传到主仓 Release（tag ``server-v<version>``），manifest 记 ``download_url``。
+    - URL 模式：填外部下载地址，平台下载校验 sha256，manifest 记 ``download_url``。
+
+    立即返回 ``{job_id}``，前端轮询 ``/admin/server-versions/upload/{job_id}``。
+    """
+    version = version.strip()
+    status = status.strip() or "published"
+    download_url = download_url.strip()
+    if not version:
+        raise HTTPException(status_code=400, detail="version 必填")
+    if status not in ("draft", "published"):
+        raise HTTPException(status_code=400, detail="status 必须为 draft 或 published")
+
+    from .validator import _is_server_version, is_https_url
+    if not _is_server_version(version):
+        raise HTTPException(status_code=400, detail="version 必须是日期串（如 v260912 / 260912）或 semver")
+
+    from . import upload_jobs
+
+    has_files = bool(files)
+    has_url = bool(download_url)
+    if has_files and has_url:
+        raise HTTPException(status_code=400, detail="不能同时上传升级包与填写外部下载地址，请二选一")
+    if not has_files and not has_url:
+        raise HTTPException(status_code=400, detail="必须上传升级包，或填写外部下载地址")
+
+    max_bytes = _SERVER_URL_MAX_BYTES
+    files_meta: list[dict] = []
+    job_id = upload_jobs.create_job(version, [])
+
+    if has_url:
+        if not is_https_url(download_url):
+            upload_jobs.cleanup_job(job_id)
+            raise HTTPException(status_code=400, detail="下载地址必须是 HTTPS URL")
+        from .validator import _FORBIDDEN_QUERY_KEYS, _url_query
+        leaked = [k for k in _url_query(download_url) if any(n in k.lower() for n in _FORBIDDEN_QUERY_KEYS)]
+        if leaked:
+            upload_jobs.cleanup_job(job_id)
+            raise HTTPException(
+                status_code=400,
+                detail=f"下载地址不得携带可能含 token 的 query 字段: {sorted(set(leaked))}",
+            )
+        from urllib.parse import unquote
+        basename = (
+            unquote(download_url.rstrip("/").rsplit("/", 1)[-1].split("?", 1)[0])
+            if "/" in download_url else ""
+        ) or f"ai-lubricant-{version}.tar.gz"
+        files_meta.append({
+            "filename": basename, "role": "server-bundle", "platform": "linux",
+            "arch": "universal", "size": 0, "tmp_path": "",
+            "content_type": "application/gzip",
+            "source": "url", "download_url": download_url,
+        })
+    else:
+        tmpdir = upload_jobs.tmp_dir(job_id)
+        os.makedirs(tmpdir, exist_ok=True)
+        for upload in files:
+            filename = (upload.filename or "").strip()
+            if not filename.lower().endswith((".tar.gz", ".tgz")):
+                upload_jobs.cleanup_job(job_id)
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"无法识别文件「{filename or '(空)'}」；必须是 publish 脚本产出的 .tar.gz 升级包",
+                )
+            out_path = upload_jobs.tmp_path_for(job_id, filename)
+            size = 0
+            try:
+                with open(out_path, "wb") as fh:
+                    while True:
+                        chunk = await upload.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        if size > max_bytes:
+                            upload_jobs.cleanup_job(job_id)
+                            raise HTTPException(status_code=413, detail=f"文件过大（>2GB）：{filename}")
+                        fh.write(chunk)
+            except HTTPException:
+                raise
+            except OSError as exc:
+                upload_jobs.cleanup_job(job_id)
+                if exc.errno == 28:
+                    raise HTTPException(status_code=507, detail=f"磁盘空间不足：{filename}") from exc
+                raise HTTPException(status_code=500, detail=f"写入上传文件失败：{exc}") from exc
+            if size == 0:
+                upload_jobs.cleanup_job(job_id)
+                raise HTTPException(status_code=400, detail=f"上传文件为空：{filename}")
+            files_meta.append({
+                "filename": filename, "role": "server-bundle", "platform": "linux",
+                "arch": "universal", "size": size, "tmp_path": out_path,
+                "content_type": upload.content_type or "application/gzip",
+            })
+
+    job = upload_jobs.get_job(job_id)
+    upload_jobs.set_files(job_id, files_meta)
+    job["version_notes"] = version_notes
+    job["status_form"] = status
+
+    upload_jobs.mark_to_github(job_id)
+    _start_server_github_transfer(job_id)
+    return {"job_id": job_id}
+
+
+def _server_release_asset(
+    f: dict, asset_resp: dict | None, digest: str, size: int, backend_id: str = "github"
+) -> dict:
+    """升级包 asset 形态：github 只记 download_url + digest + size；非 github
+    另记 storage 三字段（URL 模式 asset_resp=None 无 storage_key，不走此逻辑）。"""
+    url = ""
+    if isinstance(asset_resp, dict):
+        url = str(asset_resp.get("browser_download_url") or "")
+    asset = {
+        "filename": f["filename"],
+        "download_url": url or str(f.get("download_url") or ""),
+        "digest": digest,
+        "size_bytes": int(size or 0),
+    }
+    if isinstance(asset_resp, dict):
+        asset.update(_storage_asset_extra(backend_id, asset_resp))
+        if asset.get("storage_key"):
+            asset["download_url"] = _storage_download_url(backend_id, asset_resp)
+    return asset
+
+
+async def _run_server_github_transfer(job_id: str) -> None:
+    """第②阶段后台任务：把升级包发布到主仓 Release，manifest 落 store。
+
+    文件模式：主仓 Release（tag ``server-v<version>``），asset 记 download_url。
+    URL 模式：只下载校验 sha256，asset 只记 download_url。
+    两种模式都只落 store，市场仓 version.json 由 publisher 异步推送。
+    """
+    from . import upload_jobs
+    import marketplace_store as store
+
+    job = upload_jobs.get_job(job_id)
+    if job is None:
+        return
+    version = job["version"]
+    tag = f"server-v{version}"
+    version_notes = job.get("version_notes") or ""
+    status = job.get("status_form") or "published"
+
+    try:
+        new_assets: list[dict] = []
+        item_id = f"server-suite-{version}"
+        prior_assets: list[dict] = []
+        prior_row = await store.get_item("server-versions", item_id)
+        if prior_row and isinstance(prior_row.get("manifest"), dict):
+            prior_assets = [a for a in (prior_row["manifest"].get("assets") or []) if isinstance(a, dict)]
+        prior_by_name = {a.get("filename"): a for a in prior_assets}
+
+        # 发行后端走 zone 注册表（P0 恒 github，行为不变）。
+        from . import storage as mp_storage
+
+        backend = mp_storage.release_backend("server")
+        release_repo = backend.settings
+        release_info: dict | None = None
+        if any(f.get("source") != "url" for f in job["files"]):
+            if not release_repo.enabled:
+                raise RuntimeError("服务端发行仓库未配置（SERVER_RELEASE_REPO_URL 与 token）")
+            release_info = await backend.ensure_release(
+                version, body=version_notes, prerelease=(status == "draft"),
+            )
+
+        for f in job["files"]:
+            if f["state"] == "done":
+                pa = prior_by_name.get(f.get("filename"))
+                if pa:
+                    new_assets.append(pa)
+                continue
+            f["state"] = "uploading"
+            upload_jobs.set_file_state(job_id, f["filename"], "uploading")
+            try:
+                if f.get("source") == "url":
+                    tmp_path = upload_jobs.tmp_path_for(job_id, f["filename"])
+                    f["tmp_path"] = tmp_path
+                    size, digest_hex = await _fetch_url_to_file(
+                        f["download_url"], tmp_path,
+                        proxy_config_id=mp_config.settings.proxy_id or None,
+                        max_bytes=_SERVER_URL_MAX_BYTES,
+                    )
+                    f["size"] = size
+                    new_assets.append(_server_release_asset(f, None, "sha256:" + digest_hex, size))
+                else:
+                    if not release_repo.enabled or release_info is None:
+                        raise RuntimeError("服务端发行仓库未配置（SERVER_RELEASE_REPO_URL / token）")
+                    with open(f["tmp_path"], "rb") as fh:
+                        data = fh.read()
+                    asset_resp = await backend.upload_asset(
+                        release_info,
+                        filename=f["filename"],
+                        content=data,
+                        content_type=f.get("content_type") or "application/gzip",
+                    )
+                    _schedule_control_mirror(asset_resp, data)
+                    new_assets.append(_server_release_asset(
+                        f, asset_resp, "sha256:" + hashlib.sha256(data).hexdigest(), f["size"],
+                        backend_id=backend.backend_id,
+                    ))
+                upload_jobs.set_file_state(job_id, f["filename"], "done")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[marketplace] server-versions asset {} failed: {}", f["filename"], exc)
+                upload_jobs.set_file_state(job_id, f["filename"], "failed", str(exc))
+                continue
+
+        failed = [f for f in upload_jobs.get_job(job_id)["files"] if f["state"] == "failed"]
+        if failed:
+            upload_jobs.mark_failed(job_id, f"{len(failed)} 个文件发布失败")
+            return
+
+        job["phase"] = "finalizing"
+        by_name = {a.get("filename"): a for a in prior_assets}
+        for asset in new_assets:
+            by_name[asset["filename"]] = asset
+        merged_assets = list(by_name.values())
+        # 顶层 download_url 取主包（.tar.gz）：升级卡片与宿主执行器直接用它，
+        # 不必从 assets 里挑——与另三条线的 version.json 顶层字段口径一致。
+        primary = next(
+            (a for a in merged_assets if str(a.get("filename") or "").lower().endswith((".tar.gz", ".tgz"))),
+            merged_assets[0] if merged_assets else {},
+        )
+        manifest = {
+            "schema": SERVER_VERSION_SCHEMA, "id": item_id,
+            "kind": "server_app_version",
+            "name": "server", "display_name": f"服务端 {version}", "version": version,
+            "version_notes": version_notes, "status": status,
+            "assets": merged_assets, "release_tag": tag,
+            "download_url": str(primary.get("download_url") or ""),
+            "digest": str(primary.get("digest") or ""),
+            "size_bytes": int(primary.get("size_bytes") or 0),
+            "category": "server-app", "tags": ["server"],
+        }
+        errors = validate_manifest("server-versions", manifest)
+        if errors:
+            upload_jobs.mark_failed(job_id, "manifest 校验失败: " + "; ".join(errors))
+            return
+        await store.upsert_item("server-versions", manifest)
+        upload_jobs.mark_done(job_id)
+        upload_jobs.cleanup_job(job_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        upload_jobs.mark_failed(job_id, f"转传任务异常: {exc}")
+
+
+def _start_server_github_transfer(job_id: str) -> None:
+    task = asyncio.create_task(_run_server_github_transfer(job_id))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+@admin_router.get("/admin/server-versions/upload/{job_id}")
+async def get_server_upload_job(job_id: str, _: User = Depends(_require_admin)) -> dict:
+    """轮询服务端版本上传进度。"""
+    from . import upload_jobs
+    job = upload_jobs.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="上传任务不存在或已过期")
+    return upload_jobs.public_state(job)
+
+
+@admin_router.post("/admin/server-versions/upload/{job_id}/retry")
+async def retry_server_upload_job(job_id: str, _: User = Depends(_require_admin)) -> dict:
+    """重试：把 failed 文件标回 pending，重启第②阶段。已 done 的不重传。"""
+    from . import upload_jobs
+    job = upload_jobs.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="上传任务不存在或已过期")
+    if not upload_jobs.reset_failed_for_retry(job_id):
+        raise HTTPException(status_code=400, detail="没有可重试的失败文件")
+    _start_server_github_transfer(job_id)
+    return {"job_id": job_id, "retried": True}
+
+
 @admin_router.post("/admin/items")
 async def upsert(
     body: dict = Body(...), _: User = Depends(_require_admin)
 ) -> dict:
+    """新建/更新一条市场条目（module + manifest）。
+
+    落 PG 编辑真相源：保存即生效（本进程消费端立即可见），GitHub 镜像由后台
+    publisher 异步推送，请求零出网、毫秒级返回。manifest 先过 schema 校验，
+    字段级错误一次全返回。
+    """
     module = str(body.get("module") or "")
     manifest = body.get("manifest") if isinstance(body.get("manifest"), dict) else body
     if not _valid_module(module):
@@ -2179,6 +2673,12 @@ async def upsert(
 
 @admin_router.post("/admin/import")
 async def import_data(body: dict = Body(...), _: User = Depends(_require_admin)) -> dict:
+    """批量导入条目（merge 或 replace 两种模式）。
+
+    merge：逐条 upsert，不动现有条目；replace：未在导入包里的现有条目物理删除。
+    每条先过 schema 校验，任一无效不写入并记字段级错误，其余照常写入。
+    落 PG 即生效，GitHub 镜像由 publisher 异步推送。
+    """
     mode = str(body.get("mode") or "merge")
     if mode not in ("merge", "replace"):
         raise HTTPException(status_code=400, detail="mode 必须是 merge 或 replace")
@@ -2238,6 +2738,10 @@ async def import_data(body: dict = Body(...), _: User = Depends(_require_admin))
 
 @admin_router.post("/admin/rebuild-index")
 async def rebuild_index(body: dict = Body(default={}), _: User = Depends(_require_admin)) -> dict:
+    """以 manifest 为准重算指定模块的全部索引行（summary 投影修复用）。
+
+    index/marker/发行投影由 publisher 异步镜像到仓库。
+    """
     module = str(body.get("module") or "")
     if not _valid_module(module):
         raise HTTPException(status_code=400, detail=f"unknown module: {module}")
@@ -2253,6 +2757,12 @@ async def rebuild_index(body: dict = Body(default={}), _: User = Depends(_requir
 async def delete_item(
     module: str, item: str, hard: bool = False, _: User = Depends(_require_admin)
 ) -> dict:
+    """删除一条市场条目：``hard=true`` 物理删除，``hard=false`` 软隐藏（可恢复）。
+
+    硬删前 manifest 进 publisher job payload，据它清理入仓二进制与 release manifest
+    （Gitee 免费仓 1GB，残留会顶满配额）；仓库镜像由 publisher 异步完成，本地
+    消费侧事务提交后立即可见新状态。
+    """
     if not _valid_module(module):
         raise HTTPException(status_code=400, detail=f"unknown module: {module}")
     safe = safe_item_id(item)
@@ -2537,6 +3047,10 @@ async def list_leaderboard_items(
     offset: int = 0,
     _: User = Depends(_require_admin),
 ) -> dict:
+    """榜单候选池列表：按板/状态/来源/目标模块/可安装性等条件过滤，附计数汇总。
+
+    同步与 agent 补全都只写草稿字段，没有任何自动发布路径——发布要人手动确认。
+    """
     import marketplace_leaderboard_store as store
 
     items = await store.list_items(

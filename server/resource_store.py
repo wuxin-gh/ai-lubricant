@@ -106,6 +106,9 @@ def reference_dict(row: dict, *, resource: dict | None = None) -> dict:
         "version": row.get("version") or "",
         "enabled": bool(row.get("enabled", True)),
         "created_by": str(row["created_by"]) if row.get("created_by") else None,
+        # 归属（2026-11）：user_id 为空 = 团队共享；有值 = 仅该用户可见。
+        "user_id": str(row["user_id"]) if row.get("user_id") else None,
+        "is_shared": row.get("user_id") is None,
         "created_at": row.get("created_at"),
         "updated_at": row.get("updated_at"),
     }
@@ -320,8 +323,17 @@ async def create_reference(
     version: str = "",
     enabled: bool = True,
     created_by: str | None = None,
+    user_id: str | None = None,
 ) -> dict:
-    """团队引用一行资源（带参数）。同 (team, resource) 已存在 → ValueError。"""
+    """引用一行资源（带参数）。
+
+    归属（2026-11 权限收敛）：``user_id`` 非空 = 个人引用（仅本人可见）；
+    为空 = 团队共享（全员可见）。安装默认落安装者名下，需要共享时再走
+    :func:`publish_reference` 把 user_id 置空。
+
+    判重按归属分区：共享行同 (team, resource) 唯一；个人行同
+    (team, resource, user) 唯一——两个人可以各自引用同一资源。
+    """
     team_uuid = _uuid(team_id)
     if team_uuid is None:
         raise ValueError("invalid_team_id")
@@ -329,31 +341,55 @@ async def create_reference(
         rid = int(resource_id)
     except (TypeError, ValueError):
         raise ValueError("invalid_resource_id") from None
+    owner_uuid = _uuid(user_id)
     pool = _pool()
     async with pool.acquire() as conn:
         # FK 之外先查存在性：报「资源不存在」比裸 IntegrityError 可读。
         if not await conn.fetchval("SELECT 1 FROM resources WHERE id=$1", rid):
             raise ValueError("resource_not_found")
         try:
-            row = await conn.fetchrow(
-                """
-                INSERT INTO resource_references (
-                    team_id, resource_id, params, display_name, description,
-                    version, enabled, created_by
-                ) VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8)
-                ON CONFLICT (team_id, resource_id) DO UPDATE SET
-                    params = EXCLUDED.params,
-                    display_name = EXCLUDED.display_name,
-                    description = EXCLUDED.description,
-                    version = EXCLUDED.version,
-                    updated_at = now()
-                RETURNING *
-                """,
-                team_uuid, rid,
-                json.dumps(params or {}, ensure_ascii=False),
-                display_name or "", description or "", version or "", enabled,
-                _uuid(created_by),
-            )
+            if owner_uuid is None:
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO resource_references (
+                        team_id, resource_id, params, display_name, description,
+                        version, enabled, created_by, user_id
+                    ) VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8, NULL)
+                    ON CONFLICT (team_id, resource_id) WHERE user_id IS NULL
+                    DO UPDATE SET
+                        params = EXCLUDED.params,
+                        display_name = EXCLUDED.display_name,
+                        description = EXCLUDED.description,
+                        version = EXCLUDED.version,
+                        updated_at = now()
+                    RETURNING *
+                    """,
+                    team_uuid, rid,
+                    json.dumps(params or {}, ensure_ascii=False),
+                    display_name or "", description or "", version or "", enabled,
+                    _uuid(created_by),
+                )
+            else:
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO resource_references (
+                        team_id, resource_id, params, display_name, description,
+                        version, enabled, created_by, user_id
+                    ) VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8, $9)
+                    ON CONFLICT (team_id, resource_id, user_id) WHERE user_id IS NOT NULL
+                    DO UPDATE SET
+                        params = EXCLUDED.params,
+                        display_name = EXCLUDED.display_name,
+                        description = EXCLUDED.description,
+                        version = EXCLUDED.version,
+                        updated_at = now()
+                    RETURNING *
+                    """,
+                    team_uuid, rid,
+                    json.dumps(params or {}, ensure_ascii=False),
+                    display_name or "", description or "", version or "", enabled,
+                    _uuid(created_by), owner_uuid,
+                )
         except Exception as exc:
             if "resource_references_resource_id_fkey" in str(exc):
                 raise ValueError("resource_not_found") from exc
@@ -498,100 +534,44 @@ async def delete_reference(team_id: str, reference_id: str) -> bool:
         return False
     pool = _pool()
     async with pool.acquire() as conn:
-        # 有分组授权（resource_grants）仍挂着的引用不删——授权先撤，引用才能删。
-        if await conn.fetchval(
-            "SELECT 1 FROM resource_grants WHERE reference_id = $1::uuid LIMIT 1", ref_uuid
-        ):
-            raise ValueError("reference_has_grants")
+        # 分组授权（resource_grants）已于 2026-11 退役，删除不再受「先撤授权」约束；
+        # 权限判定在路由层（本人 / 发布者 / 平台管理员）。
         deleted = await conn.execute(
             "DELETE FROM resource_references WHERE id=$1 AND team_id=$2", ref_uuid, team_uuid
         )
     return deleted.endswith(" 1")
 
 
-# ── resource_grants：分组授权 ──────────────────────────────────────────────
+# ── resource_grants（分组授权）：已于 2026-11 权限收敛批次退役 ──────────────
+#
+# 资源归属改由 resource_references.user_id 表达（NULL=团队共享 / 有值=个人），
+# 分组不再参与资源可见性。set_group_grants / list_group_references 已删除；
+# 旧表 resource_grants 由 database.py 的迁移清理。
 
 
-async def set_group_grants(
-    *,
-    team_id: str,
-    group_id: str,
-    reference_ids: list[str],
-    created_by: str | None = None,
-    resource_type: str | None = None,
+async def visible_references(
+    user_id: str, team_id: str, *, resource_type: str | None = None, is_admin: bool = False
 ) -> list[dict]:
-    """按类型整组替换分组的引用授权（事务内）。
+    """用户可见的引用（2026-11 权限收敛：分组授权退役，改按归属判定）。
 
-    ``resource_type`` 非空时只替换该资源类型，避免 Skills tab 保存时清掉插件/MCP
-    授权；为空时保留全量替换语义供明确的管理调用使用。reference_ids 必须都
-    属于本团队；不属于的直接 ValueError（不静默丢）。"""
+    - ``user_id`` 为空 = 团队共享（全员可见）
+    - ``user_id`` = 我   = 我自己的引用
+    - 平台管理员看全部（含别人的个人引用）
+
+    ``is_admin`` 由调用方传入——本 store 不查用户表，保持纯资源语义。
+    """
+    if is_admin:
+        return await list_references(team_id, resource_type=resource_type)
     team_uuid = _uuid(team_id)
-    group_uuid = _uuid(group_id)
-    if team_uuid is None or group_uuid is None:
-        raise ValueError("invalid_team_or_group")
-    wanted = [rid for rid in (_uuid(r) for r in reference_ids) if rid is not None]
-    pool = _pool()
-    async with pool.acquire() as conn:
-        if wanted:
-            rows = await conn.fetch(
-                """
-                SELECT r.id, res.resource_type
-                FROM resource_references r
-                JOIN resources res ON res.id = r.resource_id
-                WHERE r.id = ANY($1::uuid[]) AND r.team_id=$2
-                """,
-                wanted, team_uuid,
-            )
-            if {r["id"] for r in rows} != set(wanted):
-                raise ValueError("reference_not_in_team")
-            if resource_type:
-                # skill 通道混排：单 skill + 存量 skills 集合 + plugin 容器（带
-                # entries 的插件按子技能展开进技能维度）。plugin 单独传时只认
-                # plugin（容器与纯 zip 插件同一池行）。
-                allowed_types = {"skill", "skills", "plugin"} if resource_type == "skill" else {resource_type}
-                if any(r["resource_type"] not in allowed_types for r in rows):
-                    raise ValueError("reference_type_mismatch")
-        async with conn.transaction():
-            if resource_type:
-                # skill 主类型连带 skills 集合与 plugin 容器（同属技能维度，一并替换避免残留）。
-                type_scope = ["skill", "skills", "plugin"] if resource_type == "skill" else [resource_type]
-                await conn.execute(
-                    """DELETE FROM resource_grants g
-                        WHERE g.team_id=$1 AND g.group_id=$2
-                        AND EXISTS (
-                            SELECT 1 FROM resource_references r JOIN resources res ON res.id = r.resource_id
-                            WHERE r.id = g.reference_id AND res.resource_type = ANY($3::text[])
-                        )""",
-                    team_uuid, group_uuid, type_scope,
-                )
-            else:
-                await conn.execute(
-                    "DELETE FROM resource_grants WHERE team_id=$1 AND group_id=$2",
-                    team_uuid, group_uuid,
-                )
-            for rid in wanted:
-                await conn.execute(
-                    "INSERT INTO resource_grants (team_id, group_id, reference_id, created_by)"
-                    " VALUES ($1, $2, $3, $4) ON CONFLICT (group_id, reference_id) DO NOTHING",
-                    team_uuid, group_uuid, rid, _uuid(created_by),
-                )
-    return await list_group_references(team_id, group_id)
-
-
-async def list_group_references(
-    team_id: str, group_id: str, resource_type: str | None = None
-) -> list[dict]:
-    """列某分组被授权的引用（含 resource 本体投影）。"""
-    team_uuid = _uuid(team_id)
-    group_uuid = _uuid(group_id)
-    if team_uuid is None or group_uuid is None:
+    user_uuid = _uuid(user_id)
+    if team_uuid is None or user_uuid is None:
         return []
-    pool = _pool()
-    where = ["g.team_id = $1", "g.group_id = $2", "r.enabled = true"]
-    args: list[Any] = [team_uuid, group_uuid]
+    where = ["r.team_id = $1", "r.enabled = true", "(r.user_id IS NULL OR r.user_id = $2)"]
+    args: list[Any] = [team_uuid, user_uuid]
     if resource_type:
         args.append(resource_type)
         where.append(f"res.resource_type = ${len(args)}")
+    pool = _pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             f"""
@@ -600,8 +580,7 @@ async def list_group_references(
                    res.name AS res_name, res.display_name AS res_display_name,
                    res.description AS res_description, res.version AS res_version,
                    res.status AS res_status, res.probe_data
-            FROM resource_grants g
-            JOIN resource_references r ON r.id = g.reference_id
+            FROM resource_references r
             JOIN resources res ON res.id = r.resource_id
             WHERE {' AND '.join(where)}
             ORDER BY r.created_at DESC
@@ -611,44 +590,90 @@ async def list_group_references(
     return [_row_with_resource(dict(row)) for row in rows]
 
 
-async def visible_references(
-    user_id: str, team_id: str, *, resource_type: str | None = None, is_admin: bool = False
-) -> list[dict]:
-    """用户可见的引用：团队管理员看全团队；普通成员看被授权分组的并集。
+async def publish_reference(
+    team_id: str, reference_id: str, user_id: str
+) -> dict:
+    """把自己的个人引用发布到团队（user_id → NULL，全员可见）。
 
-    ``is_admin`` 由调用方（已解析团队角色）传入——本 store 不查团队成员表，
-    保持与 db 无关的纯资源语义。
+    同一资源只能有一份共享引用：已存在共享行 → ``ValueError("already_shared")``。
     """
-    if is_admin:
-        return await list_references(team_id, resource_type=resource_type)
     team_uuid = _uuid(team_id)
-    user_uuid = _uuid(user_id)
-    if team_uuid is None or user_uuid is None:
-        return []
-    where = ["g.team_id = $1", "gm.user_id = $2", "r.enabled = true"]
-    args: list[Any] = [team_uuid, user_uuid]
-    if resource_type:
-        args.append(resource_type)
-        where.append(f"res.resource_type = ${len(args)}")
+    ref_uuid = _uuid(reference_id)
+    owner_uuid = _uuid(user_id)
+    if team_uuid is None or ref_uuid is None or owner_uuid is None:
+        raise ValueError("reference_not_found")
     pool = _pool()
     async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            f"""
-            SELECT DISTINCT ON (r.id)
-                   r.*, res.id AS resource_pk, res.resource_type, res.resource_data,
-                   res.association, res.editors, res.source_type, res.source_data,
-                   res.name AS res_name, res.display_name AS res_display_name,
-                   res.description AS res_description, res.version AS res_version,
-                   res.status AS res_status, res.probe_data
-            FROM resource_grants g
-            JOIN resource_references r ON r.id = g.reference_id
-            JOIN resources res ON res.id = r.resource_id
-            JOIN mc_team_group_members gm ON gm.group_id = g.group_id
-            WHERE {' AND '.join(where)}
-            """,
-            *args,
-        )
-    return [_row_with_resource(dict(row)) for row in rows]
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT id, resource_id, user_id FROM resource_references"
+                " WHERE id=$1 AND team_id=$2 FOR UPDATE",
+                ref_uuid, team_uuid,
+            )
+            if row is None or row["user_id"] is None or str(row["user_id"]) != str(owner_uuid):
+                raise ValueError("reference_not_found")
+            shared = await conn.fetchval(
+                "SELECT 1 FROM resource_references WHERE team_id=$1 AND resource_id=$2"
+                " AND user_id IS NULL LIMIT 1",
+                team_uuid, row["resource_id"],
+            )
+            if shared:
+                raise ValueError("already_shared")
+            updated = await conn.fetchrow(
+                "UPDATE resource_references SET user_id=NULL, updated_at=now()"
+                " WHERE id=$1 RETURNING *",
+                ref_uuid,
+            )
+    return reference_dict(dict(updated))
+
+
+async def unpublish_reference(
+    team_id: str, reference_id: str, actor_id: str, *, is_admin: bool = False
+) -> dict:
+    """撤销团队共享：退回发布者名下（``user_id = created_by``）。
+
+    - 只有发布者本人或平台管理员可撤；
+    - 发布者账号已删除（created_by 指向不存在的用户）时直接删行，不留孤儿；
+    - 撤销后引用回到发布者的「我的资源」，其他人不可见。
+    """
+    team_uuid = _uuid(team_id)
+    ref_uuid = _uuid(reference_id)
+    actor_uuid = _uuid(actor_id)
+    if team_uuid is None or ref_uuid is None:
+        raise ValueError("reference_not_found")
+    pool = _pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT id, user_id, created_by FROM resource_references"
+                " WHERE id=$1 AND team_id=$2 FOR UPDATE",
+                ref_uuid, team_uuid,
+            )
+            if row is None or row["user_id"] is not None:
+                raise ValueError("reference_not_found")
+            creator = row["created_by"]
+            if not is_admin and (creator is None or str(creator) != str(actor_uuid)):
+                raise ValueError("not_publisher")
+            if creator is None:
+                await conn.execute("DELETE FROM resource_references WHERE id=$1", ref_uuid)
+                return {"id": str(ref_uuid), "deleted": True}
+            # 发布者自己的个人行可能已存在（他先共享又新装了一次同资源）：
+            # 退回时若撞上 uq_rr_team_user，说明个人行已在，直接删共享行。
+            exists = await conn.fetchval(
+                "SELECT 1 FROM resource_references WHERE team_id=$1 AND resource_id=("
+                " SELECT resource_id FROM resource_references WHERE id=$2)"
+                " AND user_id=$3 LIMIT 1",
+                team_uuid, ref_uuid, creator,
+            )
+            if exists:
+                await conn.execute("DELETE FROM resource_references WHERE id=$1", ref_uuid)
+                return {"id": str(ref_uuid), "deleted": True}
+            updated = await conn.fetchrow(
+                "UPDATE resource_references SET user_id=$2, updated_at=now()"
+                " WHERE id=$1 RETURNING *",
+                ref_uuid, creator,
+            )
+    return reference_dict(dict(updated))
 
 
 def _row_with_resource(data: dict) -> dict:

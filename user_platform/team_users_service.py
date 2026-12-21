@@ -21,8 +21,6 @@ from typing import Any
 from .crypto import hash_password, verify_password
 from .models import (
     Team,
-    TeamGroup,
-    TeamGroupMember,
     TeamMember,
     User,
 )
@@ -190,7 +188,9 @@ class TeamUsersService:
         user_ids = [m.user_id for m in members]
         users_by_id: dict[str, User] = {}
         if user_ids:
-            rows = await User.filter(id__in=user_ids, is_deleted=False)
+            # 用户列表只下发启用（status=active）的成员：注册后未审核启用的账号
+            # status=inactive，不在这里出现；成员管理页（/users/all）不受此限。
+            rows = await User.filter(id__in=user_ids, is_deleted=False, status="active")
             users_by_id = {str(r.id): r for r in rows}
 
         team = await Team.get_or_none(id=uuid.UUID(team_id))
@@ -223,11 +223,10 @@ class TeamUsersService:
         """Create users with generated passwords and enroll them into the team.
 
         Existing (non-deleted) users are reused rather than recreated; a fresh
-        password is only generated for newly created rows. Members are added to
-        the team (idempotently) and, when ``group_id`` is given, to that group.
+        password is only generated for newly created rows. ``group_id`` 已废弃
+        （分组概念 2026-11 删除），参数保留仅为兼容旧调用点。
         """
         team_uuid = uuid.UUID(team_id)
-        group_uuid = _maybe_uuid(group_id)
 
         created_or_reused: list[User] = []
         passwords: list[dict] = []
@@ -255,11 +254,6 @@ class TeamUsersService:
                 user_id=user.id,
                 defaults={"role": "user"},
             )
-            if group_uuid is not None:
-                await TeamGroupMember.get_or_create(
-                    group_id=group_uuid,
-                    user_id=user.id,
-                )
             created_or_reused.append(user)
 
         team = await Team.get_or_none(id=team_uuid)
@@ -310,6 +304,53 @@ class TeamUsersService:
                 }
             )
         return {"member_limit": member_limit, "users": users}
+
+    async def list_pending_users(self) -> dict:
+        """待审核注册池：status != active 的未删除平台用户（注册即禁用）。
+
+        自注册用户不带任何 TeamMember 归属，因此天然不出现在团队用户列表里；
+        只有管理员审核启用（:meth:`approve_user`）后才挂入团队。返回平台级
+        待审核池，仅平台 admin 可见（路由层 require_team_admin 收口）。
+        """
+        rows = (
+            await User.filter(is_deleted=False)
+            .exclude(status="active")
+            .order_by("created_at")
+        )
+        return {
+            "users": [
+                {
+                    "created_at": _unix(u.created_at),
+                    "last_active_at": None,
+                    "user": _domain_user(u),
+                }
+                for u in rows
+            ]
+        }
+
+    async def approve_user(self, team_id: str, user_id: str) -> dict:
+        """审核通过一个注册用户：status → active 并挂入管理员所在团队。
+
+        仅对「注册后禁用」态生效：目标已启用返回 ``already_active``，不存在或
+        已删除返回 ``user_not_found``。启用后用户即进入正常用户列表。
+        """
+        uid = _maybe_uuid(user_id)
+        user = await User.get_or_none(id=uid) if uid is not None else None
+        if user is None or user.is_deleted:
+            raise ValueError("user_not_found")
+        if user.status == "active":
+            raise ValueError("already_active")
+        user.status = "active"
+        await user.save(update_fields=["status", "updated_at"])
+        team_uuid = uuid.UUID(team_id)
+        await TeamMember.get_or_create(
+            team_id=team_uuid,
+            user_id=user.id,
+            defaults={"role": "user"},
+        )
+        team = await Team.get_or_none(id=team_uuid)
+        team_view = {"id": str(team.id), "name": team.name} if team else None
+        return {"team": team_view, "user": _domain_user(user)}
 
     async def set_admin(self, team_id: str, user_id: str, is_admin: bool) -> dict:
         """Flip a user's platform role between ``admin`` and ``user``.
@@ -402,7 +443,33 @@ class TeamUsersService:
         # is_blocked gates auth; a stale payload must not survive the change.
         if is_blocked is not None:
             await session_store.delete_user_sessions(USER_SESSION_COOKIE, str(user.id))
+            # 密钥级联：封禁即停用其名下全部根 Key（task/editor 派生 Key 沿
+            # parent.disabled 推导，无需逐条清理）。解禁不自动复活旧 Key——
+            # 需要重新签发，避免「禁用期间被人用过的旧凭证」复活。
+            if is_blocked:
+                await self._disable_user_api_keys(str(user.id))
         return {"user": _domain_user(user)}
+
+    @staticmethod
+    async def _disable_user_api_keys(user_id: str, project_id: str | None = None) -> int:
+        """停用用户名下的根 API Key 并刷新鉴权缓存（best-effort）。
+
+        封禁用户 / 移除项目成员时调用；DB 未就绪或缓存刷新失败都吞掉，
+        不阻断业务动作（与 audit 同一条纪律）。
+        """
+        try:
+            from db import PostgresClient
+
+            if not PostgresClient.pool:
+                return 0
+            count = await PostgresClient.disable_api_keys_for_user(user_id, project_id)
+            import config
+
+            await config.Config.refresh_api_keys_cache()
+            return count
+        except Exception:  # noqa: BLE001 - 级联失败不得阻断封禁动作
+            logger.exception("disable api keys for user {} failed", user_id)
+            return 0
 
     async def delete_user(self, user_id: str) -> dict:
         """Soft-delete a platform user (team relationships are left intact).
@@ -418,6 +485,8 @@ class TeamUsersService:
             # payload's is_deleted snapshot is only refreshed on re-login,
             # which a deleted user cannot perform.
             await session_store.delete_user_sessions(USER_SESSION_COOKIE, str(uid))
+            # 删除用户同样停用其密钥（账号已不可登录，但 Key 仍能直接打网关）。
+            await self._disable_user_api_keys(str(uid))
         return {}
 
     async def change_password(
@@ -439,8 +508,8 @@ class TeamUsersService:
     async def reset_password(self, user_id: str) -> dict:
         """Admin reset: assign a new generated password to the target user.
 
-        不回传明文密码（避免响应/日志/审计留存 secret）；管理员如需告知用户，走
-        一次性下发通道或让用户自行用「忘记密码」。仅返回被重置的用户标识。
+        明文密码只随响应返回一次（管理员当面/线下告知用户）。审计落库时
+        :func:`_mask_secrets` 会把 ``password`` 值掩成 ``***``，不会留存明文。
         """
         uid = _maybe_uuid(user_id)
         user = await User.get_or_none(id=uid) if uid is not None else None
@@ -451,170 +520,7 @@ class TeamUsersService:
         await user.save(update_fields=["password", "updated_at"])
         # 强制下线旧会话，新密码生效后用户需重新登录。
         await session_store.delete_user_sessions(USER_SESSION_COOKIE, str(user.id))
-        return {"user_id": str(user.id), "email": user.email, "reset": True}
-
-    # ── groups ────────────────────────────────────────────────────────────────
-
-    async def _group_users(self, group_id: uuid.UUID) -> list[dict]:
-        links = await TeamGroupMember.filter(group_id=group_id)
-        user_ids = [link.user_id for link in links]
-        if not user_ids:
-            return []
-        rows = await User.filter(id__in=user_ids, is_deleted=False).order_by("created_at")
-        return [_domain_user(r) for r in rows]
-
-    async def _domain_group(self, group: TeamGroup) -> dict:
-        return {
-            "id": str(group.id),
-            "name": group.name,
-            "created_at": _unix(group.created_at),
-            "updated_at": _unix(group.updated_at),
-            "users": await self._group_users(group.id),
-        }
-
-    async def list_groups(self, team_id: str) -> dict:
-        groups = await TeamGroup.filter(
-            team_id=uuid.UUID(team_id), is_deleted=False
-        ).order_by("created_at")
-        return {"groups": [await self._domain_group(g) for g in groups]}
-
-    async def create_group(self, team_id: str, name: str) -> dict:
-        name = (name or "").strip()
-        if not name:
-            raise ValueError("name_required")
-        group = await TeamGroup.create(
-            id=uuid.uuid4(),
-            team_id=uuid.UUID(team_id),
-            name=name,
-        )
-        return await self._domain_group(group)
-
-    async def add_group_member(self, group_id: str, user_id: str) -> None:
-        """把单个用户加进分组（幂等）。
-
-        建分组时把创建者加进来用：``list_my_nodes`` 按 TeamGroupMember 判定节点
-        可见性，不加成员则创建者看不到自己刚建的节点。
-        """
-        gid = _maybe_uuid(group_id)
-        uid = _maybe_uuid(user_id)
-        if gid is None or uid is None:
-            return
-        await TeamGroupMember.get_or_create(group_id=gid, user_id=uid)
-
-    async def _owned_group(self, team_id: str, group_id: str) -> TeamGroup | None:
-        gid = _maybe_uuid(group_id)
-        if gid is None:
-            return None
-        group = await TeamGroup.get_or_none(
-            id=gid, team_id=uuid.UUID(team_id), is_deleted=False
-        )
-        return group
-
-    async def rename_group(self, team_id: str, group_id: str, name: str) -> dict:
-        name = (name or "").strip()
-        if not name:
-            raise ValueError("name_required")
-        group = await self._owned_group(team_id, group_id)
-        if group is None:
-            raise ValueError("group_not_found")
-        group.name = name
-        await group.save(update_fields=["name", "updated_at"])
-        return await self._domain_group(group)
-
-    async def delete_group(self, team_id: str, group_id: str) -> dict:
-        group = await self._owned_group(team_id, group_id)
-        if group is not None:
-            group.is_deleted = True
-            await group.save(update_fields=["is_deleted", "updated_at"])
-            # 分组是软删（is_deleted），而 api_key_groups 在另一个库连接里、没有真
-            # 外键可级联，所以授权行必须显式清掉。否则 resolve_system_api_key_for_user
-            # 只按 group_id 匹配、不回查分组是否已删，已删分组的成员仍能拿到 Key。
-            from db import PostgresClient
-
-            await PostgresClient.delete_api_key_group_bindings(str(group.id))
-        return {}
-
-    async def set_group_users(self, team_id: str, group_id: str, user_ids: list[str]) -> dict:
-        """Overwrite the group's membership with ``user_ids`` (delete + rebuild)."""
-        group = await self._owned_group(team_id, group_id)
-        if group is None:
-            raise ValueError("group_not_found")
-        await TeamGroupMember.filter(group_id=group.id).delete()
-        seen: set[str] = set()
-        for raw in user_ids or []:
-            uid = _maybe_uuid(raw)
-            if uid is None or str(uid) in seen:
-                continue
-            seen.add(str(uid))
-            await TeamGroupMember.get_or_create(group_id=group.id, user_id=uid)
-        users = await self._group_users(group.id)
-        return {"users": users}
-
-    # ── team skills / group bindings ─────────────────────────────────────────
-
-    async def list_team_skills(self, team_id: str) -> list[dict]:
-        rows = await TeamSkill.filter(team_id=uuid.UUID(team_id)).order_by("name")
-        groups = await TeamGroup.filter(
-            team_id=uuid.UUID(team_id), is_deleted=False
-        )
-        groups_by_id = {str(group.id): {"id": str(group.id), "name": group.name} for group in groups}
-        return [
-            {
-                "id": str(skill.id),
-                "name": skill.name,
-                "description": skill.description or "",
-                "tags": list(skill.tags or []),
-                "content": skill.content or "",
-                "source_type": skill.source_type,
-                "source_label": skill.source_label or "",
-                "skill_md_path": skill.skill_md_path,
-                "groups": [
-                    groups_by_id[group_id]
-                    for group_id in [str(value) for value in (skill.group_ids or [])]
-                    if group_id in groups_by_id
-                ],
-                "created_at": _unix(skill.created_at),
-                "updated_at": _unix(skill.updated_at),
-            }
-            for skill in rows
-        ]
-
-    async def list_group_skills(self, team_id: str, group_id: str) -> list[dict]:
-        group = await self._owned_group(team_id, group_id)
-        if group is None:
-            raise ValueError("group_not_found")
-        rows = await TeamSkill.filter(team_id=uuid.UUID(team_id)).order_by("name")
-        gid = str(group.id)
-        return [
-            {
-                "id": str(skill.id),
-                "name": skill.name,
-                "description": skill.description or "",
-                "tags": list(skill.tags or []),
-                "source_type": skill.source_type,
-                "source_label": skill.source_label or "",
-                "skill_md_path": skill.skill_md_path,
-                "bound": gid in [str(value) for value in (skill.group_ids or [])],
-            }
-            for skill in rows
-        ]
-
-    async def set_group_skills(self, team_id: str, group_id: str, skill_ids: list[str]) -> dict:
-        group = await self._owned_group(team_id, group_id)
-        if group is None:
-            raise ValueError("group_not_found")
-        selected = {str(value) for value in (skill_ids or [])}
-        rows = await TeamSkill.filter(team_id=uuid.UUID(team_id))
-        for skill in rows:
-            groups = [str(value) for value in (skill.group_ids or [])]
-            if str(skill.id) in selected:
-                if str(group.id) not in groups:
-                    groups.append(str(group.id))
-            else:
-                groups = [value for value in groups if value != str(group.id)]
-            skill.group_ids = groups
-            await skill.save(update_fields=["group_ids", "updated_at"])
-        return {"ok": True}
+        return {"user_id": str(user.id), "email": user.email, "password": plain, "reset": True}
 
     # ── audits ────────────────────────────────────────────────────────────────
 

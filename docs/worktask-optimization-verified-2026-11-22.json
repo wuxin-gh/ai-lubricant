@@ -1,0 +1,75 @@
+{
+ "failure_reason 列": {
+  "verdict": "确认",
+  "our": "快照键 failure_class（45 行存量），分类器三桶子串",
+  "multica": "31 枚举写独立列 + Classify 兜底（multica 也用子串，差别在产物是一等列）",
+  "fix": "mc_tasks 加 failure_reason 列，5 处写点机械改 + node_server 子模块要走发版 + 快照键双写过渡"
+ },
+ "blocked 分流": {
+  "verdict": "部分确认",
+  "our": "仅运行期失败一律 blocked（派发面已是 pending+waitable）；两个隐藏冲突：必达通知/系统评论会消失、队长 SOP 引用 blocked（但 member_failed 信号独立不受影响）",
+  "multica": "in_progress 弹 todo，且 retryPending/HasActiveTaskForIssue 双闸——重试在途保持 in_progress",
+  "fix": "_block_work_task_on_runtime_failure 读 failure_class+预算分流；通知挂到 _wait_for_node_back 挂起分支；_exhaust_auto_retry 补 blocked"
+ },
+ "重试原子性": {
+  "verdict": "确认（带语义冲突警告）",
+  "our": "dispatch_existing 裸查去重（无锁）；start_agent_brief 有双锁",
+  "multica": "同事务 retry + 452 号迁移的 thread 三元组唯一索引（v2 已被 453 删）",
+  "fix": "最小修=dispatch_existing 套 advisory lock；索引版必须先解决 stale 窗口语义冲突（窗口过期行卡索引）——只索引 processing 段"
+ },
+ "心跳门控": {
+  "verdict": "确认（修正原报告）",
+  "our": "node_wait_until 到点盲试（60s 一次全量派发+30s ack 打死节点）；服务端现成 node_live_info().online 可用",
+  "multica": "SQL 层心跳门（150s）；修正：multica 也是 claim 轮询驱动，省的是无效派发不是轮询",
+  "fix": "worker 到期先查 online，offline 续盖 60s 戳；查询失败放行（防控制面抖动变成永久挂起）"
+ },
+ "deferred 列化": {
+  "verdict": "确认",
+  "our": "三个快照时间戳键（dispatch_retry_at/node_wait_until/session_retry_at）不进 DTO；前端等待期显示「运行中/等待输入」误导",
+  "multica": "wait_reason 列 + deferred 状态 + fire_at + 部分索引 + 事件广播 + 移动端 retrying 文案",
+  "fix": "最小方案=只加 fire_at/wait_reason 两列（不动 status 枚举，37 处查询免改）+ DTO 两键 + 前端 task-status.ts 插等待臂"
+ },
+ "授权真相源": {
+  "verdict": "确认（触发面收窄）",
+  "our": "_sync_task_mcp_service_grants 全量替换语义（set_principal_grants = DELETE+重插）；主前端路径已不发 mcp_config；残余 webhook 评审+编辑器两链",
+  "multica": "逐行 add/remove/toggle，无任何全量替换入口",
+  "fix": "改增量语义（ON CONFLICT DO NOTHING，仓内 tool_kind 恒挂行已有范本）"
+ },
+ "事件流": {
+  "verdict": "确认（通道现成）",
+  "our": "前端纯轮询（15s/10s/2s）+ 会话 SSE 只盖内容事件；WS hub 有 \"task\" 频道鉴权但前端 0 订阅",
+  "multica": "11 类 task: 事件 + retry_pending 标志",
+  "fix": "_record_status_transition 后补 realtime.publish(\"worktask\", ...)（hub 通用 publish 现成，authorize 加分支）+ 前端 subscribe 触发 reload；轮询降频兜底"
+ },
+ "member_failed 必达": {
+  "verdict": "确认（结构性根因找到）",
+  "our": "幂等标记先于通知落库 → 路由失败通知必丢且永不重试；pending_fire 机制现成但 member_failed 被显式排除",
+  "multica": "recovery_settled_at outbox + 5 分钟 sweeper 回放 + settle 回执",
+  "fix": "标记移到路由成功后（或加 notified 字段）；_fire_member_failed 失败时复用 _record_pending；_replay_pending 加 member_failed 臂"
+ },
+ "建任务防重": {
+  "verdict": "确认（两条入口裸奔）",
+  "our": "HTTP+MCP 两路 create 无任何防重；唯一约束只有 (user_id, code) 发号",
+  "multica": "归一化标题 + advisory xact 锁 + workspace/project/parent 三级判定键 + allow_duplicate 逃生门",
+  "fix": "create 内发号前插锁+查重；判定键必须带 project_id+parent_task_id（IS NOT DISTINCT FROM NULL 语义）；子任务按 (parent, title) 查重"
+ },
+ "并发风险扫描（取消单会话限制后）": {
+  "总体": "15 项隔离机制全部确认安全（凭据/runtime/thread/看门狗/回写上下文/网关 per-connection），放开并发无需回退",
+  "R1_容量压力": {
+   "级别": "中",
+   "改法": "按活跃 agent 数×预期并发重估节点 max_sessions；被拒任务走 transient 重试不丢单"
+  },
+  "R2_跨任务写对象": {
+   "级别": "低（预存）",
+   "改法": "worktask.*/collab.* 写方法比对 token 会话绑定 issue_id ≠ 传入 task_id 时拒绝（issue_workflow_plugin._scope 同款）"
+  },
+  "R3_CDP设备争用": {
+   "级别": "低（预存）",
+   "改法": "同实例多会话驱动记审计事件，争用严重按会话串行化"
+  },
+  "R4_prune无锁": {
+   "级别": "低（预存）",
+   "改法": "delete 里 prune 前取 workspaceMu 或失败重试一次"
+  }
+ }
+}

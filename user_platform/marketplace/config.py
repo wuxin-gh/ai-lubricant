@@ -30,6 +30,13 @@ from .source_config import DEFAULT_REPO_URL, get_source_config
 
 _DEFAULT_MODULES = ("mcp", "plugins", "skills", "channels", "prompts", "node-versions", "mobile-versions", "device-control-versions", "server-versions")
 
+# 旧变量 MARKETPLACE_PROXY_URL（如 Clash 的 http://127.0.0.1:7890）的合成配置 id：
+# 没配 MARKETPLACE_PROXY_ID（代理池条目）但配了这个 URL 时，用它注册一个 network
+# 模式配置。GitHub Release 资产直连在国内常被墙（504），APK/IPA 的 consumer 代理
+# 下载必须有出口代理——这是「已发布但下载失败」的根因修复。
+MARKETPLACE_ENV_PROXY_ID = "__marketplace_env_proxy_url__"
+MARKETPLACE_ENV_PROXY_URL = _resolve("MARKETPLACE_PROXY_URL", "")
+
 # 仓库名允许的字符（GitHub 规则），顺带剥掉结尾的 .git
 _REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -178,7 +185,12 @@ def load_settings() -> MarketplaceSettings:
     index_name = source.get("index_name") or _resolve("MARKETPLACE_INDEX_NAME", "index.json")
 
     # 资源中心配置的代理池 id（DB > env > 空）。读写两侧共用，空=直连。
+    # 兜底：没配代理池条目但配了旧变量 MARKETPLACE_PROXY_URL 时，用合成 id
+    # （main.py 启动时已把该 URL 注册进 ProxyManager）——否则 GitHub Release
+    # 资产直连被墙，设备/App 的版本更新下载全部 504。
     proxy_id = source.get("proxy_id") or _resolve("MARKETPLACE_PROXY_ID", "")
+    if not proxy_id and MARKETPLACE_ENV_PROXY_URL:
+        proxy_id = MARKETPLACE_ENV_PROXY_ID
 
     return MarketplaceSettings(
         repo_url=repo_url,

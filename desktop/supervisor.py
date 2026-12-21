@@ -1,17 +1,19 @@
 """Child-process supervisor for the desktop build.
 
-Starts the three server processes in a strict order so that concurrent DDL on
+Starts the server processes in a strict order so that concurrent DDL on
 ``mc_tunnel_*`` (main + tunnel_server both reconcile it, no advisory lock) can
 never interleave:
 
     1. main service (uvicorn, desktop.serve)  -> wait until HTTP-ready
-    2. node_server  (Hypercorn h2c)           -> wait until /health ready
-    3. tunnel_server (Hypercorn h2c)
+    2. tunnel_server (Hypercorn h2c)
+
+节点控制面（node_server）自 D1 起并入 main 进程（WS /ws/node + NodeService
+unary 全挂在主端口上），不再是独立子进程。
 
 All children inherit ``os.environ`` (already populated by env_bootstrap), so PG
 / Redis connection info and the pre-generated NODE_CONTROL_TOKEN /
-NODE_CREDENTIAL_ENCRYPTION_KEY reach every process identically — node_server
-thus finds its keys already set and skips the .env write-back path.
+NODE_CREDENTIAL_ENCRYPTION_KEY reach every process identically — the control
+plane thus finds its keys already set and skips the .env write-back path.
 
 On Windows, all children are placed in a Job Object with
 KILL_ON_JOB_CLOSE so that if this launcher dies unexpectedly, the children —
@@ -30,7 +32,6 @@ import urllib.request
 from desktop import paths
 
 MAIN_PORT = int(os.environ.get("DESKTOP_MAIN_PORT", "8001"))
-NODE_PORT = int(os.environ.get("NODE_CONTROL_PORT", "8003"))
 TUNNEL_PORT = int(os.environ.get("TUNNEL_RUNTIME_PORT", "8004"))
 
 
@@ -137,12 +138,6 @@ class Supervisor:
         self._popen(self._python_args(["-m", "desktop.serve"]), "main.log")
         return _wait_ready(f"http://127.0.0.1:{MAIN_PORT}/", "main")
 
-    def start_node_server(self) -> bool:
-        if os.environ.get("AGENT_COMPOSE_NODE_SERVER_ENABLED", "true").lower() in ("0", "false", "no"):
-            return True
-        self._popen(self._python_args(["-m", "node_server"]), "node_server.log")
-        return _wait_ready(f"http://127.0.0.1:{NODE_PORT}/health", "node_server")
-
     def start_tunnel_server(self) -> bool:
         if os.environ.get("TUNNEL_RUNTIME_ENABLED", "true").lower() in ("0", "false", "no"):
             return True
@@ -150,12 +145,15 @@ class Supervisor:
         return _wait_ready(f"http://127.0.0.1:{TUNNEL_PORT}/ready", "tunnel_server")
 
     def start_all(self) -> bool:
-        """Start the three services in order. Returns True if main came up."""
+        """Start main then tunnel. Returns True if main came up.
+
+        节点控制面不再是独立子进程（D1 并入 main，单端口 /ws/node）——曾有
+        ``start_node_server`` 拉 ``python -m node_server``，该模块退役后仅以
+        退出码 2 提示，故这里只剩 main → tunnel 两步。
+        """
         if not self.start_main():
             return False
-        # node/tunnel failures are non-fatal: the main UI degrades gracefully.
-        with contextlib.suppress(Exception):
-            self.start_node_server()
+        # tunnel failures are non-fatal: the main UI degrades gracefully.
         with contextlib.suppress(Exception):
             self.start_tunnel_server()
         return True

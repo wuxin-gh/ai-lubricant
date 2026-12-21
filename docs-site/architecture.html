@@ -78,7 +78,7 @@
 <h2 id="retry">5. 限流、冻结与重试</h2>
 <ul>
 <li><strong>多级限流：</strong>API Key 级 RPM/RPD/TPM/并发（Redis 固定窗口 + 原子并发占用），账号级 RPM/TPM/并发 headroom，模型级 TPM 固定窗口。</li>
-<li><strong>冻结策略：</strong>429 与上游异常触发冷却；渠道可配 freeze_policy 按状态码/响应头/错误码/模型匹配，scope 支持渠道/渠道模型/账号/账号模型，可永久冻结。</li>
+<li><strong>冻结策略：</strong>429 与上游异常触发冷却；渠道可配 freeze_policy 按状态码/响应头/错误码/错误语义/响应体字段匹配，scope 支持渠道/渠道模型/账号/账号模型，可永久冻结。响应体条件按点分路径取上游原文（如 <code>code</code> / <code>msg</code> / <code>error.code</code>），非流式整段 JSON 与流式 SSE 帧文本都能匹配。</li>
 <li><strong>非重试 4xx 也走冻结：</strong>所有上游 HTTPException 先经冻结策略——例如 403 命中规则会当天冻结该账号，而不是简单透传。</li>
 <li><strong>两级重试：</strong>账号级重试（Provider 自身 retry_count 或全局配置）+ 模型组回退管线（visited 防环、backup_group 回退）。</li>
 <li><strong>上下文超限硬编码归一：</strong>prompt_too_long / context_length_exceeded 等特征被抽为硬编码归一器，命中判断零 IO 先行，出口层统一成 400 invalid_request_error，上游原文只进日志。</li>
@@ -103,7 +103,7 @@
 <tr><td><code>browser_screenshot</code></td><td>截取活动标签（返回 base64 PNG）</td></tr>
 <tr><td><code>browser_batch</code></td><td>一次请求执行多个扩展/CDP 命令</td></tr>
 <tr><td><code>browser_wait</code></td><td>等待某 JavaScript 条件返回真值</td></tr>
-<tr><td><code>browser_network_start / get / stop</code></td><td>启动/读取/停止标签网络请求捕获（附加调试器、缓冲事件、返回捕获）</td></tr>
+<tr><td><code>browser_watch_network / read_network / unwatch_network</code></td><td>监听/读取/停止标签网络流量（HTTP 请求 + WebSocket 帧 + SSE 消息；附加调试器、缓冲事件）</td></tr>
 </tbody></table></div>
 <h3>两种 token 不能混用</h3>
 <div class="danger"><strong>连接 token ≠ MCP 访问 token</strong>Chrome 扩展的<strong>连接 token</strong>只用于扩展↔平台的 WebSocket 握手；外部 MCP 客户端访问 <code>/mcp/cdp-bridge/sse</code> 用的是单独签发、<strong>绑定具体 CDP client</strong> 的 MCP 访问 token。per-request token 路由到对应浏览器会话池，一个外部 token 只能操作它绑定的那个 client——未绑定会得到 "not authorized to operate any CDP client"。</div>

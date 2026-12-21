@@ -652,7 +652,7 @@ admin 修改配置
 |---|---|---|---|---|
 | 模型列表定时刷新 | 按间隔 refresh_models | 读 provider config/provider_models，写 provider_models/runtime | 拉上游 models | 拆成 upstream sync 和 runtime rebuild |
 | 消息清理 | clean_message_loop | 读 provider clear_conversation 配置 | 调 provider 清理会话 | gather 未 await 要治理 |
-| 响应日志清理 | clean_response_loop | 清 provider 响应缓存/历史 | 可能调用 provider | 明确异常记录 |
+| 响应日志清理 | clean_response_loop | 清 Postgres 旧日志行 + ClickHouse payload（payload 至少 6 小时一次） | 可能调用 provider | 明确异常记录 |
 | 账号检查 | check_account_loop | 读账号状态，更新 auth/balance | 调上游认证/余额 | 任务状态可视化 |
 | 请求日志保留 | log retention | 读配置，清内存 recent logs/DB 可选 | 无 | 区分内存 recent 和 DB 日志保留 |
 

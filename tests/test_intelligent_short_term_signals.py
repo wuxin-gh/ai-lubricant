@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest
 
-from rate_limiter import AccountClient, ModelClientPool
+from rate_limiter import AccountClient, FailureWindow, ModelClientPool
 
 
 def _make_provider(provider_name: str = "custom", username: str = "acct1") -> SimpleNamespace:
@@ -383,14 +383,44 @@ def test_reuse_affinity_uses_max_not_product_for_session_and_upstream():
 def test_success_rotation_factor_decays_after_grace():
     """连续成功超过 grace 后指数让权，并封底到 CONSECUTIVE_SUCCESS_FLOOR。"""
     client = _make_client()
-    client._consecutive_successes = ModelClientPool.CONSECUTIVE_SUCCESS_GRACE
+    client._stats._consecutive_successes = ModelClientPool.CONSECUTIVE_SUCCESS_GRACE
     assert ModelClientPool._success_rotation_factor(client) == 1.0
 
-    client._consecutive_successes = ModelClientPool.CONSECUTIVE_SUCCESS_GRACE + 1
+    client._stats._consecutive_successes = ModelClientPool.CONSECUTIVE_SUCCESS_GRACE + 1
     assert ModelClientPool._success_rotation_factor(client) == pytest.approx(ModelClientPool.CONSECUTIVE_SUCCESS_DECAY)
 
-    client._consecutive_successes = ModelClientPool.CONSECUTIVE_SUCCESS_GRACE + 20
+    client._stats._consecutive_successes = ModelClientPool.CONSECUTIVE_SUCCESS_GRACE + 20
     assert ModelClientPool._success_rotation_factor(client) == pytest.approx(ModelClientPool.CONSECUTIVE_SUCCESS_FLOOR)
+
+
+def test_consecutive_successes_decay_when_idle():
+    """空闲超过回落步长后 streak 逐步回落，让权因子随之恢复。"""
+    client = _make_client()
+    now = 1_000_000.0
+    client._stats._consecutive_successes = 10
+    client._stats._last_success_ts = now
+    step = FailureWindow.SUCCESS_IDLE_DECAY_SECONDS
+
+    # 未空闲：计数保持
+    assert client._stats.consecutive_successes(now) == 10
+    # 空闲两个步长：减 2
+    assert client._stats.consecutive_successes(now + 2 * step) == 8
+    # 空闲足够久：归零
+    assert client._stats.consecutive_successes(now + 100 * step) == 0
+    # 回落到底后让权因子回到 1.0
+    assert ModelClientPool._success_rotation_factor(client) == 1.0
+
+
+def test_record_success_after_idle_does_not_resume_stale_streak():
+    """空闲后再次成功：先回落再 +1，不把旧 streak 直接续上。"""
+    client = _make_client()
+    now = 1_000_000.0
+    client._stats._consecutive_successes = 10
+    client._stats._last_success_ts = now
+    step = FailureWindow.SUCCESS_IDLE_DECAY_SECONDS
+
+    client._stats.record_success(now + 5 * step)
+    assert client._stats._consecutive_successes == 6  # 10 - 5 + 1
 
 
 def test_record_success_and_failure_maintain_consecutive_successes(monkeypatch):
@@ -404,10 +434,10 @@ def test_record_success_and_failure_maintain_consecutive_successes(monkeypatch):
 
     ModelClientPool.record_account_success("custom", "acct1", "m1")
     ModelClientPool.record_account_success("custom", "acct1", "m1")
-    assert client._consecutive_successes == 2
+    assert client._stats._consecutive_successes == 2
 
     ModelClientPool.record_account_failure("custom", "acct1", reason="upstream 429")
-    assert client._consecutive_successes == 0
+    assert client._stats._consecutive_successes == 0
 
 
 def test_intelligent_strategy_keeps_full_candidates_for_soft_affinity():

@@ -175,16 +175,24 @@ def test_stream_incomplete_fence_held_no_premature_leak():
     assert "get_weather" not in contents
 
 
-def test_stream_xml_outside_fence_passes_as_text():
-    """围栏外的 XML function 标签在流式路径不当工具调用，原样下发成可见文本。"""
+def test_stream_xml_outside_fence_parsed_as_tool_call():
+    """``<function=…>`` XML 形态在流式路径与非流式同口径解析成 tool_calls delta。
+
+    原断言「围栏外 XML 当正文下发」是半截开标记不 hold 导致的泄漏——与非流式
+    ``test_xml_function_tags_parsed_as_tool_call``（同形态要解析）矛盾。2026-11-19
+    加 ``<function_calls`` 进流式 holdback 全集后，开标记能跨 delta 补全，块完整
+    切出解析，与非流式一致。
+    """
     text = " <function=get_weather><parameter=city>北京</parameter></function>"
-    frames = [{"content": ch} for ch in text] + [{"finish_reason": "stop"}]
+    frames = [{"content": ch} for ch in text] + [{"finish_reason": "tool_calls"}]
     pieces = _collect(_ToolStreamProvider(frames), tools=_one_tool())
     deltas = _deltas(pieces)
     contents = "".join(d.get("content") or "" for d in deltas)
     flat = [tc for d in deltas if d.get("tool_calls") for tc in d["tool_calls"]]
-    assert not flat, "围栏外 XML 被误判成工具调用"
-    assert "function=get_weather" in contents  # XML 作为正文下发
+    assert flat, "XML function 形态未解析成 tool_calls delta"
+    assert flat[0]["function"]["name"] == "get_weather"
+    assert json.loads(flat[0]["function"]["arguments"]) == {"city": "北京"}
+    assert "function=" not in contents  # 块不泄漏成文本
 
 
 def test_stream_dict_arguments_normalized_to_json_string():
@@ -204,3 +212,126 @@ def test_stream_dict_arguments_normalized_to_json_string():
     args = flat[0]["function"]["arguments"]
     assert isinstance(args, str), "dict arguments leaked to client unserialized"
     assert json.loads(args) == {"city": "北京"}
+
+
+# ---- GLM-4 chat-template 形态：<tool_calls><invoke name=...> 流式回归 ----
+
+_GLM_TCO = "<" + "tool_calls>"
+_GLM_TCC = "</" + "tool_calls>"
+_GLM_INV = "<" + "invoke name="
+
+
+def _glm_stream_frames(inner: str):
+    """把 GLM-4 形态块拆成逐字符 delta 帧。"""
+    text = _GLM_TCO + "\n" + inner + "\n" + _GLM_TCC
+    return [{"content": ch} for ch in text]
+
+
+def test_stream_glm_xml_becomes_tool_calls_delta():
+    """GLM-4 形态在流式路径必须解析成 tool_calls delta，XML 不得漏成可见文本。
+
+    回归：opencode Zen 免费模型（mimo 等）偶发把工具调用写成 GLM chat-template
+    XML 塞进 content；解析器不认这种形态时 XML 原样下发给客户端——编辑器显示成
+    字符串、工具不执行。本用例锁住「逐字符流 -> tool_calls delta」整条链路。
+    """
+    inner = ('<invoke name="Grep">'
+             '<parameter name="path">main.py</parameter>'
+             '<parameter name="-n">true</parameter></invoke>')
+    frames = _glm_stream_frames(inner) + [{"finish_reason": "tool_calls"}]
+    pieces = _collect(_ToolStreamProvider(frames), tools=_one_tool())
+    deltas = _deltas(pieces)
+    contents = "".join(d.get("content") or "" for d in deltas)
+    flat = [tc for d in deltas if d.get("tool_calls") for tc in d["tool_calls"]]
+
+    assert "tool_calls" not in contents  # 块不泄漏
+    assert "invoke" not in contents
+    assert "parameter" not in contents
+    assert flat, "no tool_calls delta emitted"
+    assert flat[0]["function"]["name"] == "Grep"
+    args = json.loads(flat[0]["function"]["arguments"])
+    assert args["path"] == "main.py"
+    assert args["-n"] is True
+
+
+def test_stream_glm_partial_marker_split_across_chunks():
+    """半截 GLM 开标记（<tool_cal…）跨 delta 时不泄漏，补全后整块解析。"""
+    frames = [
+        {"content": "前置。" + "<tool_cal"},
+        {"content": "ls>"},
+        {"content": '<invoke name="Read">'},
+        {"content": '<parameter name="path">a.py</parameter>'},
+        {"content": "</invoke>" + _GLM_TCC},
+        {"finish_reason": "tool_calls"},
+    ]
+    pieces = _collect(_ToolStreamProvider(frames), tools=_one_tool())
+    deltas = _deltas(pieces)
+    contents = "".join(d.get("content") or "" for d in deltas)
+    flat = [tc for d in deltas if d.get("tool_calls") for tc in d["tool_calls"]]
+
+    assert "前置。" in contents
+    assert "<tool_cal" not in contents, "半截开标记泄漏成正文"
+    assert flat, "no tool_calls delta emitted"
+    assert flat[0]["function"]["name"] == "Read"
+    assert json.loads(flat[0]["function"]["arguments"]) == {"path": "a.py"}
+
+
+# ---- Claude / DeepSeek 形态：<function_calls><invoke ...> 流式回归 ----
+# 同一上游模型（deepseek-v4.1-flash）的统一行为：工具调用写进正文，开标签带 DSML
+# 特殊 token 前缀。magpie orcaterm 2026-11-11、本平台 ch-48 2026-11-18 双向实测。
+
+_BAR = "\uff5c"
+_TOK = "<" + _BAR + _BAR + "DSML" + _BAR + _BAR
+_TOK1 = "<" + _BAR + "DSML" + _BAR
+
+
+def _dsml_stream_frames(inner: str):
+    """DSML 形态块拆成逐字符 delta（单全角竖线前缀 + function_calls 外壳）。"""
+    text = (_TOK1 + "function_calls>" + "\n" + inner + "\n" + "</function_calls>")
+    text = text.replace("<invoke ", _TOK1 + "invoke ").replace("<parameter ", _TOK1 + "parameter ")
+    return [{"content": ch} for ch in text]
+
+
+def test_stream_dsml_function_calls_become_tool_calls_delta():
+    """DSML <function_calls> 形态解析成 tool_calls delta，XML 与特殊 token 都不泄漏。"""
+    inner = ('<invoke name="Read">'
+             '<parameter name="file_path" string="true">a.py</parameter>'
+             '<parameter name="offset" string="false">1490</parameter></invoke>')
+    frames = _dsml_stream_frames(inner) + [{"finish_reason": "tool_calls"}]
+    pieces = _collect(_ToolStreamProvider(frames), tools=_one_tool() + [{
+        "type": "function", "function": {"name": "Read", "parameters": {"type": "object"}}}])
+    deltas = _deltas(pieces)
+    contents = "".join(d.get("content") or "" for d in deltas)
+    flat = [tc for d in deltas if d.get("tool_calls") for tc in d["tool_calls"]]
+
+    assert "DSML" not in contents
+    assert "function_calls" not in contents
+    assert "invoke" not in contents
+    assert flat, "no tool_calls delta emitted"
+    assert flat[0]["function"]["name"] == "Read"
+    assert json.loads(flat[0]["function"]["arguments"]) == {"file_path": "a.py", "offset": 1490}
+
+
+def test_stream_dsml_partial_token_split_across_chunks():
+    """半截 DSML 特殊 token（<｜ / <｜DSML｜ / <｜DSML｜ calls）跨 delta 时不泄漏。"""
+    frames = [
+        {"content": "前置。"},
+        {"content": "<" + _BAR},
+        {"content": "DSML"},
+        {"content": _BAR + " calls>"},
+        {"content": '<invoke name="Read">'},
+        {"content": '<parameter name="path">a.py</parameter>'},
+        {"content": "</invoke></function_calls>"},
+        {"finish_reason": "tool_calls"},
+    ]
+    pieces = _collect(_ToolStreamProvider(frames), tools=_one_tool() + [{
+        "type": "function", "function": {"name": "Read", "parameters": {"type": "object"}}}])
+    deltas = _deltas(pieces)
+    contents = "".join(d.get("content") or "" for d in deltas)
+
+    assert "前置。" in contents
+    assert "DSML" not in contents, "半截 DSML token 泄漏成正文"
+    assert "<" + _BAR not in contents
+    flat = [tc for d in deltas if d.get("tool_calls") for tc in d["tool_calls"]]
+    assert flat, "no tool_calls delta emitted"
+    assert flat[0]["function"]["name"] == "Read"
+    assert json.loads(flat[0]["function"]["arguments"]) == {"path": "a.py"}

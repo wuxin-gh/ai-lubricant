@@ -35,6 +35,21 @@ CREATE INDEX IF NOT EXISTS idx_provider_accounts_provider
 CREATE INDEX IF NOT EXISTS idx_provider_accounts_username
     ON provider_accounts(username);
 
+-- 代码供应商（自定义供应商）spec 源码的更新记录：只存历史，当前生效源码仍在
+-- provider_configs.config.code。渠道删除随 provider_configs 级联清理。
+CREATE TABLE IF NOT EXISTS provider_code_revisions (
+    id BIGSERIAL PRIMARY KEY,
+    provider_name TEXT NOT NULL REFERENCES provider_configs(name) ON DELETE CASCADE,
+    code TEXT NOT NULL,
+    code_hash TEXT NOT NULL DEFAULT '',
+    updated_by TEXT NOT NULL DEFAULT '',
+    updated_by_id TEXT NOT NULL DEFAULT '',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_provider_code_revisions_provider
+    ON provider_code_revisions(provider_name, updated_at DESC);
+
 -- 将旧 app_config(provider:*) 中的渠道基础配置导入 provider_configs。
 INSERT INTO provider_configs(name, enabled, rate_limit, model_aliases, model_whitelist, config, updated_at)
 SELECT

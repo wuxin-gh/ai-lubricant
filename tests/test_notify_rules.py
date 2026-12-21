@@ -60,18 +60,28 @@ async def test_user_catalogue_hides_platform_events():
 async def test_catalogue_entries_carry_category_and_scope():
     for entry in notify_service.list_event_types():
         assert entry.get("category"), f"{entry['type']} missing category"
-        assert entry.get("owner_scope") in {"user", "platform"}, entry
+        assert entry.get("owner_scope") in {"user", "platform", "both"}, entry
 
 
 @pytest.mark.asyncio
-async def test_legacy_events_are_preserved():
-    """Prior upstream events must not be dropped (existing subscriptions)."""
+async def test_dead_events_are_not_catalogued():
+    """目录只收录真有发射点的事件（2026-10 清理）。
+
+    vm.* / quota.*（虚拟机/配额模块早已下线）等死事件从目录移除——放着一个
+    永远不会发生的选项，用户订阅了也收不到任何通知。历史通知行不受影响
+    （notifications 表按 event_type 原样保留，只是不能再新建订阅）。
+    """
     types = {e["type"] for e in notify_service.list_event_types()}
-    for legacy in (
-        "task.created", "task.ended", "vm.expiring_soon", "quota.refreshed",
+    for dead in (
+        "vm.expiring_soon", "quota.refreshed",
         "quota.basic_exhausted", "quota.pro_exhausted", "quota.ultra_exhausted",
+        "account.unfrozen", "model.new",
+        "task.failed", "task.idle", "task.deleted", "task.scheduled_failed",
     ):
-        assert legacy in types, f"legacy event {legacy} was dropped"
+        assert dead not in types, f"死事件 {dead} 应从目录移除"
+    # 真在用的事件必须仍在。
+    for live in ("task.created", "task.ended", "task.paused", "account.frozen"):
+        assert live in types, f"live event {live} was dropped"
 
 
 # ── rule CRUD + scoping ────────────────────────────────────────────────────

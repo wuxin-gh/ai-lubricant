@@ -17,6 +17,7 @@ from fastapi import HTTPException
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import main
+from llm.gateway import endpoints as _gw
 import retry_policy as rp
 from rate_limiter import ModelClientPool, NoAvailableAccountError
 
@@ -104,8 +105,8 @@ def _patch_common(monkeypatch, provider, *, retry_count=1):
     monkeypatch.setattr(ModelClientPool, "get_model_info", lambda model: {"output_modalities": ["image", "video"]})
     monkeypatch.setattr(ModelClientPool, "acquire_client_with_provider", acquire)
     monkeypatch.setattr(ModelClientPool, "resolve_upstream_id", lambda provider_name, model: "upstream-m")
-    monkeypatch.setattr(main, "_finalize_channel_attempt_log", _async_none)
-    monkeypatch.setattr(main, "_build_channel_attempt_log", lambda **kw: {"attempt_key": "k", "attempt_no": 1})
+    monkeypatch.setattr(_gw, "_finalize_channel_attempt_log", _async_none)
+    monkeypatch.setattr(_gw, "_build_channel_attempt_log", lambda **kw: {"attempt_key": "k", "attempt_no": 1})
     monkeypatch.setattr(main.request_log_writer, "enqueue_started", lambda **kw: None)
     monkeypatch.setattr(ModelClientPool, "record_channel_failure", lambda *a, **kw: None)
     monkeypatch.setattr(ModelClientPool, "record_account_failure", lambda *a, **kw: None)
@@ -134,7 +135,7 @@ def test_media_5xx_exhausts_to_unified_429(monkeypatch):
         ))
 
     assert exc.value.status_code == 429
-    assert exc.value.detail["kind"] == "upstream_exception"
+    assert exc.value.detail["kind"] == "retry_exhausted"
     assert exc.value.detail["upstream_status"] == 502
     assert account.released is True
 
@@ -234,7 +235,8 @@ def test_media_context_overflow_canonicalized(monkeypatch):
     assert exc.value.status_code == 400
     err = exc.value.detail["error"]
     assert err["code"] == "input_too_long"
-    assert err["message"] == "Input tokens exceed the maximum allowed limit"
+    # 固定文案必须带 Claude Code 的压缩触发锚点（"input is too long for requested model"）。
+    assert err["message"] == "Input is too long for requested model: it exceeds the model's context window"
     assert "输入太长" not in err["message"]
 
 
@@ -250,7 +252,7 @@ def test_tts_5xx_exhausts_to_unified_429(monkeypatch):
         ))
 
     assert exc.value.status_code == 429
-    assert exc.value.detail["kind"] == "upstream_exception"
+    assert exc.value.detail["kind"] == "retry_exhausted"
     assert account.released is True
 
 
@@ -293,8 +295,8 @@ def test_no_available_account_bubbles_without_retry(monkeypatch):
     monkeypatch.setattr(ModelClientPool, "get_model_providers", lambda model: ["fake"])
     monkeypatch.setattr(ModelClientPool, "get_model_info", lambda model: {})
     monkeypatch.setattr(ModelClientPool, "acquire_client_with_provider", acquire)
-    monkeypatch.setattr(main, "_finalize_channel_attempt_log", _async_none)
-    monkeypatch.setattr(main, "_build_channel_attempt_log", lambda **kw: {"attempt_key": "k", "attempt_no": 1})
+    monkeypatch.setattr(_gw, "_finalize_channel_attempt_log", _async_none)
+    monkeypatch.setattr(_gw, "_build_channel_attempt_log", lambda **kw: {"attempt_key": "k", "attempt_no": 1})
     monkeypatch.setattr(main.request_log_writer, "enqueue_started", lambda **kw: None)
     monkeypatch.setattr(ModelClientPool, "get_provider_pool", lambda name: None)
 

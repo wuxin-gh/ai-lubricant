@@ -9,7 +9,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from fastapi import HTTPException
-from typing import AsyncGenerator, Union
+from typing import AsyncGenerator, ClassVar, Union
 
 import aiohttp
 from loguru import logger
@@ -42,6 +42,7 @@ from tool_utils import (
     render_tool_call_hermes,
     render_tool_result_hermes,
 )
+import providers.channel_middleware as channel_middleware
 from limits import ProviderLimitState
 from channel import resolve_upstream_stream
 
@@ -212,7 +213,20 @@ def _coerce_status_code(value, default: int) -> int:
         status_code = int(value)
     except (TypeError, ValueError):
         return default
-    return status_code if 400 <= status_code <= 599 else default
+    if not (400 <= status_code <= 599):
+        return default
+    # 上游/中间网关可能自报非标准 4xx（426 Upgrade Required、私有风控码等）。这类码
+    # 对下游没有可处理的语义，原样当成我方 HTTP 状态会把它一路透传到客户端；收敛为
+    # 上游异常（502），交给重试/换候选/最终 429 的既有收口。标准客户端错误码保留，
+    # 以便真正的参数错（invalid_request_error + param）仍能透传。
+    if 400 <= status_code < 500 and status_code not in _PASSTHROUGH_CLIENT_STATUS_CODES:
+        return default
+    return status_code
+
+
+# 允许从上游透传的 4xx 状态码（与 retry_policy.CLIENT_ERROR_STATUS_CODES 同一口径）。
+# 413 保留：上下文超限靠它触发 canonicalize → 400 + 固定 code，供客户端自动压缩重发。
+_PASSTHROUGH_CLIENT_STATUS_CODES: frozenset[int] = frozenset({400, 401, 403, 404, 409, 413, 422, 429})
 
 
 def _openai_sse_error_exception(payload: dict) -> HTTPException | None:
@@ -318,9 +332,112 @@ class IncompleteStreamError(Exception):
 
 
 class EmptyNonStreamResponseError(Exception):
-    def __init__(self, message: str = "upstream returned empty non-stream response"):
+    def __init__(
+        self,
+        message: str = "upstream returned empty non-stream response",
+        code: str = "upstream_empty_non_stream_response",
+    ):
         super().__init__(message)
-        self.code = "upstream_empty_non_stream_response"
+        self.code = code
+
+
+# ==================== 渠道语义异常（错误 → 账号状态的统一入口） ====================
+# 渠道报错不再靠状态码猜「该不该冻号」：spec 抛这里定义的语义异常，网关收口时按
+# 类型分流——改账号状态（凭证失效/额度耗尽/临时冻结）或本请求特殊处理
+# （上游临时故障/限流/参数错）。
+#
+# 硬约束：全部继承 HTTPException。顶层只注册了 @app.exception_handler(HTTPException)
+# （main.py:1521），重试分类与失败收口也按 isinstance(HTTPException) 读 status_code
+# /detail；裸 Exception 会 500 且误走网络异常分支。继承它 = 客户端协议零变化。
+#
+# 这些类经 providers/code_loader._build_namespace() 注入 spec 命名空间，
+# spec 直接 raise 即可，不需要 import。完整语义见 docs/channel-error-semantics-design.md。
+
+
+class ChannelError(HTTPException):
+    """渠道语义异常基类。kind 供冻结策略按 error_kind 条件匹配与日志归类。"""
+
+    kind: ClassVar[str] = "channel_error"
+
+    def __init__(self, detail: str, *, status_code: int | None = None, freeze: "dict | bool | None" = None):
+        # freeze 参数（供应商显式指定冻结动作，见子类）：
+        #   None → 不指定，按 kind 查渠道冻结策略，策略也没配则用类默认；
+        #   False→ 明确声明「本异常不冻结账号」；
+        #   dict → {"seconds": int|None, "reason": str}，即终态：直接执行，
+        #          不经过渠道策略的时长判断（含 refresh_freeze_on_failure 覆盖逻辑）。
+        super().__init__(status_code=status_code if status_code is not None else 400, detail=detail)
+        self.freeze = freeze
+
+
+class CredentialInvalid(ChannelError):
+    """凭证失效：refresh_token 被消耗 / DPoP 私钥对不上 / token 被吊销——重试无用，
+    只有重新网页授权能救。账号进「凭证失效」态（无到期），授权成功后恢复。"""
+
+    kind = "credential_invalid"
+
+    def __init__(self, detail: str, *, status_code: int | None = None):
+        # 默认冻结时长 None = 无到期（永久冻结态）。兼容期状态码逐渠道对齐现状：
+        # 管理端刷新路径禁用 401/403（见 memory admin-refresh-no-401-403），故默认 400。
+        super().__init__(detail, status_code=status_code if status_code is not None else 400,
+                         freeze={"seconds": None})
+
+
+class QuotaExhausted(ChannelError):
+    """上游额度/积分耗尽：凭证是好的，重试恢复不了。账号进「额度耗尽」态（无到期），
+    每日签到成功（checkin status=ok）后恢复。"""
+
+    kind = "quota_exhausted"
+
+    def __init__(self, detail: str, *, status_code: int | None = None):
+        super().__init__(detail, status_code=status_code if status_code is not None else 403,
+                         freeze={"seconds": None})
+
+
+class TemporaryFreeze(ChannelError):
+    """临时冻结：账号状态进「临时冻结」，时长取自参数（终态，不走渠道策略时长判断）；
+    不传 seconds 则按 kind 查渠道策略，策略没配默认 60 秒。
+    典型场景：上游 WAF/风控窗口（替代手工把 403 改判 502 再猜规则的旧做法）。"""
+
+    kind = "temporary_freeze"
+
+    def __init__(self, detail: str, *, seconds: "int | None" = None, status_code: int | None = None):
+        super().__init__(detail, status_code=status_code if status_code is not None else 429,
+                         freeze={"seconds": seconds} if seconds is not None else None)
+
+
+class UpstreamTransient(ChannelError):
+    """上游临时故障（超时/Backend timeout/网关抖动）：**不改账号状态**，本请求按
+    上游故障重试或换号。抛它即声明「这不是账号的问题」。"""
+
+    kind = "upstream_transient"
+    # freeze=False：显式声明不冻结——即使渠道策略按状态码命中了冻结规则也不冻
+    def __init__(self, detail: str, *, status_code: int | None = None):
+        super().__init__(detail, status_code=status_code if status_code is not None else 502, freeze=False)
+
+
+class RateLimited(ChannelError):
+    """限流（可带 retry_after）：**不改账号状态**，本请求退避重试。"""
+
+    kind = "rate_limited"
+
+    def __init__(self, detail: str, *, retry_after: "int | None" = None, status_code: int | None = None):
+        super().__init__(detail, status_code=status_code if status_code is not None else 429, freeze=False)
+        self.retry_after = retry_after
+
+
+class InvalidRequest(ChannelError):
+    """参数/上下文错误：账号是好的，**不改账号状态**，直接回客户端、不重试不冻。"""
+
+    kind = "invalid_request"
+
+    def __init__(self, detail: str, *, status_code: int | None = None):
+        super().__init__(detail, status_code=status_code if status_code is not None else 400, freeze=False)
+
+
+def is_output_intercepted_error(error: Exception) -> bool:
+    """命中「异常输出拦截」规则抛出的失败（流式 IncompleteStreamError / 非流式
+    EmptyNonStreamResponseError），两者都带 ``code="output_intercepted"``。"""
+    return getattr(error, "code", None) == "output_intercepted"
 
 
 class BaseProvider(ABC):
@@ -500,6 +617,18 @@ class BaseProvider(ABC):
     async def check_message(self, model_id: str, messages: list[dict] | None = None) -> bool:
         return True
 
+    async def check_message_with_reason(self, model_id: str,
+                                        messages: list[dict] | None = None) -> tuple[bool, str]:
+        """同 :meth:`check_message`，但允许渠道带出拒绝原因 ``(False, reason)``。
+
+        reason 非空时由选路收口按 ``_REASON_TO_BUSINESS_CODE`` 映射业务码——例如渠道在
+        选路阶段复现出站请求体、判定「超出本渠道能吃下的输入体量」时传
+        ``"context_window_exceeded"``，客户端拿到 ``context_too_large``(400) 而不是误导性
+        的 ``quota_exhausted``(429)；reason 留空则调用点回退 ``provider_message_quota_exceeded``，
+        与旧 ``check_message`` 语义逐字节一致。默认实现委托 :meth:`check_message`。
+        """
+        return (bool(await self.check_message(model_id, messages)), "")
+
     async def record_message(self, model_id: str, messages: list[dict] | None = None) -> None:
         pass
 
@@ -609,8 +738,47 @@ class BaseProvider(ABC):
             return str(getattr(self, "protocol", None) or self.channel_protocol or "openai").lower()
         return str(self.channel_protocol or "openai").lower()
 
+    def resolve_chat_protocol_row(self, model_id: str | None = None,
+                                  kwargs: dict | None = None) -> dict | None:
+        """本次请求生效的对话协议行（唯一真相源）。
+
+        多协议行渠道里，"渠道级 protocol" 只等于**第一条 enabled 行**，不代表本次请求：
+        模型 `bailu-2.9-preview` 未绑定首行（anthropic）时会路由到后面的 chat 行，
+        此时 path/鉴权都已按 chat 行走，任何仍读渠道级 protocol 的判定都会分裂。
+        这里返回路由层钉住的那一行（`_endpoint_config`），没有时按模型重选。
+
+        单协议渠道 / 内置渠道返回 None —— 调用方回退 ``get_channel_protocol()``，
+        与改动前行为完全一致。
+        """
+        return None
+
+    def get_effective_channel_protocol(self, model_id: str | None = None,
+                                       kwargs: dict | None = None) -> str:
+        """本次请求生效的协议字符串：优先协议行，否则回退渠道级 protocol。
+
+        所有决定线格式（body 形态 / 响应解析器 / 直通判定）的地方都必须走这里，
+        不能再直接读 ``get_channel_protocol()``——那在多协议行渠道下会被首行污染。
+        """
+        row = self.resolve_chat_protocol_row(model_id, kwargs)
+        if isinstance(row, dict) and row.get("protocol"):
+            return str(row["protocol"]).lower()
+        return self.get_channel_protocol()
+
     def same_channel_protocol(self, protocol: str, raw_body: dict | None, marker: str) -> bool:
         return self.get_channel_protocol() == protocol and isinstance(raw_body, dict) and raw_body.get(marker) is not None
+
+    def same_protocol_for_request(self, protocol: str, raw_body: dict | None, marker: str,
+                                  model_id: str | None = None,
+                                  kwargs: dict | None = None) -> bool:
+        """按**本次生效的协议行**判定是否同协议直通。
+
+        与 ``same_channel_protocol`` 的区别只在协议来源：那个读渠道级首行，多协议行
+        渠道下会把「客户端 anthropic + 本次选中 chat 行」误判成同协议，于是原始
+        anthropic body 被直发到 chat 端点、OpenAI 回帧按 anthropic 事件名解析 →
+        满屏真实输出被判空流（IncompleteStreamError）并冻结账号。
+        """
+        return (self.get_effective_channel_protocol(model_id, kwargs) == protocol
+                and isinstance(raw_body, dict) and raw_body.get(marker) is not None)
 
     def format_channel_usage(self, usage: dict | None) -> dict | None:
         if self.get_channel_protocol() == "openai":
@@ -621,6 +789,76 @@ class BaseProvider(ABC):
         if self.is_custom_providers or self.get_channel_protocol() != "openai":
             return response
         return self.format_openai_response(response)
+
+    def _middleware_config(self) -> dict:
+        """渠道原始配置里的中间件键（_channel_get 回落原始配置）。
+
+        纯 BaseProvider 渠道（cloudflare 等）没有 _channel_get，返回全空 = 不启用。
+        """
+        getter = getattr(self, "_channel_get", None)
+        if getter is None:
+            return {}
+        keys = ("param_override", "system_prompt", "sensitive_words", "required_array", "think_tags", "strip_client_fingerprint")
+        try:
+            return {key: getter(key, None) for key in keys}
+        except Exception:  # noqa: BLE001 - 配置读失败等于没配，不影响出流
+            return {}
+
+    def _think_tags_strip_enabled(self) -> bool:
+        getter = getattr(self, "_channel_get", None)
+        if getter is None:
+            return False
+        try:
+            return channel_middleware.think_tags_enabled({"think_tags": getter("think_tags", None)})
+        except Exception:  # noqa: BLE001 - 取配置失败不剥，绝不因中间件坏掉影响出流
+            return False
+
+    def _strip_think_sse(self, chunk: str, stripper) -> str:
+        """raw SSE 字符串块：只改 choices[].delta.content，其余帧原样保留。"""
+        if not isinstance(chunk, str) or "data:" not in chunk:
+            return chunk
+        out: list[str] = []
+        for line in chunk.splitlines(keepends=True):
+            stripped = line.lstrip()
+            if not stripped.startswith("data:"):
+                out.append(line)
+                continue
+            prefix = line[: len(line) - len(stripped)]
+            body = stripped[5:].strip()
+            if not body or body == "[DONE]":
+                out.append(line)
+                continue
+            try:
+                payload = json.loads(body)
+            except Exception:  # noqa: BLE001 - 非 JSON 帧原样放行
+                out.append(line)
+                continue
+            changed = False
+            for choice in (payload.get("choices") or []) if isinstance(payload, dict) else []:
+                delta = choice.get("delta") if isinstance(choice, dict) else None
+                if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+                    new_text = stripper.feed(delta["content"])
+                    if new_text != delta["content"]:
+                        delta["content"] = new_text
+                        changed = True
+            if not changed:
+                out.append(line)
+                continue
+            ending = "\n" if line.endswith("\n") else ""
+            out.append(prefix + "data: " + json.dumps(payload, ensure_ascii=False) + ending)
+        return "".join(out)
+
+    def _strip_think_payload(self, payload: dict) -> dict:
+        """非流式出口剥离 content 里的 think 块（think_tags 开时）。"""
+        if not isinstance(payload, dict) or not payload.get("choices"):
+            return payload
+        for choice in payload.get("choices") or []:
+            message = choice.get("message") if isinstance(choice, dict) else None
+            if isinstance(message, dict) and isinstance(message.get("content"), str):
+                cleaned = channel_middleware.strip_think_tags(message["content"])
+                if cleaned is not None and cleaned != message["content"]:
+                    message["content"] = cleaned
+        return payload
 
     def format_channel_stream_chunk(self, chunk):
         if self.is_custom_providers or self.get_channel_protocol() != "openai":
@@ -766,6 +1004,48 @@ class BaseProvider(ABC):
     async def generate_speech(self, model_id: str, text: str, **kwargs) -> dict:
         raise HTTPException(status_code=400, detail=f"渠道 {self.PROVIDER_NAME or self.__class__.__name__} 不支持语音合成")
 
+    # ==================== 网页工具（DSH 的 /v1/tools/search、/v1/tools/fetch） ====================
+    #
+    # 这两个方法和 generate_image 是同一类「非聊天能力」：spec 声明钩子即接管，框架负责
+    # 选路 / 账号并发 / 冻结 / 调序。区别在于它们**不带 model_id**——搜索源是渠道级工具，
+    # 前端可以随便填一个模型名（默认 ``web-search``）只为在管理端看得见、测得了。
+
+    async def web_search(self, query: str, count: int = 10, **kwargs) -> list[dict]:
+        """网页搜索（DSH 的 /v1/tools/search 渠道后端）。默认不支持，由具体渠道 override。
+
+        返回规范化结果列表 ``[{"url","title","snippet","summary"?,"date"}]``；调用方
+        （llm/gateway/web_tools.py）会再用 DSH 契约逐条校验，缺字段的条目直接丢弃。
+
+        选路口径（二选一，缺一不会被选中）：模型元数据 ``auto_search=true``（管理端
+        「模型元数据」勾选），或渠道上声明 ``SEARCH_CHANNEL = True``（整个渠道都是搜索源）。
+        渠道还必须实现本方法（code_spec presence 注入 / rate_limiter._provider_supports_operation）。
+        """
+        raise HTTPException(
+            status_code=400,
+            detail=f"渠道 {self.PROVIDER_NAME or self.__class__.__name__} 不支持网页搜索",
+        )
+
+    async def web_fetch(self, url: str, **kwargs) -> dict:
+        """网页抓取（DSH 的 /v1/tools/fetch 渠道后端）。默认不支持，由具体渠道 override。
+
+        返回 ``{"content": "<正文纯文本>"}``；SSRF 守卫与正文清洗由调用方统一兜底，
+        渠道只负责取回字节并抽取正文。选路只看「是否实现本方法」，不需要任何模型元数据。
+        """
+        raise HTTPException(
+            status_code=400,
+            detail=f"渠道 {self.PROVIDER_NAME or self.__class__.__name__} 不支持网页抓取",
+        )
+
+    async def create_embedding(self, model_id: str, input: Union[str, list], **kwargs) -> dict:
+        """Embedding 生成（OpenAI 兼容 /v1/embeddings）。默认不支持，由具体渠道 override。
+
+        选路按模型元数据 ``output_modalities`` 含 ``embedding`` 筛（rate_limiter
+        ``_route_supports_operation``）、按 provider 是否 override 本方法筛
+        （``_provider_supports_operation``）。返回 OpenAI 形状 ``{object, data:
+        [{index, embedding}], model, usage}``。
+        """
+        raise HTTPException(status_code=400, detail=f"渠道 {self.PROVIDER_NAME or self.__class__.__name__} 不支持 embedding")
+
     # ==================== 聊天接口 ====================
     async def chat(
         self,
@@ -792,6 +1072,9 @@ class BaseProvider(ABC):
             非流式: yield OpenAI response dict
         """
         completion_id = generate_completion_id()
+        # think_tags（渠道中间件）：流式用跨包安全剥离器，非流式走 _strip_think_payload。
+        _strip_think = self._think_tags_strip_enabled()
+        _think_stripper = channel_middleware.ThinkTagStreamStripper() if (_strip_think and stream) else None
 
         if stream:
             role_chunk = make_openai_chunk(completion_id, model_id, {"role": "assistant"}, None)
@@ -930,6 +1213,8 @@ class BaseProvider(ABC):
                                 or (chunk_has_usage and not chunk_has_nonzero_usage and not chunk_has_real_content and not chunk_has_finish)
                             )
                             if should_yield_chunk:
+                                if _think_stripper is not None:
+                                    chunk = self._strip_think_sse(chunk, _think_stripper)
                                 yield _normalize_openai_sse_usage(chunk)
                         continue
 
@@ -940,6 +1225,8 @@ class BaseProvider(ABC):
                         # `full_thinking += thinking` 会抛 TypeError 并被误判成渠道异常冻结账号。
                         thinking = chunk.get("thinking") or ""
                         content = chunk.get("content") or ""
+                        if _think_stripper is not None and content:
+                            content = _think_stripper.feed(content)
                         tool_calls = chunk.get("tool_calls") or []
                         usage = chunk.get("usage")  # 获取 usage 信息
                         chunk_finish_reason = chunk.get("finish_reason")
@@ -964,7 +1251,9 @@ class BaseProvider(ABC):
                             yield role_chunk
 
                         if thinking:
-                            if "<tool_call>" in thinking or "<function" in thinking or "function=" in thinking or ("```" in thinking and "name" in thinking):
+                            # DSML 前缀（<｜｜DSML｜｜invoke …>）让 "<function" 判不中，单独认
+                            # "DSML" 字样：reasoning 里的调用块同样并入 content 缓冲解析。
+                            if "DSML" in thinking or "<tool_call>" in thinking or "<function" in thinking or "function=" in thinking or ("<" + "tool_calls") in thinking or ("```" in thinking and "name" in thinking):
                                 content = thinking + content
                             else:
                                 tc = make_openai_chunk(completion_id, model_id,
@@ -1013,7 +1302,7 @@ class BaseProvider(ABC):
                                                             {"content": emit_text}, None)
                                     yield tc
                                 if blocks:
-                                    _, parsed = parse_tool_calls_from_content("\n".join(blocks))
+                                    _, parsed = parse_tool_calls_from_content("\n".join(blocks), kwargs.get("tools"))
                                     if parsed:
                                         full_tool_calls.extend(parsed)
                                         tc = make_openai_chunk(completion_id, model_id,
@@ -1052,7 +1341,7 @@ class BaseProvider(ABC):
             # 会随 buffer 一起丢失，客户端永远收不到这次调用的 tool_calls。语义对齐
             # 非流式路径对 full_content 调 parse_tool_calls 的兜底。
             if tools_enabled and tool_call_buffer:
-                cleaned, parsed = parse_tool_calls_from_content(tool_call_buffer)
+                cleaned, parsed = parse_tool_calls_from_content(tool_call_buffer, kwargs.get("tools"))
                 tool_call_buffer = ""
                 if parsed:
                     # 残留 buffer 切出了完整工具调用，其外的普通文本（cleaned）
@@ -1129,6 +1418,10 @@ class BaseProvider(ABC):
                             "reasoning_content": full_thinking,
                             "tool_calls": full_tool_calls,
                         }}]},
+                        # 网关在 attempt_kwargs 里带的请求级输入估算（endpoints.py:4501）。
+                        # 复用它跳过整段 prompt 的重新 json.dumps + 分词——上游没报 usage 时
+                        # 这段估算就是纯 CPU 大头；拿不到（0）时行为与改动前一致。
+                        estimated_prompt_tokens=int(kwargs.get("_estimated_input_tokens") or 0),
                     )
                     # 真实值优先、估算只补缺失分量：上游给了真实 prompt_tokens 却不发
                     # completion（eaichat 等）时，不能让估算的小 prompt 盖掉真实值。
@@ -1152,7 +1445,10 @@ class BaseProvider(ABC):
 
         else:
             result = await self._do_non_stream_chat(model_id, messages, **kwargs)
-            yield self.format_channel_response(result)
+            formatted = self.format_channel_response(result)
+            if _strip_think:
+                formatted = self._strip_think_payload(formatted)
+            yield formatted
 
     @abstractmethod
     async def _do_stream_chat(
@@ -1205,7 +1501,12 @@ class BaseProvider(ABC):
             - 单个 ``{"_passthrough_anthropic": True, "body": {...}, "usage": {...}, "message_id": "..."}``
         """
         raw_body = kwargs.get("_raw_anthropic_body")
-        same_protocol = self.same_channel_protocol("anthropic", raw_body, "messages")
+        # 直通判定必须按「本次选中的协议行」，不能读渠道级首行协议：
+        # 模型未绑定首行时路由会落到后面的 openai/chat 行，直通即把 anthropic
+        # body 发到 OpenAI 端点，回帧按 anthropic 事件名解析 → 满屏输出被判空流。
+        same_protocol = self.same_protocol_for_request(
+            "anthropic", raw_body, "messages", model_id, kwargs
+        )
 
         # 渠道可配「随客户端」(auto)：auto 时上游 stream 跟随客户端，直通判定恒成立。
         upstream_stream = resolve_upstream_stream(getattr(self, "upstream_stream", stream), stream)
@@ -1259,7 +1560,19 @@ class BaseProvider(ABC):
                     yield chunk
 
             first_emitted = False
-            async for anthropic_event in convert_stream_to_anthropic(_intercept_openai(), model_id, request_messages=messages):
+            # 主链路已在请求级估过输入 token（token 预占/上下文校验用的同一份估算），
+            # 透传给转换层直接用作 message_start.usage 兜底，避免再把整段 prompt
+            # json.dumps 一遍并重新分词（长上下文下这是可观的纯 CPU）。
+            estimated_input_tokens = int(kwargs.get("_estimated_input_tokens") or 0)
+            async for anthropic_event in convert_stream_to_anthropic(
+                _intercept_openai(), model_id,
+                request_messages=messages,
+                estimated_input_tokens=estimated_input_tokens,
+                # client_type 由网关按 UA 探测（deepseek-harness 等）；空值等于不启用
+                # 出站工具参数校验，行为与改动前一致。channel 只进诊断日志。
+                client_type=str(kwargs.get("client_type") or ""),
+                channel=str(getattr(self, "PROVIDER_NAME", "") or ""),
+            ):
                 if not first_emitted:
                     first_emitted = True
                     yield {}
@@ -1272,7 +1585,14 @@ class BaseProvider(ABC):
             }
         else:
             result = await self._do_non_stream_chat(model_id, messages, **cross_kwargs)
-            anthropic_body = openai_to_anthropic_response(result, model_id) if isinstance(result, dict) else result
+            anthropic_body = (
+                openai_to_anthropic_response(
+                    result, model_id,
+                    client_type=str(kwargs.get("client_type") or ""),
+                    channel=str(getattr(self, "PROVIDER_NAME", "") or ""),
+                )
+                if isinstance(result, dict) else result
+            )
             usage = result.get("usage") if isinstance(result, dict) else None
             yield {
                 "_passthrough_anthropic": True,
@@ -1289,7 +1609,10 @@ class BaseProvider(ABC):
         **kwargs
     ):
         raw_body = kwargs.get("_raw_responses_body")
-        same_protocol = self.same_channel_protocol("responses", raw_body, "input")
+        # 同 chat_anthropic：直通判定按本次协议行，不读渠道级首行。
+        same_protocol = self.same_protocol_for_request(
+            "responses", raw_body, "input", model_id, kwargs
+        )
 
         # 渠道可配「随客户端」(auto)：auto 时上游 stream 跟随客户端，直通判定恒成立。
         upstream_stream = resolve_upstream_stream(getattr(self, "upstream_stream", stream), stream)
@@ -1362,6 +1685,13 @@ class BaseProvider(ABC):
     ) -> AsyncGenerator[str, None]:
         """发送 SSE 流式请求"""
         kwargs.pop('chunked', None)
+        # timeout 由本方法用 _stream_request_timeout()（渠道 timeout_seconds）统一决定，
+        # 并在下面显式传给 session.request。调用方（spec）若也传了 timeout，必须在这里
+        # 吃掉——否则会和显式 timeout 一起进 **kwargs，撞成
+        # "request() got multiple values for keyword argument 'timeout'"
+        # （ProxyManagerSession.request 的 timeout 是具名参数 + **kwargs 透传，2026-11-02 实测）。
+        # 调用方传的数值不生效（渠道配置才是超时真相源），但不该因此炸请求。
+        kwargs.pop('timeout', None)
         response_headers_callback = kwargs.pop('response_headers_callback', None)
         router_request_headers_callback = kwargs.pop('router_request_headers_callback', None)
         router_request_body_callback = kwargs.pop('router_request_body_callback', None)
@@ -1389,14 +1719,20 @@ class BaseProvider(ABC):
         buffer = b''
 
         session = self._get_session()
+        # chunked 编码开关：部分上游（Intern InkStone /api/orbit/v1/chat）对
+        # aiohttp 的 chunked 分支敏感——`chunked=True` 回 400 "field xxx is not set"，
+        # 显式 `chunked=False` 回 400 "unsupported type on setting field value"，
+        # **只有完全不传该参数**才正常（200）。渠道写 SSE_CHUNKED=False 时这里就不传。
+        _sse_chunked = getattr(self, "SSE_CHUNKED", True)
+        _chunked_kw = {} if _sse_chunked is False else {"chunked": bool(_sse_chunked)}
         try:
             request_context = session.request(
                 method, url,
                 headers=headers,
-                chunked=True,
                 proxy=self.proxy,
                 ssl=False,
                 timeout=self._stream_request_timeout(),
+                **_chunked_kw,
                 **kwargs
             )
             async with request_context as response:
@@ -1441,14 +1777,25 @@ class BaseProvider(ABC):
                     if chunk_text:
                         await self.record_router_response_body(chunk_text, {"router_response_body_callback": router_response_body_callback})
                     buffer += chunk
-                    while b'\n\n' in buffer:
-                        idx = buffer.find(b'\n\n')
-                        event = buffer[:idx + 2].decode('utf-8')
+                    # 同时支持 LF / CRLF 空行，保留原始帧；字节缓冲可跨网络块边界。
+                    while True:
+                        idx, separator_len = buffer.find(b'\n\n'), 2
+                        crlf_idx = buffer.find(b'\r\n\r\n')
+                        # 混用换行时必须取最早边界，不能按分隔符类型优先。
+                        if crlf_idx >= 0 and (idx < 0 or crlf_idx < idx):
+                            idx, separator_len = crlf_idx, 4
+                        if idx < 0:
+                            break
+                        event = buffer[:idx + separator_len].decode('utf-8')
                         # 只有非纯注释事件才算「有进展」；keep-alive 注释不重置计时。
-                        if stall_timeout > 0 and not self.is_sse_comment_only(event):
+                        # 心跳类 SSE 事件（event: HEARTBEAT data: {} 等）同样不算——
+                        # 2026-10-12 实证：IMA 每 ~6s 发一次 HEARTBEAT（带 event 行，
+                        # is_sse_comment_only 认不出），把停滞看门狗无限重置，联网搜索/
+                        # 思考期 200s+ 客户端只能干等（渠道配置的 timeout 形同虚设）。
+                        if stall_timeout > 0 and not self._is_progress_event(event):
                             last_event_at = time.monotonic()
                         yield event
-                        buffer = buffer[idx + 2:]
+                        buffer = buffer[idx + separator_len:]
                     if stall_timeout > 0 and (time.monotonic() - last_event_at) > stall_timeout:
                         raise HTTPException(
                             status_code=504,
@@ -1477,6 +1824,30 @@ class BaseProvider(ABC):
             if not stripped.startswith(":"):
                 return False
         return has_line
+
+    # 心跳/保活类 SSE 事件名（各渠道通用；渠道可覆写 _heartbeat_event_names 扩充）。
+    _HEARTBEAT_EVENTS = ("HEARTBEAT", "HEART_BEAT", "PING", "KEEPALIVE", "KEEP_ALIVE")
+
+    @classmethod
+    def _heartbeat_event_names(cls) -> tuple:
+        return cls._HEARTBEAT_EVENTS
+
+    @classmethod
+    def _is_progress_event(cls, event_str: str) -> bool:
+        """该 SSE 事件是否代表「上游真的在产出」。
+
+        纯注释（``: ping``）与心跳事件（``event: HEARTBEAT data: {}``）都算无进展——
+        它们只能证明连接活着，不能证明模型在出内容。停滞看门狗按本方法计时，
+        这样渠道配置的 timeout 才能真正约束「搜索/思考期干等」（心跳刷不掉）。
+        """
+        if cls.is_sse_comment_only(event_str):
+            return False
+        for line in event_str.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("event:"):
+                name = stripped[6:].strip().upper()
+                return name not in cls._heartbeat_event_names()
+        return True  # 没有 event 行的非注释帧（裸 data）按有进展算
 
     @staticmethod
     def openai_sse_completed(event_str: str) -> bool:

@@ -37,7 +37,7 @@ class _RecoveryRedis:
         return len(keys)
 
 
-async def _fake_rollback(cls, account_key, model_id, reservation_id, *, window_ids=None):
+async def _fake_rollback(cls, account_key, model_id, reservation_id, *, model_provider="", window_ids=None):
     redis = cls.redis()
     redis.rollback_calls.append((account_key, model_id, reservation_id, window_ids))
     return {"removed": 1}

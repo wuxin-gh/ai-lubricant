@@ -25,7 +25,7 @@ def test_remove_account_from_pool_clears_all_redis_freezes(monkeypatch):
         return None
 
     monkeypatch.setattr(admin.RedisLimitBackend, "clear_account_cooldown", classmethod(lambda cls, p, u: fake_clear(p, u)))
-    monkeypatch.setattr(ModelClientPool, "refresh_models", classmethod(lambda cls: fake_refresh()))
+    monkeypatch.setattr(ModelClientPool, "refresh_models", classmethod(lambda cls, **kw: fake_refresh()))
     try:
         async def run():
             admin._remove_account_from_pool("p1", "gone")

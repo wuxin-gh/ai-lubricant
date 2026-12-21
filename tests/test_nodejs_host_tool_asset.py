@@ -190,3 +190,35 @@ async def test_metadata_fetch_routes_through_node_egress_proxy(fake_aiohttp: _Fa
         {"proxy_mode": "url_prefix", "proxy_url_prefix": "https://gh.example.com/"},
     )
     assert fake_aiohttp.calls[-1][0] == prefixed
+
+
+# ── adb（platform-tools）资产解析 ──────────────────────────────────────────────
+
+
+def test_resolve_adb_asset_platform_urls():
+    """三平台各有 latest 直链；dl.google.com 无清单 → 不带 sha256。"""
+    from node_upgrade_targets import resolve_adb_asset
+
+    for os_name, token in (("windows", "windows"), ("darwin", "darwin"), ("linux", "linux")):
+        asset = resolve_adb_asset(os_name)
+        assert asset["download_url"] == (
+            f"https://dl.google.com/android/repository/platform-tools-latest-{token}.zip"
+        )
+        assert asset["sha256"] == ""
+        assert asset["target_version"] == "latest"
+
+
+def test_resolve_adb_asset_rewrites_url_prefix_proxy():
+    from node_upgrade_targets import resolve_adb_asset
+
+    asset = resolve_adb_asset("linux", {"proxy_mode": "url_prefix", "proxy_url_prefix": "http://relay:8080"})
+    assert asset["download_url"] == (
+        "http://relay:8080/https://dl.google.com/android/repository/platform-tools-latest-linux.zip"
+    )
+
+
+def test_resolve_adb_asset_rejects_unknown_os():
+    from node_upgrade_targets import UpgradeTargetError, resolve_adb_asset
+
+    with pytest.raises(UpgradeTargetError):
+        resolve_adb_asset("solaris")

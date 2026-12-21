@@ -23,6 +23,15 @@ class GsaError(EngineError):
     """Apple GrandSlam 认证失败（密码错 / 2FA 码错 / Apple 返回错误码）。"""
 
 
+class GsaTransientError(GsaError):
+    """Apple 边缘/WAF 的瞬断拒绝（HTML 4xx/5xx、非 plist 应答）——可退避重试。
+
+    与 :class:`GsaError` 分开是为了让调用方区分「凭证/账号问题（人工介入）」
+    与「网络/风控临时拦截（重试）」：前者标 ``session_expired`` 要求重登，
+    后者绝不——重登请求同样会被 WAF 拦，标了只会误导用户。
+    """
+
+
 class DeveloperServicesError(EngineError):
     """developerservices2 返回非 0 结果码。"""
 

@@ -1,0 +1,4 @@
+- insert:
+    - id: magpie-catalog
+      name: '@local/dsh-magpie-catalog'
+      config: {}

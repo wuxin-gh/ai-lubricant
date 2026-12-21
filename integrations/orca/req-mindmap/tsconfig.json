@@ -1,0 +1,12 @@
+{
+  "extends": "./.orca/types/tsconfig.json",
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "jsxImportSource": "react",
+    "typeRoots": ["./.orca/types", "../node_modules/@types", "./node_modules/@types"],
+    "types": ["node", "orca", "orca-worker", "orca-host", "orca-frame", "orca-services", "orca-testing"],
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": true
+  },
+  "include": ["src", "preview/harness.ts"]
+}

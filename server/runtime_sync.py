@@ -11,7 +11,7 @@
 - 启动空窗：调用方负责"先订阅、再全量加载"（见 main.py lifespan）。
 - Redis 不可用：publish/订阅均降级为 no-op，单实例靠直接内存更新照常工作。
 
-事件类型：channel / account / model / metadata / group / apikey / cooldown / proxy / main_config / header_templates / tokenizer_vocab。
+事件类型：channel / account / model / metadata / group / apikey / cooldown / proxy / main_config / header_templates / limit_policy / tokenizer_vocab。
 """
 
 from __future__ import annotations
@@ -40,6 +40,9 @@ EVENT_PROXY = "proxy"
 EVENT_MAIN_CONFIG = "main_config"
 EVENT_HEADER_TEMPLATES = "header_templates"
 EVENT_MODEL_RULE_TEMPLATES = "model_rule_templates"
+# 限流/冷却/冻结策略（provider_limit_policies）变更：所有进程都持有一份策略缓存，
+# 写入口（控制面）落库后必须广播，否则接收端会一直用旧策略（永不主动刷新）。
+EVENT_LIMIT_POLICY = "limit_policy"
 EVENT_CHANNEL_CATALOG = "channel_catalog"
 EVENT_NODE_RELEASE = "node_release"
 EVENT_MOBILE_RELEASE = "mobile_release"
@@ -184,11 +187,18 @@ async def _subscribe_loop() -> None:
 
 
 async def _reconcile_loop(interval_seconds: int = 60) -> None:
+    import sync_registry
+
     while True:
         try:
             await asyncio.sleep(interval_seconds)
             for reconciler in _reconcilers:
                 try:
+                    # 探针门控：未到该实体的间隔、或版本没变时跳过，避免每 60s
+                    # 无条件全量重读。探针失败一律返回 True（退化全量），不会误跳过。
+                    # 未在 sync_registry 登记的 reconciler（如 proxy 对账）恒为 True。
+                    if not await sync_registry.reconcile_due(reconciler):
+                        continue
                     await reconciler()
                 except Exception as exc:
                     logger.warning(f"[runtime_sync] 对账回调失败: {exc}")

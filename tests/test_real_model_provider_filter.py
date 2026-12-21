@@ -260,7 +260,7 @@ def _setup_real_model(monkeypatch, real_filter):
     monkeypatch.setattr(ModelClientPool, "iter_model_candidates", classmethod(_iter))
     monkeypatch.setattr(ModelClientPool, "has_model_route", classmethod(lambda cls, m: m in routes))
     monkeypatch.setattr(ModelClientPool, "_provider_pools", {"p1": _pool("p1", "tagA"), "p2": _pool("p2", "tagB")})
-    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, m: _ret(True)))
+    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, p, m: _ret(True)))
     monkeypatch.setattr(ModelClientPool, "_model_provider_quota_available", classmethod(lambda cls, m, p: True))
     return ModelClientPool
 
@@ -371,6 +371,93 @@ def test_real_model_scheme_fallback_degrades_when_active_channels_unavailable(mo
     )
     assert provider_name == "p2"  # 降级到备用方案 tagB
     assert client.username == "u-p2"
+
+
+def test_real_model_scheme_chain_prefers_remembered_session_route(monkeypatch):
+    """模型策略（真实模型多方案）：记忆在备用方案的渠道上时，下一轮仍先走它，
+    不被激活方案先命中的候选抢走，也不释放记忆。
+    """
+    from limits.manager import begin_routing_redis_scope, end_routing_redis_scope
+    from limits.backend import RedisLimitBackend
+    from rate_limiter import ModelClientPool
+
+    ModelClientPool = _setup_real_model(monkeypatch, ({"tagA"}, set()))
+    # 兼容 source 里新的 include_disabled 关键字（该文件其它用例的 _iter 还没加这个参数）。
+    _orig_iter = ModelClientPool.iter_model_candidates
+    monkeypatch.setattr(
+        ModelClientPool, "iter_model_candidates",
+        classmethod(lambda cls, model_id, include_disabled=False: _orig_iter(model_id)),
+    )
+    # 渠道 p2（tagB）的 spec 允许会话硬钉；p1 不声明。
+    from rate_limiter import AccountState
+
+    class _StickClient(_StubAccountClient):
+        def state(self):
+            return AccountState.AVAILABLE
+        @staticmethod
+        def allow_session_sticky_route(provider, body):
+            return True
+    class _PlainClient(_StubAccountClient):
+        def state(self):
+            return AccountState.AVAILABLE
+    for name, cls in (("p2", _StickClient), ("p1", _PlainClient)):
+        pool = ModelClientPool._provider_pools[name]
+        pool.clients[0] = cls(f"u-{name}", provider_name=name)
+        pool.client_class = cls
+        pool.tool_client = lambda cls=cls, name=name: cls(f"u-{name}", provider_name=name).provider
+    snap = _catalog_snapshot_with_schemes({"m1": _real_row(
+        [
+            {"id": "s1", "name": "高端", "models": ["m1"], "provider_whitelist": ["tagA"], "provider_blacklist": [], "is_backup": False},
+            {"id": "s2", "name": "普通", "models": ["m1"], "provider_whitelist": ["tagB"], "provider_blacklist": [], "is_backup": True},
+        ],
+        "s1",
+        provider_whitelist=["tagA"],
+    )})
+
+    class _FakeRedis:
+        prefix_key = None
+        def __init__(self):
+            self.kv = {}
+        async def set(self, key, value, ex=None, nx=False):
+            self.kv[key] = str(value)
+        async def get(self, key):
+            return self.kv.get(key)
+        async def delete(self, *keys):
+            n = 0
+            for k in keys:
+                if self.kv.pop(k, None) is not None:
+                    n += 1
+            return n
+        async def sadd(self, key, members):
+            self.kv.setdefault(key, set()).update(str(m) for m in members)
+        async def srem(self, key, members):
+            s = self.kv.get(key)
+            if isinstance(s, set):
+                for m in members:
+                    s.discard(str(m))
+        async def smembers(self, key):
+            v = self.kv.get(key)
+            return set(v) if isinstance(v, set) else set()
+        async def scard(self, key):
+            v = self.kv.get(key)
+            return len(v) if isinstance(v, set) else 0
+
+    fake = _FakeRedis()
+    monkeypatch.setattr(RedisLimitBackend, "redis", classmethod(lambda cls: fake))
+    token = begin_routing_redis_scope()
+    try:
+        async def _run_case():
+            await RedisLimitBackend.remember_session_route("sess-1", "p2", "u-p2", "m1", 3600)
+            _, provider_name, client = await ModelClientPool._get_available_client_with_provider(
+                "m1", messages=[], snapshot=snap, session_id="sess-1",
+                request_body={"messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]},
+            )
+            return provider_name, client.username, await RedisLimitBackend.get_session_route("sess-1", "m1")
+        provider_name, username, rec = asyncio.run(_run_case())
+        assert provider_name == "p2" and username == "u-p2"
+        assert rec is not None  # 记忆未被误释放
+    finally:
+        end_routing_redis_scope(token)
 
 
 def test_real_model_scheme_fallback_skips_unmarked_backup_schemes(monkeypatch):

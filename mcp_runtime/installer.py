@@ -169,7 +169,7 @@ def _missing_required_fields(service: dict) -> list[str]:
 async def _discover_tools(service: dict) -> list[dict] | None:
     """经运行时 gateway 真列一次工具。失败返回 None。"""
     try:
-        from agent.mcp_client import MCPManager, MCPServerConfig
+        from agent_service_v2.mcp_client import MCPManager, MCPServerConfig
         from mcp.configuration import configuration_contract  # noqa: F401  保留 import 以确认可达
         name = service["name"]
         # 走运行时 gateway（in-process），与 agent 调用同路径

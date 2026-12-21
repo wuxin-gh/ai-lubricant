@@ -8,7 +8,6 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from .deps import get_current_team_id, get_current_user
 from . import github_recognize
 from .marketplace import config as marketplace_config
-from .marketplace.github import MarketplaceGitHub
 from .marketplace.validator import item_path, safe_item_id, validate_manifest
 from .models import User
 from . import resource_reference_service as references
@@ -28,9 +27,9 @@ async def _market_manifest(module: str, market_id: str) -> dict:
     if not safe:
         raise HTTPException(400, "invalid market id")
     try:
-        data, _sha = await MarketplaceGitHub(marketplace_config.settings).read_json(
-            item_path(module, safe)
-        )
+        from .marketplace.storage import meta_storage
+
+        data, _sha = await meta_storage().read_json(item_path(module, safe))
     except Exception as exc:
         raise HTTPException(502, f"读取市场 manifest 失败: {exc}") from exc
     errors = validate_manifest(module, data)
@@ -89,6 +88,7 @@ async def list_resource_references(
     _: User = Depends(get_current_user),
     team_id: str = Depends(get_current_team_id),
 ) -> dict:
+    """列团队的资源引用（旧表）。``resource_type`` 非法时返回 400。"""
     if resource_type and resource_type not in references.RESOURCE_TYPES:
         raise HTTPException(400, "unsupported resource type")
     return _envelope(await references.list_references(team_id, resource_type))
@@ -100,6 +100,12 @@ async def create_resource_reference(
     user: User = Depends(get_current_user),
     team_id: str = Depends(get_current_team_id),
 ) -> dict:
+    """引用一个市场资源给团队（按 module 分流落实体）。
+
+    Body: ``{"module": "prompts|mcp|skills|plugins", "market_id": ...}``。
+    prompts 落 project_prompt、mcp 要求先完成安装配置（409）、skills/plugins
+    留 manifest 引用本体。市场 manifest 拉取失败 502、校验失败 422。
+    """
     module = str(body.get("module") or "")
     market_id = str(body.get("market_id") or "")
     manifest = await _market_manifest(module, market_id)
@@ -129,6 +135,7 @@ async def delete_resource_reference(
     _: User = Depends(get_current_user),
     team_id: str = Depends(get_current_team_id),
 ) -> dict:
+    """删除团队的资源引用（旧表）。仍有分组授权时 409，需先撤销分配。"""
     try:
         deleted = await references.delete_reference(team_id, resource_id)
     except ValueError as exc:
@@ -169,6 +176,7 @@ async def create_reference_from_resource(
             description=str(resource.get("description") or ""),
             version=str(resource.get("version") or ""),
             created_by=str(user.id),
+            user_id=str(user.id),
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
@@ -412,6 +420,7 @@ async def create_reference_from_github_v2(
             description=description_override,
             version=pin_commit or "",
             created_by=str(user.id),
+            user_id=str(user.id),
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
@@ -428,8 +437,9 @@ async def list_references_v2(
 
     ``resource_type`` 兼容旧枚举：skill → 同时返回 skill、skills（存量集合）与
     plugin（容器插件按子技能展开进技能通道）；project_prompt → prompt。
-    管理端语义：管理员全量、成员按分组授权——走与 resolve 相同的可见性口径
-    （TeamMember 角色 + resource_grants）。
+
+    可见性（2026-11 收敛）：团队共享引用（user_id 为空）全员可见；个人引用仅
+    本人可见；平台管理员全量。分组授权已退役。
     """
     import resource_store
     from .resource_reference_service import _team_is_admin
@@ -450,142 +460,108 @@ async def list_references_v2(
             str(user.id), team_id, resource_type=t, is_admin=is_admin,
         ):
             if row["id"] not in seen:
+                # 前端按钮开关：只有自己的个人引用能「发布」，只有发布者/管理员能「取消发布」。
+                row["can_publish"] = bool(row.get("user_id")) and str(row["user_id"]) == str(user.id)
+                row["can_unpublish"] = (
+                    row.get("user_id") is None
+                    and (is_admin or str(row.get("created_by") or "") == str(user.id))
+                )
                 seen.add(row["id"])
                 rows.append(row)
     return _envelope(rows)
+
+
+@router.post("/v2/references/{reference_id}/publish")
+async def publish_reference_v2(
+    reference_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+    team_id: str = Depends(get_current_team_id),
+) -> dict:
+    """把自己的个人引用发布到团队（全员可见）。
+
+    同一资源只允许一份共享引用：已存在 → 409「该资源已由团队共享，无需重复发布」。
+    """
+    import resource_store
+
+    try:
+        row = await resource_store.publish_reference(team_id, reference_id, str(user.id))
+    except ValueError as exc:
+        if str(exc) == "already_shared":
+            raise HTTPException(409, "该资源已由团队共享，无需重复发布") from exc
+        raise HTTPException(404, "引用不存在或不属于你") from exc
+    await audit_user_action(
+        request, user, "resource.publish",
+        request_body={"reference_id": reference_id}, response={"id": row.get("id")},
+    )
+    return _envelope(row)
+
+
+@router.post("/v2/references/{reference_id}/unpublish")
+async def unpublish_reference_v2(
+    reference_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+    team_id: str = Depends(get_current_team_id),
+) -> dict:
+    """撤销团队共享，资源退回发布者名下。发布者本人或平台管理员可撤。"""
+    import resource_store
+    from .resource_reference_service import _team_is_admin
+
+    is_admin = await _team_is_admin(str(user.id), team_id)
+    try:
+        row = await resource_store.unpublish_reference(
+            team_id, reference_id, str(user.id), is_admin=is_admin
+        )
+    except ValueError as exc:
+        if str(exc) == "not_publisher":
+            raise HTTPException(403, "只有发布者或平台管理员可以取消发布") from exc
+        raise HTTPException(404, "引用不存在或尚未共享") from exc
+    await audit_user_action(
+        request, user, "resource.unpublish",
+        request_body={"reference_id": reference_id}, response={"id": row.get("id")},
+    )
+    return _envelope(row)
 
 
 @router.delete("/v2/references/{reference_id}")
 async def delete_reference_v2(
     reference_id: str,
-    _: User = Depends(get_current_user),
+    request: Request,
+    user: User = Depends(get_current_user),
     team_id: str = Depends(get_current_team_id),
 ) -> dict:
-    """取消团队引用（新表）。有分组授权时 409（先撤授权再删）。"""
-    import resource_store
+    """删除引用。
 
-    try:
-        deleted = await resource_store.delete_reference(team_id, reference_id)
-    except ValueError as exc:
-        if str(exc) == "reference_has_grants":
-            raise HTTPException(409, "资源仍分配给团队分组，请先撤销分配") from exc
-        raise
+    权限（2026-11）：个人引用只有本人（或平台管理员）能删；团队共享引用只有
+    发布者或平台管理员能删。分组授权已退役，不再有「先撤授权再删」的限制。
+    """
+    import resource_store
+    from .resource_reference_service import _team_is_admin
+
+    is_admin = await _team_is_admin(str(user.id), team_id)
+    row = await resource_store.get_reference(team_id, reference_id)
+    if row is None:
+        raise HTTPException(404, "reference not found")
+    if not is_admin:
+        if row.get("user_id"):
+            if str(row["user_id"]) != str(user.id):
+                raise HTTPException(403, "只能删除自己的资源引用")
+        elif str(row.get("created_by") or "") != str(user.id):
+            raise HTTPException(403, "只有发布者或平台管理员可以删除团队共享引用")
+    deleted = await resource_store.delete_reference(team_id, reference_id)
     if not deleted:
         raise HTTPException(404, "reference not found")
+    await audit_user_action(
+        request, user, "resource.delete",
+        request_body={"reference_id": reference_id}, response={"deleted": True},
+    )
     return _envelope({"deleted": True})
 
 
-@router.get("/v2/groups/{group_id}/references")
-async def list_group_references_v2(
-    group_id: str,
-    resource_type: str | None = None,
-    _: User = Depends(get_current_user),
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    """列分组被授权的 v2 引用（新表 resource_grants）。
-
-    ``resource_type`` 兼容旧枚举：skill → 同时返回 skill 与 skills（集合）；
-    project_prompt → prompt。管理端语义：管理员全量、成员按分组授权——
-    走与 resolve 相同的可见性口径（TeamMember 角色 + resource_grants）。
-    """
-    import resource_store
-    from .models import TeamGroup
-
-    # 验证分组是否存在于团队
-    try:
-        group_uuid = uuid.UUID(group_id)
-        team_uuid = uuid.UUID(team_id)
-    except Exception as exc:
-        raise HTTPException(404, "分组不存在") from exc
-    if await TeamGroup.get_or_none(id=group_uuid, team_id=team_uuid, is_deleted=False) is None:
-        raise HTTPException(404, "分组不存在")
-
-    # 获取分组授权的 v2 引用；如果 resource_type 为空或 skill，需合并 skills 集合
-    # 与 plugin 容器（skill 通道混排：单 skill + 存量 skills + 容器插件）。
-    requested = str(resource_type or "").strip()
-    types: list[str] = []
-    if requested:
-        base = {"project_prompt": "prompt"}.get(requested, requested)
-        types.append(base)
-        if base == "skill":
-            types.extend(["skills", "plugin"])
-    rows: list[dict] = []
-    seen: set[str] = set()
-    for t in types:
-        for row in await resource_store.list_group_references(team_id, group_id, resource_type=t):
-            if row["id"] not in seen:
-                seen.add(row["id"])
-                rows.append(row)
-    return _envelope(rows)
-
-
-@router.put("/v2/groups/{group_id}/references")
-async def set_group_references_v2(
-    group_id: str,
-    request: Request,
-    body: dict = Body(...),
-    user: User = Depends(get_current_user),
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    """按类型整组替换分组的 v2 引用授权（新表 resource_grants）。
-
-    Body: ``{"reference_ids": ["<uuid>", ...], "resource_type": "skill|plugin|..."}``。
-    ``resource_type`` 非空时只替换该类型（skill 同时覆盖 skills 集合），不会误清
-    其他类型的授权；缺省为全量替换。引用必须属于本团队，否则 409。
-    """
-    import resource_store
-
-    reference_ids = body.get("reference_ids") if isinstance(body.get("reference_ids"), list) else []
-    # 前端旧枚举 → 新表枚举（project_prompt→prompt；skill 覆盖 skill+skills）。
-    requested = str(body.get("resource_type") or "").strip()
-    store_type = {"project_prompt": "prompt"}.get(requested, requested) or None
-    rows = await resource_store.set_group_grants(
-        team_id=team_id,
-        group_id=group_id,
-        reference_ids=[str(v) for v in reference_ids],
-        created_by=str(user.id),
-        resource_type=store_type,
-    )
-    return _envelope(rows)
-
-
-@router.get("/groups/{group_id}/{resource_type}")
-async def list_group_resource_grants(
-    group_id: str,
-    resource_type: str,
-    _: User = Depends(get_current_user),
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    try:
-        rows = await references.list_group_resources(team_id, group_id, resource_type)
-    except ValueError as exc:
-        raise HTTPException(404, "分组不存在") from exc
-    return _envelope(rows)
-
-
-@router.put("/groups/{group_id}/{resource_type}")
-async def set_group_resource_grants(
-    group_id: str,
-    resource_type: str,
-    request: Request,
-    body: dict = Body(...),
-    user: User = Depends(get_current_user),
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    resource_ids = body.get("resource_ids") if isinstance(body.get("resource_ids"), list) else []
-    try:
-        rows = await references.set_group_resources(
-            team_id, group_id, resource_type, [str(value) for value in resource_ids],
-            created_by=str(user.id),
-        )
-    except ValueError as exc:
-        message = str(exc)
-        if message == "group_not_found":
-            raise HTTPException(404, "分组不存在") from exc
-        if message == "resource_not_referenced":
-            raise HTTPException(409, "只能分配本团队已引用的资源") from exc
-        raise HTTPException(400, message) from exc
-    return _envelope(rows)
+# ── 分组资源授权端点（/v2/groups/{gid}/references、/groups/{gid}/{type}）──────
+# 已于 2026-11 权限收敛批次删除：资源归属改由 resource_references.user_id 表达，
+# 分组不再参与资源授权。
 
 
 @router.get("/effective/{resource_type}")
@@ -594,6 +570,7 @@ async def list_effective_resources(
     user: User = Depends(get_current_user),
     team_id: str = Depends(get_current_team_id),
 ) -> dict:
+    """列调用者可见的生效资源（团队共享 + 自己的个人引用；管理员全量）。"""
     if resource_type not in references.RESOURCE_TYPES:
         raise HTTPException(400, "unsupported resource type")
     rows = await references.visible_references(str(user.id), team_id, resource_type)

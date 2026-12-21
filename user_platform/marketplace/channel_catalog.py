@@ -11,7 +11,6 @@ import datetime as dt
 import json
 from typing import Any, Callable
 
-import aiohttp
 from loguru import logger
 
 from channel import default_config_with_chat_protocols
@@ -21,8 +20,6 @@ from . import config as mp_config
 from .validator import validate_manifest
 
 SNAPSHOT_KEY = "channel_catalog_snapshot"
-MAX_FILE_BYTES = 256 * 1024
-FETCH_TIMEOUT_SECONDS = 20
 DEFAULT_SYNC_SECONDS = 600
 
 _lock = asyncio.Lock()
@@ -308,37 +305,23 @@ async def load_snapshot() -> None:
         logger.info("[channel-catalog] loaded {} remote channels from snapshot", len(_snapshot["remote_items"]))
 
 
-def _raw_url(path: str) -> str:
-    """消费侧 raw 直链：渠道目录是服务端消费（加渠道弹窗读本地缓存），按
-    consumer_settings 的平台渲染——配了 Gitee 镜像即从 Gitee 拉取，未配时坐标
-    回落生产仓库、行为与从前一致。"""
-    from . import urls
-
-    return urls.consumer_raw_url(path)
-
-
 async def _fetch_json(path: str) -> Any:
-    """经 proxy_manager 拉 raw JSON（用资源中心配置的 proxy_id，空=直连）。
+    """按模块绑定的源读 JSON（统一源模型：渠道目录走 channels 模块的源）。
 
-    不再用裸 aiohttp session：浏览器/前端都收口到服务端代理后，后台同步也走同一条
-    出口，避免「配了代理但只有部分链路生效」。proxy_manager 内部已做连接复用，
-    并发拉取仍高效。
+    不再读 consumer raw 坐标；与消费侧写/读共用同一份模块→源配置。size 上限
+    （MAX_FILE_BYTES）与失败语义（非 200 → RuntimeError）沿用旧口径。
     """
-    from providers.proxy_manager import get_proxy_manager
+    from . import storage as mp_storage
+    from .storage import StorageError
 
-    resp = await get_proxy_manager().request(
-        url=_raw_url(path),
-        method="GET",
-        headers={"User-Agent": "ai-lubricant-channel-catalog"},
-        timeout=aiohttp.ClientTimeout(total=FETCH_TIMEOUT_SECONDS),
-        proxy_config_id=mp_config.settings.proxy_id or None,
-    )
-    if resp.status != 200:
-        raise RuntimeError(f"{path} returned HTTP {resp.status}")
-    raw = await resp.read()
-    if len(raw) > MAX_FILE_BYTES:
-        raise RuntimeError(f"{path} exceeds {MAX_FILE_BYTES} bytes")
-    return json.loads(raw.decode("utf-8"))
+    module = "channels"
+    factory = getattr(mp_storage, "module_storage", None)
+    try:
+        inst = factory(module) if factory is not None else mp_storage.meta_storage()
+        data, _sha = await inst.read_json(path, use_cache=False)
+    except StorageError as exc:
+        raise RuntimeError(str(exc)) from exc
+    return data
 
 
 def _manifest_entry(manifest: dict[str, Any]) -> dict[str, Any]:

@@ -171,8 +171,10 @@ def _parse_ts(value: Any) -> datetime | None:
 
 # ── 探针复用与预算护栏 ───────────────────────────────────────────────────────
 # 探针（git-trees + contents，每条 1-10 次 API）是配额大头：一轮全量同步轻易打穿
-# 认证 5000 次/小时，把上传/发布挤成 403。三道防线：没变化的条目零网络复用上轮
-# 探针；探针前查免费端点 /rate_limit，余量不足只同步元数据；真撞限流由熔断停轮。
+# 认证 5000 次/小时，把上传/发布挤成 403。四道防线：没变化的条目零网络复用上轮
+# 探针（死仓 404 类错误按稳态缓存、仅浏览榜放宽年龄上限）；探针前查免费端点
+# /rate_limit，余量低于保留线只同步元数据；轮中每 N 条复查一次，跌破保留线立即
+# 收手（把配额留给上传/发布）；真撞限流由熔断停轮。
 
 
 def _probe_reuse_max_age_days() -> float:
@@ -183,30 +185,74 @@ def _probe_reuse_max_age_days() -> float:
         return 7.0
 
 
-def _probe_min_budget() -> int:
-    """探针前要求的最小 API 余量；低于则本轮不新探（元数据同步照常）。"""
+def _probe_browse_max_age_days() -> float:
+    """仅浏览榜（frameworks/research）的探针年龄上限（天）。
+
+    这两榜不可安装，探针只为刷 stack/标签，不值得每周全量重探（曾经的死循环：
+    它们总排在轮次末尾探不到 → 越攒越陈 → 某轮攒出两千条全量重探直接打穿配额）。
+    """
     try:
-        return max(0, int(os.getenv("LEADERBOARD_PROBE_MIN_BUDGET", "500")))
+        return max(0.0, float(os.getenv("LEADERBOARD_PROBE_BROWSE_MAX_AGE_DAYS", "30")))
     except ValueError:
-        return 500
+        return 30.0
 
 
-def _probe_reusable(hint: dict | None, external: dict) -> bool:
-    """上轮探针能否零网络复用：上游 ``updated_at`` 没变 + 探针健康 + 未超龄。
+def _probe_check_every() -> int:
+    """轮中保留额度复查间隔：每 N 条新探查一次 /rate_limit（免费端点，不计配额）。"""
+    try:
+        return max(1, int(os.getenv("LEADERBOARD_PROBE_CHECK_EVERY", "25")))
+    except ValueError:
+        return 25
+
+
+def _probe_min_budget() -> int:
+    """探针为其他用途保留的配额线：余量低于此值不新探（轮前预检与轮中复查共用）。
+
+    这是「每小时给别处留量」的旋钮——发行仓读取、发包上传、市场仓库读写与探针
+    共用一个 token，探针最多把余量烧到保留线为止。撞线时探针转「只同步元数据」，
+    下一轮自动续探（复用规则保证探过的不再探）。
+    """
+    try:
+        return max(0, int(os.getenv("LEADERBOARD_PROBE_MIN_BUDGET", "1000")))
+    except ValueError:
+        return 1000
+
+
+def _probe_age_caps() -> tuple[float, float]:
+    """(可安装榜, 仅浏览榜) 的探针年龄上限。全局逃生门 =0 时两者一齐归 0。"""
+    global_cap = _probe_reuse_max_age_days()
+    browse_cap = _probe_browse_max_age_days() if global_cap > 0 else 0.0
+    return global_cap, browse_cap
+
+
+# 探针错误里「仓库没了」类是稳态事实：404（已删/转私）、410（Gone）、451（DMCA）。
+# 上游榜单不更新它的 updated_at（=不换址不复活）就重探不出新信息，按稳态缓存。
+_PERMANENT_PROBE_ERROR_RE = re.compile(r"^HTTP (404|410|451)\b")
+
+
+def _probe_reusable(hint: dict | None, external: dict, *, max_age_days: float | None = None) -> bool:
+    """上轮探针能否零网络复用：探针可缓存 + 未超龄 + 上游 ``updated_at`` 没变。
 
     探针结果是 repo 状态的纯函数——上游没动就没有信息可刷新；上游真动而榜单
     ``updated_at`` 滞后的，由年龄上限兜底（超龄强制重探）。
+
+    ``max_age_days``：调用方按 board 传年龄上限（仅浏览榜放宽）；None 用全局默认。
+
+    错误探针的缓存口径：仓库消失类（HTTP 404/410/451）随年龄与上游变化一起缓存；
+    其余错误（限流、403、5xx、限流渲染文案等瞬态/不明原因）永远重试。
     """
     if not isinstance(hint, dict):
         return False
-    if hint.get("probe_error"):
-        return False  # 上轮探针失败（含限流）的条目永远重试
-    if _probe_reuse_max_age_days() <= 0:
+    error = str(hint.get("probe_error") or "")
+    if error and not _PERMANENT_PROBE_ERROR_RE.match(error):
+        return False  # 瞬态失败（含限流）的条目永远重试
+    cap = _probe_reuse_max_age_days() if max_age_days is None else max_age_days
+    if cap <= 0:
         return False
     ts = _parse_ts(hint.get("fetched_at"))
     if ts is None:
         return False
-    if (datetime.now(timezone.utc) - ts).total_seconds() > _probe_reuse_max_age_days() * 86400:
+    if (datetime.now(timezone.utc) - ts).total_seconds() > cap * 86400:
         return False
     return str(hint.get("upstream_updated_at") or "") == str(external.get("upstream_updated_at") or "")
 
@@ -489,7 +535,9 @@ async def sync_once(
             errors: list[str] = []
             rate_limited_msg = ""
             reused = probed = budget_skipped = 0
-            # 探针预算预检：/rate_limit 免费端点。余量不足时本轮只同步元数据
+            probes_since_check = 0
+            global_cap, browse_cap = _probe_age_caps()
+            # 探针预算预检：/rate_limit 免费端点。余量低于保留线时本轮只同步元数据
             # （有旧 probe 由 upsert 保留规则原样带回），探针留给下轮——避免把
             # 配额烧在批量探测上，把额度留给真正需要的上传/发布。
             probe_budget_ok = True
@@ -498,7 +546,7 @@ async def sync_once(
                 probe_budget_ok = False
                 _log(
                     "skip",
-                    f"GitHub API 余量 {remaining}（阈值 {_probe_min_budget()}），本轮跳过新探针只同步元数据",
+                    f"GitHub API 余量 {remaining}（保留线 {_probe_min_budget()}），本轮跳过新探针只同步元数据",
                 )
                 logger.warning("[leaderboard] probe budget low: remaining {}", remaining)
             # 复用快照：上轮探针的轻量投影，零网络复用判定依据。
@@ -506,6 +554,8 @@ async def sync_once(
             async with aiohttp.ClientSession(timeout=_FETCH_TIMEOUT) as session:
                 for board in boards:
                     path = BOARD_FILES[board]
+                    # 仅浏览榜的探针年龄上限放宽（见 _probe_browse_max_age_days）。
+                    board_cap = browse_cap if board in _BROWSE_ONLY_BOARDS else global_cap
                     _log("fetch", f"拉取 board {board}（{path}）")
                     _progress.update({"phase": "fetch", "current_item": board})
                     try:
@@ -543,7 +593,7 @@ async def sync_once(
                         hit_rate_limit = ""
                         try:
                             from . import leaderboard_probe
-                            if _probe_reusable(hint, external):
+                            if _probe_reusable(hint, external, max_age_days=board_cap):
                                 # 上游没变 + 上轮探针健康且未超龄：零网络复用。probe 本体
                                 # 不带进 external_data——upsert ON CONFLICT 保留规则把行里旧
                                 # probe 自动移植；stack/tags 顺带带回写列。
@@ -567,6 +617,20 @@ async def sync_once(
                                     item["external_data"].pop("probe", None)
                                     item["stack"] = prev_stack
                                     item["stack_tags"] = prev_tags
+                                # 保留额度复查（免费端点，每 N 条一次）：余量跌破保留线立即
+                                # 转「只同步元数据」，不让探针一路烧到 0 才被 403 熔断——
+                                # 那之后连取 board 都会 403，上传/发布也被连累。
+                                probes_since_check += 1
+                                if probe_budget_ok and probes_since_check >= _probe_check_every():
+                                    probes_since_check = 0
+                                    left = await _probe_budget_remaining(proxy_id)
+                                    if left is not None and left < _probe_min_budget():
+                                        probe_budget_ok = False
+                                        _log(
+                                            "skip",
+                                            f"GitHub API 余量 {left}（保留线 {_probe_min_budget()}），本轮停止新探针只同步元数据",
+                                        )
+                                        logger.warning("[leaderboard] probe reserve hit: remaining {}", left)
                             if overwrite_on:
                                 await store.upsert_item(
                                     item,

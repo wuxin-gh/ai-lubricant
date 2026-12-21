@@ -72,10 +72,18 @@ EVENT_CAPABILITIES_CHANGED = "capabilities-changed"
 # 网页不必等下次 register 即可看到实时开关状态。v0 专用，未在 spec §9 列出但走
 # 同一 event 前向兼容铰链（未知 kind 忽略），旧服务端收到不会报错。
 EVENT_DEVICE_STATUS = "device_status"
+# 安装任务进度推送（install_apk 是异步命令：ack 立即返回，进度靠本事件上报）。
+# 与 device_status 同一前向兼容铰链；旧服务端/旧 App 收到未知 kind 直接忽略。
+EVENT_INSTALL_PROGRESS = "install_progress"
 
 # ── 命令词汇表（spec §8）────────────────────────────────────────────────────
 # 服务端不得下发设备未在 capabilities 里声明的 cmd；真下发了设备会回
 # unsupported。这个元组是"协议认识哪些命令"的单一来源，工具定义从它派生。
+# 16 条 v0 核心 + 2 条无特权扩展（get_foreground_app / open_url）+ 3 条安装/卸载
+# （install_apk / install_status / uninstall_app）+ 5 条 adb 独占（2026-11 节点
+# adb 链路恢复，App 自连 127.0.0.1:5555 就绪才声明）+ 3 条录屏（screen_record_*，
+# 走 adb shell screenrecord，同样 adb 门控）。
+# 两端（Android Capabilities.ALL、iOS caps.All）与本元组必须同步，加命令一次改五处。
 COMMANDS: tuple[str, ...] = (
     "get_screen_state",
     "tap",
@@ -93,7 +101,33 @@ COMMANDS: tuple[str, ...] = (
     "press_recents",
     "open_app",
     "list_apps",
+    "get_foreground_app",
+    "open_url",
+    # ── 安装/卸载（两端设备都实现，不依赖 adb）────────────────────────────────
+    # 线上下发的命令名仍是 install_apk（设备端 dispatch 表按此名注册，见 spec
+    # §8.9）；面向 MCP 的工具名是 install_app，由 device_control_plugin 翻译参数
+    # （url → apk_url），不要改这里的线上词汇。
+    # install_status 保留在协议词汇表里供网页控制台轮询安装任务态，但不再作为
+    # MCP 工具暴露（MCP 面收敛为 18 公共命令 + install_app + uninstall_app）。
+    "install_apk",
+    "install_status",
+    "uninstall_app",
+    # ── adb 独占（App 自连 adb 就绪才声明；not_ready 可重试）──────────────────
+    "shell",
+    "set_device_setting",
+    "grant_permission",
+    "push_file",
+    # ── 录屏（adb shell screenrecord；异步 job，screen_record_status 轮询）────
+    "screen_record_start",
+    "screen_record_stop",
+    "screen_record_status",
 )
+
+# shell 白名单（spec §8.9）：与 Android CommandHandlers.SHELL_WHITELIST 同步。
+SHELL_WHITELIST: frozenset[str] = frozenset({"pm", "settings", "input", "wm", "svc", "dumpsys"})
+
+# 录屏产物事件（screen_record_start 异步 job 的进度帧 kind）。
+EVENT_RECORD_PROGRESS = "screen_record_progress"
 
 # press_key 的取值（spec §8.6）。音量/电源键在 v0 故意排除。
 PRESS_KEYS: tuple[str, ...] = (
@@ -110,8 +144,12 @@ PRESS_KEYS: tuple[str, ...] = (
     "dpad_center",
 )
 
-# 只读命令：spec §5 要求设备串行化所有会改 UI 状态的命令，这两个例外可并发。
-READ_ONLY_COMMANDS: frozenset[str] = frozenset({"get_screen_state", "list_apps"})
+# 只读命令：spec §5 要求设备串行化所有会改 UI 状态的命令，这几个例外可并发。
+# get_foreground_app 只读一个 volatile 字段、open_url 会拉起浏览器（属变更类，
+# 必须占串行锁），所以只前者入列。install_status 读安装任务态，同为只读。
+READ_ONLY_COMMANDS: frozenset[str] = frozenset(
+    {"get_screen_state", "list_apps", "get_foreground_app", "install_status", "screen_record_status"}
+)
 
 
 def clamp_call_timeout(ms: int | None) -> int:
@@ -262,6 +300,8 @@ __all__ = [
     "SCHEME_TOKEN",
     "EVENT_CONTROL_REVOKED",
     "EVENT_CAPABILITIES_CHANGED",
+    "EVENT_DEVICE_STATUS",
+    "EVENT_INSTALL_PROGRESS",
     "COMMANDS",
     "PRESS_KEYS",
     "READ_ONLY_COMMANDS",

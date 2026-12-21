@@ -149,3 +149,112 @@ def test_record_account_success_triggers_unfreeze(monkeypatch):
     ModelClientPool.record_account_success("custom", "acct1", "m1")
 
     assert client._cooldown_until == 0
+
+
+# ==================== 模型级 quota 冻结的签到恢复（2026-11-08 死锁定案）====================
+# 上游 1005/402 → 模型级永久冻结（category=quota），旧实现签到成功只查账号级桶与
+# 条件态桶，模型级桶看不见 → 额度恢复后模型永远冻死（zcode 多套餐 / autoclaw 积分
+# 不足双实锤）。定案：恢复挂签到/同步/领取等「不带 model_id 的成功路径」。
+
+
+def test_checkin_clears_model_level_quota_freeze():
+    """签到成功（不带 model_id）→ 模型级 quota 永久冻结一并解除。"""
+    _reset_mirror()
+    pool, client = _make_pool()
+    client.freeze(kind="account_model", model_id="GLM-5.3-Flash", seconds=None,
+                  reason="ZCode 模型额度告罄", category="quota")
+
+    changed = pool.clear_runtime_freeze_on_success("acct1")
+
+    assert changed is True
+    assert not client.is_model_frozen("GLM-5.3-Flash")
+
+
+def test_checkin_keeps_model_quota_free_freeze():
+    """免费额度（category=model_quota）：积分同步/签到成功**不解除**。
+
+    autoclaw GLM-5.3 免费额度耗尽后上游 403「free quota used up」，与积分钱包两套
+    体系——积分回正也顶不上。若被成功路径清掉，选路会重新选中又 403，FREEZE↔CLEAR
+    抽搐。必须保留，只由手动解冻/模型删除清除。
+    """
+    _reset_mirror()
+    pool, client = _make_pool()
+    client.freeze(kind="account_model", model_id="glm-5.3", seconds=None,
+                  reason="AutoClaw 模型免费额度已用完（订阅会员或换号后恢复）",
+                  category="model_quota")
+
+    changed = pool.clear_runtime_freeze_on_success("acct1")
+
+    assert changed is False
+    assert client.is_model_frozen("glm-5.3")
+
+
+def test_checkin_clears_quota_but_keeps_model_quota_together():
+    """同账号混有 quota 与 model_quota 两个模型冻结：只清 quota，保留 model_quota。"""
+    _reset_mirror()
+    pool, client = _make_pool()
+    client.freeze(kind="account_model", model_id="zcode-ok", seconds=None,
+                  reason="quota", category="quota")
+    client.freeze(kind="account_model", model_id="glm-5.3", seconds=None,
+                  reason="free quota", category="model_quota")
+
+    changed = pool.clear_runtime_freeze_on_success("acct1")
+
+    assert changed is True
+    assert not client.is_model_frozen("zcode-ok")
+    assert client.is_model_frozen("glm-5.3")
+
+
+def test_checkin_keeps_non_quota_model_freeze():
+    """普通规则/临时模型冻结不由成功路径清——它们自己会到期。"""
+    _reset_mirror()
+    pool, client = _make_pool()
+    client.freeze(kind="account_model", model_id="m-temp", seconds=300,
+                  reason="channel rule", category="temporary")
+    client.freeze(kind="account_model", model_id="m-rule", seconds=300, reason="rule")
+
+    changed = pool.clear_runtime_freeze_on_success("acct1")
+
+    assert changed is False
+    assert client.is_model_frozen("m-temp")
+    assert client.is_model_frozen("m-rule")
+
+
+def test_checkin_clears_legacy_quota_freeze_by_reason():
+    """旧 Redis 值回灌的条目没有 category：reason 带「额度」字样按额度语义兜底识别。"""
+    _reset_mirror()
+    pool, client = _make_pool()
+    client.freeze(kind="account_model", model_id="GLM-5.3", seconds=None,
+                  reason="ZCode 模型额度告罄（GLM-5.3，HTTP 403）：exceed quota limit")
+
+    changed = pool.clear_runtime_freeze_on_success("acct1")
+
+    assert changed is True
+    assert not client.is_model_frozen("GLM-5.3")
+
+
+def test_checkin_keeps_legacy_freeze_without_quota_reason():
+    """无 category 且 reason 与额度无关 → 不动（普通规则冻结语义）。"""
+    _reset_mirror()
+    pool, client = _make_pool()
+    client.freeze(kind="account_model", model_id="m1", seconds=None, reason="server error storm")
+
+    changed = pool.clear_runtime_freeze_on_success("acct1")
+
+    assert changed is False
+    assert client.is_model_frozen("m1")
+
+
+def test_success_on_one_model_keeps_other_quota_freezes():
+    """带 model_id 的请求成功路径只清成功模型，其余模型级额度冻结保留（原语义不变）。"""
+    _reset_mirror()
+    pool, client = _make_pool()
+    client.freeze(kind="account_model", model_id="m1", seconds=300)
+    client.freeze(kind="account_model", model_id="m2", seconds=None,
+                  reason="quota", category="quota")
+
+    changed = pool.clear_runtime_freeze_on_success("acct1", "m1")
+
+    assert changed is True
+    assert not client.is_model_frozen("m1")
+    assert client.is_model_frozen("m2")

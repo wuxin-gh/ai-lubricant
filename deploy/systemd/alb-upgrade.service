@@ -5,8 +5,8 @@
 # 新文件的乱字节）。每次 tick 都从 current 重读最新脚本——新版脚本若写坏，
 # 本轮已成功的升级不受影响，下一轮退化（timer 兜底 + 人工 git checkout 修复）。
 [Unit]
-Description=Ai Lubricant 服务端升级执行器
-After=alb-node.service
+Description=灵枢 服务端升级执行器
+After=alb-main.service
 
 [Service]
 Type=oneshot

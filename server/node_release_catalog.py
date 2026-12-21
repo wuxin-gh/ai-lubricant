@@ -11,11 +11,9 @@ from __future__ import annotations
 import asyncio
 import copy
 import datetime as _dt
-import json
 import os
 from typing import Any
 
-import aiohttp
 from loguru import logger
 
 from db import PostgresClient
@@ -23,8 +21,6 @@ from user_platform.marketplace import config as mp_config
 from user_platform.marketplace.validator import validate_node_release
 
 SNAPSHOT_KEY = "node_release_snapshot"
-MAX_FILE_BYTES = 256 * 1024
-FETCH_TIMEOUT_SECONDS = 20
 DEFAULT_SYNC_SECONDS = 600
 
 _lock = asyncio.Lock()
@@ -80,12 +76,6 @@ async def apply_release(release: dict[str, Any], *, publish: bool = True) -> dic
         await runtime_sync.publish(runtime_sync.EVENT_NODE_RELEASE, "__all__")
     logger.info("[node-release] applied market release version={}", _snapshot.get("version") or "(empty)")
     return copy.deepcopy(_snapshot)
-
-
-def _raw_url() -> str:
-    from user_platform.marketplace import urls
-
-    return urls.consumer_raw_url("node-releases/version.json")
 
 
 def _asset_version(asset: dict, fallback: str) -> str:
@@ -181,9 +171,17 @@ def node_upgrade_status(
     runtime_current = _clean_version(current_runtime_version)
 
     node_needs = bool(node_latest) and node_current != node_latest
+    # runtime 未安装（current 空）必须判「需要升级」：这是唯一的安装入口信号。
+    # 跟随节点线的兜底只该管「版本空间不可比」（存量 semver），不该管「缺失」——
+    # 否则节点程序已最新的节点，runtime 缺失会被判成不需要，升级卡整块隐藏，
+    # 用户面对一个没有按钮的「未安装」死局（实测 node-04dea00b 卡在这里）。
+    # latest 缺失（该版本未提供 runtime 资产）时同样报需要：升级弹窗会如实展示
+    # 「该版本未提供」，按钮禁用，比整块消失好。
+    if not runtime_current:
+        runtime_needs = True
     # runtime 与 latest 都在发布号空间才直接比；存量节点上报 semver（0.6.0）时跟随
     # 节点程序线（同源发布）——节点已最新就不报 runtime 升级，节点要升就一起升。
-    if _is_release_tag(runtime_current) and _is_release_tag(runtime_latest):
+    elif _is_release_tag(runtime_current) and _is_release_tag(runtime_latest):
         runtime_needs = bool(runtime_latest) and runtime_current != runtime_latest
     else:
         runtime_needs = node_needs
@@ -248,22 +246,21 @@ async def _render_from_store() -> dict[str, Any]:
 
 
 async def _fetch_from_repo() -> dict[str, Any]:
-    """只读部署：从仓库 raw 拉 version.json（仓库已 exclude test，自然不含测试版）。"""
-    from providers.proxy_manager import get_proxy_manager
+    """只读部署：从 node-versions 模块绑定的源读 version.json（统一源模型；
+    仓库已 exclude test，自然不含测试版）。读失败抛 RuntimeError（严格不兜底）。"""
+    from user_platform.marketplace import storage as mp_storage
+    from user_platform.marketplace.storage import StorageError
 
-    resp = await get_proxy_manager().request(
-        url=_raw_url(),
-        method="GET",
-        headers={"User-Agent": "ai-lubricant-node-release"},
-        timeout=aiohttp.ClientTimeout(total=FETCH_TIMEOUT_SECONDS),
-        proxy_config_id=mp_config.settings.proxy_id or None,
-    )
-    if resp.status != 200:
-        raise RuntimeError(f"version.json returned HTTP {resp.status}")
-    raw = await resp.read()
-    if len(raw) > MAX_FILE_BYTES:
-        raise RuntimeError(f"version.json exceeds {MAX_FILE_BYTES} bytes")
-    return json.loads(raw.decode("utf-8"))
+    path = "node-releases/version.json"
+    factory = getattr(mp_storage, "module_storage", None)
+    try:
+        inst = factory("node-versions") if factory is not None else mp_storage.meta_storage()
+        data, _sha = await inst.read_json(path, use_cache=False)
+    except StorageError as exc:
+        raise RuntimeError(str(exc)) from exc
+    if not isinstance(data, dict):
+        raise RuntimeError("version.json 不是对象")
+    return data
 
 
 async def refresh(*, publish: bool = True) -> dict[str, Any]:

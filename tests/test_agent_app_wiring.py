@@ -39,10 +39,10 @@ def test_main_app_includes_cdp_chat_routes():
 
 
 def test_agent_package_exports_phase1_public_symbols():
-    import agent
-    from agent.agent_main import GenericAgent
-    from agent.api import router
-    from agent.config import AgentConfig
+    from agent_service_v2 import __init__ as agent
+    from agent_service_v2.agent_main import GenericAgent
+    from agent_service_v2.api import router
+    from agent_service_v2.config import AgentConfig
 
     assert agent.router is router
     assert agent.GenericAgent is GenericAgent

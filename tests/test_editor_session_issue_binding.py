@@ -135,8 +135,14 @@ def _install_basic(monkeypatch, *, issue=None, duplicate=None, session=SESSION_R
     monkeypatch.setattr(nodes_service.nodes_service, "user_can_use_node", user_can_use_node)
 
     # _editor_llm_config reaches into PostgresClient.get_api_key_by_id.
+    # 新口径：项目内会话的父 Key 必须归属同一项目（带 project_id）。
     async def get_api_key_by_id(_key_id):
-        return {"id": PARENT_KEY_ID, "key": "sk-parent", "disabled": False}
+        return {
+            "id": PARENT_KEY_ID,
+            "key": "sk-parent",
+            "disabled": False,
+            "project_id": str(EDITOR["project_id"]),
+        }
 
     monkeypatch.setattr(routes_editors.PostgresClient, "get_api_key_by_id", get_api_key_by_id)
 

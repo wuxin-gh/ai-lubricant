@@ -99,6 +99,24 @@ class AgentSkillVersion(Model):
 # The Agent↔Skill binding table (``mc_agent_skill_bindings``) was removed:
 # GenericAgent resource delivery goes through AgentSop and never installs
 # Skills. The Skill catalog above stays: it powers the resource center.
+#
+# 2026-11-03 复活（Skill 转正）：SOP→Skill 转换后，运行时改为消费 Skill 库，
+# Agent 与 Skill 的绑定（能力面板勾选）需要自己的绑定表。与 AgentSopBinding
+# 同构：一条绑定一行，enabled 开关；语义从「装包」变为「物化进 agent 记忆」。
+class AgentSkillBinding(Model):
+    """Agent selection of one Skill (from the Skill catalog)."""
+
+    id = fields.UUIDField(pk=True)
+    agent_id = fields.IntField()
+    skill_id = fields.UUIDField()
+    enabled = fields.BooleanField(default=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:
+        table = "mc_agent_skill_bindings"
+        unique_together = (("agent_id", "skill_id"),)
+        indexes = (("agent_id", "enabled"), ("skill_id",))
 
 
 class AgentSop(Model):
@@ -112,6 +130,9 @@ class AgentSop(Model):
     name = fields.CharField(max_length=255)
     description = fields.TextField(null=True)
     file_ref = fields.CharField(max_length=512, unique=True)
+    # 技能分类（browser/memory/mcp/review/delegation/planning/automation/ops/
+    # failure/meta）：能力面板按分类分组展示。自定义技能可空（归到「其他」）。
+    category = fields.CharField(max_length=32, default="")
     scope_type = fields.CharField(max_length=16, default="global")
     scope_id = fields.CharField(max_length=64, default="global")
     created_by = fields.UUIDField(null=True)

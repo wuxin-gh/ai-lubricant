@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Magpie catalogue">
+  <rect x="4" y="8" width="56" height="48" rx="9" fill="#1f2430"/>
+  <rect x="12" y="17" width="22" height="5" rx="2.5" fill="#7cc4ff"/>
+  <rect x="12" y="29" width="34" height="4" rx="2" fill="#8b93a1"/>
+  <rect x="12" y="39" width="28" height="4" rx="2" fill="#8b93a1"/>
+  <circle cx="48" cy="44" r="7" fill="none" stroke="#7fd1a0" stroke-width="3"/>
+  <path d="M53 49l5 5" stroke="#7fd1a0" stroke-width="3" stroke-linecap="round"/>
+</svg>

@@ -26,6 +26,9 @@ class Project(Model):
     description = fields.TextField(null=True)
     platform = fields.CharField(max_length=32, null=True)  # GitPlatform
     repo_url = fields.CharField(max_length=512, null=True)
+    # 展示图标：lucide 预设名（前端 project-icon.tsx 的 PROJECT_ICON_PRESETS）或
+    # 图片 URL/dataURL；null = 回退默认图标。创建与编辑弹框均可改。
+    icon = fields.CharField(max_length=255, null=True)
     branch = fields.CharField(max_length=255, null=True)
     git_identity_id = fields.UUIDField(null=True)
     env_variables = fields.JSONField(null=True)
@@ -35,6 +38,19 @@ class Project(Model):
     # 团队共享：true 时同 team 成员可访问（read_write）；false 仅 owner + 显式协作者。
     is_team_shared = fields.BooleanField(default=False)
     team_id = fields.UUIDField(null=True)
+    # 自定义属性定义（交付流程的「环节」由此表达）：[{key,label,type,enum?,order}]。
+    # type ∈ select|text|number；select 带 enum（有序选项表）。任务在
+    # custom_props.attrs 里按 key 存值；创建/详情/列表与派发上下文都读这份定义。
+    custom_attrs = fields.JSONField(null=True)
+    # ── Wiki（知识库维度）项目级配置 ───────────────────────────────
+    # wiki 直接绑项目（无独立「知识库」容器）。embedding 用于页面/分块向量化；
+    # ai_* 用于「AI 分析」按钮生成页面属性（summary/tags/keywords/FP/ownership）。
+    # 均为模型名 + api_keys.id 引用（明文 key 不落项目行）；NULL = 未配置。
+    wiki_embedding_model = fields.CharField(max_length=64, null=True)
+    wiki_embedding_dim = fields.IntField(null=True)
+    wiki_embedding_api_key_id = fields.IntField(null=True)
+    wiki_ai_model = fields.CharField(max_length=64, null=True)
+    wiki_ai_api_key_id = fields.IntField(null=True)
     created_at = fields.DatetimeField(auto_now_add=True)
     updated_at = fields.DatetimeField(auto_now=True)
 

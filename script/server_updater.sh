@@ -4,11 +4,13 @@
 # 由 alb-upgrade.path（标记文件变更即触发）或 alb-upgrade.timer（30s 兜底）拉起，
 # ExecStart 先把本脚本 cp 到 /tmp 再执行，防翻指针时自我替换竞态。
 #
-# 职责：认领标记 → venv/pip 装依赖 → 翻 current 软链 → 顺序重启三服务 →
+# 职责：认领标记 → venv/pip 装依赖 → 翻 current 软链 → 顺序重启服务 →
 #       健康验证 → 失败回切旧版 → GC 旧 release。全程写 upgrade_state.json 供
 #       管理端轮询（cloning/clone_done 由 web 写，installing 之后由本脚本写）。
 #
-# 切换铁律（DEPLOY.md）：控制面（alb-node）先行健康，再动主服务（alb-main）。
+# 重启顺序（2026-10-27 变更）：控制面（`python -m node_server`，h2c）不再是独立
+# systemd 单元——它由主服务（alb-main）作为子进程拉起并监管。所以「切换铁律」
+# 收敛为：**先重启 alb-main（控制面随它一起换新），健康后重启 alb-tunnel**。
 # 断电矩阵：venv/pip 中断电 → current 仍在旧版，开机起完整旧版；翻指针后断电 →
 # 开机起完整新版（venv 已装毕），自愈分支（target==current）补写 env + 重启收敛。
 #
@@ -28,11 +30,13 @@ CURRENT_LINK="${SERVER_CURRENT_LINK:-/opt/ai-lubricant/current}"
 SHARED_DIR="${SERVER_SHARED_DIR:-/opt/ai-lubricant/shared}"
 LOG_FILE="${SERVER_UPGRADE_LOG:-$SHARED_DIR/logs/upgrade.log}"
 ALB_ENV="$SHARED_DIR/alb.env"
+# 已退役：控制面不再是独立单元（由 alb-main 子进程监管）。保留变量仅为兼容既有
+# 部署机上的 ALB_NODE_SERVICE 环境变量，不再用于 systemctl。
 NODE_SVC="${ALB_NODE_SERVICE:-alb-node}"
 MAIN_SVC="${ALB_MAIN_SERVICE:-alb-main}"
 TUNNEL_SVC="${ALB_TUNNEL_SERVICE:-alb-tunnel}"
 MAIN_PORT="${ALB_MAIN_PORT:-8001}"
-NODE_PORT="${ALB_NODE_PORT:-8003}"
+NODE_PORT="${ALB_NODE_PORT:-8001}"   # 控制面已并入主进程，健康验证复用主端口
 TUNNEL_PORT="${ALB_TUNNEL_PORT:-8004}"
 PIP_INDEX="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
 HEALTH_HOST="${SERVER_UPGRADE_HEALTH_HOST:-127.0.0.1}"
@@ -114,29 +118,31 @@ _refresh_app_version() {  # $1 = tag
 }
 
 _restart_services() {
-  _log "重启服务：$NODE_SVC → $MAIN_SVC + $TUNNEL_SVC"
+  # 控制面已并入主服务进程（D1，单端口 /ws/node），重启 alb-main 即一起换新；
+  # tunnel 经控制面下发穿透启停，排在主服务健康之后。
+  _log "重启服务：$MAIN_SVC（含控制面）→ $TUNNEL_SVC"
   if [ "$DRY_RUN" = "1" ]; then
-    _log "[dry-run] systemctl restart $NODE_SVC; 等 :$NODE_PORT/health; systemctl restart $MAIN_SVC $TUNNEL_SVC"
+    _log "[dry-run] systemctl restart $MAIN_SVC; 等 :$MAIN_PORT/mcp/health; systemctl restart $TUNNEL_SVC"
     return 0
   fi
-  systemctl restart "$NODE_SVC" || { _log "✗ $NODE_SVC 重启失败"; return 1; }
-  # 控制面先行健康（切换铁律：绝不让两个 Registry 同时下发；重建=停旧起新）
+  systemctl restart "$MAIN_SVC" || { _log "✗ $MAIN_SVC 重启失败"; return 1; }
+  # 等主服务健康（控制面随主服务一起起，健康端点即主服务端点），再动 tunnel。
   local i=0
-  until curl -sf "http://$HEALTH_HOST:$NODE_PORT/health" >/dev/null 2>&1; do
-    i=$((i+1)); [ "$i" -ge "$HEALTH_TIMEOUT" ] && { _log "✗ $NODE_SVC 健康超时"; return 1; }
+  until curl -sf "http://$HEALTH_HOST:$MAIN_PORT/mcp/health" >/dev/null 2>&1; do
+    i=$((i+1)); [ "$i" -ge "$HEALTH_TIMEOUT" ] && { _log "✗ 主服务健康超时"; return 1; }
     sleep 2
   done
-  systemctl restart "$MAIN_SVC" "$TUNNEL_SVC" || { _log "✗ 主服务重启失败"; return 1; }
+  systemctl restart "$TUNNEL_SVC" || { _log "✗ tunnel 重启失败"; return 1; }
 }
 
 _verify_health() {
   if [ "$DRY_RUN" = "1" ]; then
-    _log "[dry-run] 将轮询 :$MAIN_PORT/mcp/health 与 :$TUNNEL_PORT/ready（各 ${HEALTH_TIMEOUT}s）"
+    _log "[dry-run] 将轮询 :$TUNNEL_PORT/ready（${HEALTH_TIMEOUT}s）"
     return 0
   fi
-  sleep 5   # 给 uvicorn 起时间
+  # main（含控制面）已在 _restart_services 里轮询过；这里只兜 tunnel。
   local url i
-  for url in "http://$HEALTH_HOST:$MAIN_PORT/mcp/health" "http://$HEALTH_HOST:$TUNNEL_PORT/ready"; do
+  for url in "http://$HEALTH_HOST:$TUNNEL_PORT/ready"; do
     i=0
     until curl -sf "$url" >/dev/null 2>&1; do
       i=$((i+1))
@@ -155,14 +161,14 @@ _rollback() {  # $1 = target $2 = old $3 = reason
   _log "回滚：$target → $old（$reason）"
   if [ -n "$old" ] && [ -d "$RELEASES_DIR/$old" ]; then
     if [ "$DRY_RUN" = "1" ]; then
-      _log "[dry-run] 将回切 current → $old 并重启三服务"
+      _log "[dry-run] 将回切 current → $old 并重启主服务（含控制面）+ tunnel"
       return 0
     fi
     ln -sfn "releases/$old" "$CURRENT_LINK.new" && mv -T "$CURRENT_LINK.new" "$CURRENT_LINK"
     _refresh_app_version "$old"
-    systemctl restart "$NODE_SVC" 2>/dev/null || true
+    systemctl restart "$MAIN_SVC" 2>/dev/null || true
     sleep 3
-    systemctl restart "$MAIN_SVC" "$TUNNEL_SVC" 2>/dev/null || true
+    systemctl restart "$TUNNEL_SVC" 2>/dev/null || true
     _write_state failed "$target" "已回滚到 $old：$reason"
   else
     # 旧版目录不在（异常）：留 current 在新版，标 failed，人工介入

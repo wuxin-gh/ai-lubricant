@@ -10,6 +10,8 @@ from mcp.api_common import (
     PrincipalParamReq, ReplacePrincipalParamsReq,
     SetPrincipalTokenStatusReq, _resync_builtin_principals,
 )
+# 方法目录投影（registry 运行期取，DB 无目录）。单一实现在 mcp.api_principals。
+from mcp.api_principals import _service_tools_for_grants
 
 from .deps import get_current_user
 from .models import User
@@ -73,6 +75,31 @@ async def runtime_address(user: User = Depends(get_current_user)) -> dict:
     }
 
 
+@router.get("/{principal_id}/connection-info")
+async def principal_connection_info(principal_id: int, user: User = Depends(get_current_user)) -> dict:
+    """读取某 principal 的连接信息（MCP 接入基座 + 明文 token），供「复制 MCP 地址」。
+
+    归属口径与 PATCH /{principal_id} 一致（自有 + 平台级 agent/task 可管理）。
+    token 为空串 = 该 principal 是 hash-only（明文不回取），前端降级提示轮换。
+    """
+    import mcp_plugin_store as store
+
+    row = await store.get_owned_mcp_principal(principal_id, str(user.id))
+    manageable = None if row is not None else await store.get_manageable_mcp_principal(principal_id, str(user.id))
+    if row is None and manageable is None:
+        raise HTTPException(status_code=404, detail="MCP 用户不存在")
+    if manageable is not None and manageable.get("usage_type") not in _USER_WRITABLE_MANAGEABLE_TYPES:
+        raise HTTPException(status_code=403, detail="平台 MCP 用户连接信息只在管理端查看")
+    from mcp.api import _runtime_public_base
+
+    token = await store.get_principal_connection_token(principal_id, str(user.id)) if manageable is None else None
+    return {
+        "principal_id": principal_id,
+        "connection_base": _runtime_public_base(),
+        "token": token or "",
+    }
+
+
 @router.get("/authorization/options")
 async def authorization_options(user: User = Depends(get_current_user)) -> dict:
     """返回当前用户可授权的个人 MCP、CDP 浏览器和邮箱账户。
@@ -92,6 +119,12 @@ async def authorization_options(user: User = Depends(get_current_user)) -> dict:
     admin_candidates: list[dict] = []  # 平台管理服务：批量授权校验（消除 N+1）
     for item in await mcp_plugin_store.list_services():
         if item.get("name") == "marketplace-status" or not item.get("enabled", True):
+            continue
+        # 任务协作三件套（worktask/collab/squad）不进勾选框（2026-11-15 A/B 档）：
+        # 它们由任务派发自动恒挂（含 write 方法级授权），在权限编辑器里出现会
+        # 让人误以为"不勾就用不了"——从可选项里摘掉（已勾的历史 grant 不动，
+        # 下发侧照常生效）。
+        if item.get("name") in ("worktask", "collab", "squad"):
             continue
         is_builtin = bool(item.get("builtin")) or (item.get("kind") or "") == "builtin"
         svc_owner = item.get("user_id")
@@ -124,6 +157,11 @@ async def authorization_options(user: User = Depends(get_current_user)) -> dict:
             "kind": item.get("kind") or "stdio",
             "required_param": item.get("required_param") or "",
             "stdio": (item.get("kind") or "stdio") == "stdio",
+            # 服务名 + 方法清单（含 kind）——授权编辑器方法权限区据此渲染 write/
+            # execute 授权。方法由插件运行期提供，DB 无目录，故从 registry 取
+            # （未加载则空列表，前端不渲染方法权限区）。
+            "service_name": item.get("name"),
+            "tools": _service_tools_for_grants(item.get("name") or ""),
             # 来源标签（前端卡片徽章）：builtin=内置 / admin=平台 / upstream=个人。
             "source": (
                 "builtin" if (item.get("builtin") or (item.get("kind") or "") == "builtin")
@@ -154,6 +192,10 @@ async def authorization_options(user: User = Depends(get_current_user)) -> dict:
 
 @router.get("/instance-authorizations")
 async def instance_authorizations(user: User = Depends(get_current_user)) -> dict:
+    """获取「工具资源 → MCP 用户」授权的只读概览。
+
+    按 resource_id 分组返回各自的参数行（mcp_grants 的 param 行，仅本人拥有）。
+    """
     import mcp_plugin_store as store
 
     return {"resources": await store.list_owned_resource_principal_params(str(user.id))}
@@ -161,6 +203,7 @@ async def instance_authorizations(user: User = Depends(get_current_user)) -> dic
 
 @router.get("")
 async def list_principals(user: User = Depends(get_current_user)) -> dict:
+    """获取当前用户名下的 MCP 用户（principal）列表。"""
     import mcp_plugin_store as store
 
     return {"principals": await store.list_owned_mcp_principals(str(user.id))}
@@ -168,6 +211,11 @@ async def list_principals(user: User = Depends(get_current_user)) -> dict:
 
 @router.post("")
 async def create_principal(body: CreatePrincipalReq, user: User = Depends(get_current_user)) -> dict:
+    """创建用户自有的 MCP 用户（principal）。
+
+    ``usage_type`` 仅允许 external / agent；external 创建时返回一次明文 token，
+    agent 只返回掩码。名称必填、重名返回 409。
+    """
     import mcp_plugin_store as store
 
     if not body.name.strip():
@@ -189,6 +237,11 @@ async def create_principal(body: CreatePrincipalReq, user: User = Depends(get_cu
 async def update_principal(
     principal_id: int, body: UpdatePrincipalReq, user: User = Depends(get_current_user),
 ) -> dict:
+    """更新 MCP 用户基础信息（名称/描述/启用状态）。
+
+    自有 principal 直接改；agent/task 类型的可管理 principal 同样允许用户配置；
+    平台 external principal 只能在管理端修改（403），都不存在时返回 404。
+    """
     import mcp_plugin_store as store
 
     if body.name is not None and not body.name.strip():
@@ -214,6 +267,10 @@ async def update_principal(
 
 @router.delete("/{principal_id}")
 async def delete_principal(principal_id: int, user: User = Depends(get_current_user)) -> dict:
+    """删除当前用户名下的 MCP 用户。
+
+    仅自有 principal 可删；不存在返回 404。
+    """
     import mcp_plugin_store as store
 
     if not await store.delete_owned_mcp_principal(principal_id, str(user.id)):
@@ -223,6 +280,10 @@ async def delete_principal(principal_id: int, user: User = Depends(get_current_u
 
 @router.post("/{principal_id}/rotate-token")
 async def rotate_token(principal_id: int, user: User = Depends(get_current_user)) -> dict:
+    """重签 MCP 用户令牌：旧令牌立即失效，返回新令牌。
+
+    仅自有 principal 可重签；不存在返回 404。
+    """
     import mcp_plugin_store as store
 
     row = await store.rotate_owned_mcp_principal_token(principal_id, str(user.id))
@@ -235,6 +296,10 @@ async def rotate_token(principal_id: int, user: User = Depends(get_current_user)
 async def set_token_status(
     principal_id: int, body: SetTokenStatusReq, user: User = Depends(get_current_user),
 ) -> dict:
+    """设置 MCP 用户令牌状态（active / disabled）。
+
+    状态值不合法返回 400；仅自有 principal 可改，不存在返回 404。
+    """
     import mcp_plugin_store as store
 
     try:
@@ -250,6 +315,10 @@ async def set_token_status(
 
 @router.get("/{principal_id}/params")
 async def list_params(principal_id: int, user: User = Depends(get_current_user)) -> dict:
+    """获取 MCP 用户的参数行（只读，含平台 principal 以便诊断）。
+
+    principal 不可管理返回 404。
+    """
     import mcp_plugin_store as store
 
     # Reading platform principal params is useful for diagnostics; writes below
@@ -263,6 +332,12 @@ async def list_params(principal_id: int, user: User = Depends(get_current_user))
 async def replace_params(
     principal_id: int, body: ReplaceParamsReq, user: User = Depends(get_current_user),
 ) -> dict:
+    """整体替换 MCP 用户的参数行。
+
+    自有 principal 直接放行；agent/task 类可管理 principal 也允许用户配置；
+    平台 external principal 返回 403。保存后重下发 builtin principal，
+    让活跃 driver 的客户端/邮箱资源与参数保持一致。
+    """
     import mcp_plugin_store as store
 
     # 写入口径与 list/read 对齐：自有 principal 直接放行；agent/task principal（含
@@ -294,6 +369,10 @@ async def replace_params(
 
 @router.get("/{principal_id}/grants")
 async def list_grants(principal_id: int, user: User = Depends(get_current_user)) -> dict:
+    """获取 MCP 用户的统一授权行（service 行 + param 行，只读）。
+
+    principal 不可管理返回 404。
+    """
     import mcp_plugin_store as store
 
     # 读取口径与 list_params 一致：自有 principal 或 agent/task 可管理 principal 都可读。
@@ -306,6 +385,12 @@ async def list_grants(principal_id: int, user: User = Depends(get_current_user))
 async def replace_grants(
     principal_id: int, body: ReplaceGrantsReq, user: User = Depends(get_current_user),
 ) -> dict:
+    """整体替换 MCP 用户的统一授权（service 行 + param 行）。
+
+    写入口径与 replace_params 一致：自有 / agent-task principal 放行，平台
+    external principal 返回 403；授权值无效返回 404、400。保存后重下发 builtin
+    principal，使活跃 driver 的资源与刚校验过的授权一致。
+    """
     import mcp_plugin_store as store
 
     # 写入口径与 replace_params 对齐。

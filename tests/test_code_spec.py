@@ -348,6 +348,261 @@ class WithoutLoopback:
     assert not hasattr(cls2, "handle_loopback_callback") or "handle_loopback_callback" not in vars(cls2)
 
 
+# ---- 步骤认证（step auth）----
+
+def test_step_auth_hooks_surface_as_instance_methods():
+    """声明 begin_step_auth + submit_step_auth -> 适配器暴露实例方法，形态符合 admin 契约。"""
+    src = """
+class StepFlow:
+    @staticmethod
+    async def init_auth(p, is_check=False): return True
+    @staticmethod
+    async def begin_step_auth(p):
+        return {
+            "task_type": "steps",
+            "step": {"id": "phone", "title": "输入手机号",
+                     "fields": [{"key": "phone", "label": "手机号", "type": "tel"}]},
+            "step_state": {"sent": False},
+            "expires_in": 600,
+        }
+    @staticmethod
+    async def submit_step_auth(p, step_id, values, step_state):
+        if step_id == "phone":
+            return {"status": "next",
+                    "step": {"id": "code", "fields": [{"key": "code", "label": "验证码"}]},
+                    "step_state": {"phone": values.get("phone")}}
+        return {"status": "authorized", "account_data": {"username": "u1", "access_token": "tok"}}
+"""
+    ns: dict = {}
+    exec(src, ns)
+    cls = build_adapter_class("step", ns["StepFlow"])
+    assert hasattr(cls, "begin_step_auth") and hasattr(cls, "submit_step_auth")
+    p = cls(username="u", password="")
+    started = _run(p.begin_step_auth())
+    assert started["task_type"] == "steps"
+    assert started["step"]["id"] == "phone"
+    nxt = _run(p.submit_step_auth("phone", {"phone": "13800000000"}, started["step_state"]))
+    assert nxt["status"] == "next"
+    assert nxt["step"]["id"] == "code"
+    done = _run(p.submit_step_auth("code", {"code": "123456"}, nxt["step_state"]))
+    assert done["status"] == "authorized"
+    assert done["account_data"]["access_token"] == "tok"
+
+
+def test_no_step_auth_hook_not_present_on_adapter():
+    """未声明 begin_step_auth -> 适配器不暴露该方法（admin getattr 探测走 501 回落）。"""
+    src = """
+class NoStep:
+    @staticmethod
+    async def init_auth(p): return True
+"""
+    ns: dict = {}
+    exec(src, ns)
+    cls = build_adapter_class("no-step", ns["NoStep"])
+    assert "begin_step_auth" not in vars(cls)
+    assert "submit_step_auth" not in vars(cls)
+
+
+def test_step_auth_hooks_receive_auth_context_when_signature_allows():
+    """begin_step_auth / submit_step_auth 声明了 auth_context 尾参就收到框架上下文。"""
+    src = """
+class StepCtx:
+    @staticmethod
+    async def init_auth(p): return True
+    @staticmethod
+    async def begin_step_auth(p, auth_context=None):
+        return {"task_type": "steps", "step": {"id": "s1"},
+                "seen_origin": (auth_context or {}).get("origin", "")}
+    @staticmethod
+    async def submit_step_auth(p, step_id, values, step_state, action=None, auth_context=None):
+        return {"status": "authorized", "account_data": {"origin": (auth_context or {}).get("origin", "")},
+                "seen_action": action}
+"""
+    ns: dict = {}
+    exec(src, ns)
+    cls = build_adapter_class("step-ctx", ns["StepCtx"])
+    p = cls(username="u", password="")
+    ctx = {"origin": "https://panel.example.com"}
+    started = _run(p.begin_step_auth(ctx))
+    assert started["seen_origin"] == "https://panel.example.com"
+    done = _run(p.submit_step_auth("s1", {}, {}, "resend", ctx))
+    assert done["account_data"]["origin"] == "https://panel.example.com"
+    assert done["seen_action"] == "resend"
+
+
+def test_step_auth_action_optional_signature():
+    """老写法（不声明 action 参数）不受影响——框架按签名决定是否传 action。"""
+    src = """
+class StepNoAction:
+    @staticmethod
+    async def init_auth(p): return True
+    @staticmethod
+    async def begin_step_auth(p):
+        return {"task_type": "steps", "step": {"id": "s1"}}
+    @staticmethod
+    async def submit_step_auth(p, step_id, values, step_state):
+        return {"status": "authorized", "account_data": {"username": "u"}}
+"""
+    ns: dict = {}
+    exec(src, ns)
+    cls = build_adapter_class("step-no-action", ns["StepNoAction"])
+    p = cls(username="u", password="")
+    _run(p.begin_step_auth())
+    # 即使传了 action，签名容不下就不传，钩子照常跑
+    done = _run(p.submit_step_auth("s1", {}, {}, "resend"))
+    assert done["status"] == "authorized"
+
+
+# ---- 账号动作（perform_action） ----
+
+def test_perform_action_hook_presence_triggered():
+    """声明 perform_action 才注入适配器；未声明的渠道 admin 报「未声明动作」。"""
+    src_with = """
+class WithActions:
+    @staticmethod
+    async def init_auth(p, is_check=False): return True
+    @staticmethod
+    async def perform_action(p, action_id, account, cfg=None):
+        if action_id == "checkin":
+            return {"last_checkin": "已签到"}
+        if action_id == "boom":
+            return {"_error": "签到失败", "last_checkin": "签到失败"}
+        raise ValueError("未知动作 " + action_id)
+"""
+    ns: dict = {}
+    exec(src_with, ns)
+    cls = build_adapter_class("with-actions", ns["WithActions"])
+    assert "perform_account_action" in vars(cls)
+    p = cls(username="u", password="")
+    assert _run(p.perform_account_action("checkin", {"username": "u"}, None)) == {"last_checkin": "已签到"}
+    out = _run(p.perform_account_action("boom", {}, None))
+    assert out["_error"] == "签到失败"
+    with pytest.raises(ValueError):
+        _run(p.perform_account_action("nope", {}, None))
+
+    src_without = """
+class WithoutActions:
+    @staticmethod
+    async def init_auth(p, is_check=False): return True
+"""
+    ns2: dict = {}
+    exec(src_without, ns2)
+    cls2 = build_adapter_class("without-actions", ns2["WithoutActions"])
+    assert "perform_account_action" not in vars(cls2)
+
+
+def test_checkin_condition_hook_presence_triggered():
+    """声明 checkin_condition 才注入适配器；未声明的渠道框架无条件门（直接执行）。"""
+    src_with = """
+class WithGate:
+    @staticmethod
+    async def init_auth(p, is_check=False): return True
+    @staticmethod
+    async def perform_action(p, action_id, account, cfg=None):
+        return {"_checkin_status": "ok", "_checkin_detail": "+80"}
+    @staticmethod
+    async def checkin_condition(p, action_id, account, cfg=None):
+        return {"ok": False, "reason": "今日已签到"}
+"""
+    ns: dict = {}
+    exec(src_with, ns)
+    cls = build_adapter_class("with-gate", ns["WithGate"])
+    assert "checkin_condition" in vars(cls)
+    p = cls(username="u", password="")
+    gate = _run(p.checkin_condition("checkin", {"username": "u"}, None))
+    assert gate == {"ok": False, "reason": "今日已签到"}
+
+    src_without = """
+class WithoutGate:
+    @staticmethod
+    async def init_auth(p, is_check=False): return True
+    @staticmethod
+    async def perform_action(p, action_id, account, cfg=None):
+        return {"_checkin_status": "ok"}
+"""
+    ns2: dict = {}
+    exec(src_without, ns2)
+    cls2 = build_adapter_class("without-gate", ns2["WithoutGate"])
+    assert "checkin_condition" not in vars(cls2)
+
+
+def test_allow_session_sticky_route_hook_presence_triggered():
+    """声明 allow_session_sticky_route 才注入适配器；框架把 body 传进去由 spec 判定。"""
+    src_with = """
+class WithSticky:
+    @staticmethod
+    async def init_auth(p, is_check=False): return True
+    @staticmethod
+    def allow_session_sticky_route(p, body):
+        return bool((body or {}).get('sticky'))
+"""
+    ns: dict = {}
+    exec(src_with, ns)
+    cls = build_adapter_class("with-sticky", ns["WithSticky"])
+    assert "allow_session_sticky_route" in vars(cls)
+    p = cls(username="u", password="")
+    assert _run(p.allow_session_sticky_route({"sticky": True})) is True
+    assert _run(p.allow_session_sticky_route({"sticky": False})) is False
+
+    src_without = """
+class WithoutSticky:
+    @staticmethod
+    async def init_auth(p, is_check=False): return True
+"""
+    ns2: dict = {}
+    exec(src_without, ns2)
+    cls2 = build_adapter_class("without-sticky", ns2["WithoutSticky"])
+    assert "allow_session_sticky_route" not in vars(cls2)
+
+def test_parse_credential_file_hook_presence_triggered():
+    """声明 parse_credential_file 才注入适配器；未声明 admin 走通用解析器。"""
+    src_with = """
+class WithImporter:
+    @staticmethod
+    async def init_auth(p, is_check=False): return True
+    @staticmethod
+    async def parse_credential_file(p, filename, content_bytes):
+        return {"fields": {"password": content_bytes.decode()},
+                "extras": {}, "notes": ["自定义解析 " + filename]}
+"""
+    ns: dict = {}
+    exec(src_with, ns)
+    cls = build_adapter_class("with-import", ns["WithImporter"])
+    assert "parse_credential_file" in vars(cls)
+    p = cls(username="u", password="")
+    parsed = _run(p.parse_credential_file("cred.json", b"sk-abc"))
+    assert parsed["fields"]["password"] == "sk-abc"
+    assert parsed["notes"] == ["自定义解析 cred.json"]
+
+    src_without = """
+class WithoutImporter:
+    @staticmethod
+    async def init_auth(p, is_check=False): return True
+"""
+    ns2: dict = {}
+    exec(src_without, ns2)
+    cls2 = build_adapter_class("without-import", ns2["WithoutImporter"])
+    assert "parse_credential_file" not in vars(cls2)
+
+
+def test_parse_credential_file_optional_cfg_arg():
+    """声明 cfg 尾参就收到渠道配置；不声明也能跑（框架按签名传参）。"""
+    src = """
+class ImporterWithCfg:
+    @staticmethod
+    async def init_auth(p): return True
+    @staticmethod
+    async def parse_credential_file(p, filename, content_bytes, cfg=None):
+        return {"fields": {}, "extras": {}, "notes": [str((cfg or {}).get("marker", ""))]}
+"""
+    ns: dict = {}
+    exec(src, ns)
+    cls = build_adapter_class("import-cfg", ns["ImporterWithCfg"])
+    p = cls(username="u", password="")
+    parsed = _run(p.parse_credential_file("f.json", b"{}", {"marker": "M"}))
+    assert parsed["notes"] == ["M"]
+
+
 # ---- 类级开关 ----
 
 def test_class_flags_copied_to_adapter():
@@ -415,6 +670,47 @@ def test_inherited_base_provider_raises():
     assert "不应继承" in str(exc.value)
 
 
+def test_async_sync_consumed_hook_raises():
+    """同步消费的钩子（is_init/headers/…）写成 async def 在加载期即拒。"""
+    src = """
+class S:
+    @staticmethod
+    async def is_init(p): return True
+"""
+    ns: dict = {}
+    exec(src, ns)
+    with pytest.raises(CodeSpecError) as exc:
+        build_adapter_class("async_is_init", ns["S"])
+    assert "is_init" in str(exc.value)
+    assert "同步" in str(exc.value)
+
+    src_headers = """
+class H:
+    @staticmethod
+    async def headers(p, base, kwargs): return {}
+"""
+    ns_h: dict = {}
+    exec(src_headers, ns_h)
+    with pytest.raises(CodeSpecError) as exc:
+        build_adapter_class("async_headers", ns_h["H"])
+    assert "headers" in str(exc.value)
+
+
+def test_sync_is_init_returns_real_bool():
+    """同步 is_init 钩子正常构建，bool 语义保真（不缺凭据也恒真的回归）。"""
+    src = """
+class S:
+    @staticmethod
+    def is_init(p):
+        return bool((getattr(p, "api_key", "") or "").strip())
+"""
+    ns: dict = {}
+    exec(src, ns)
+    cls = build_adapter_class("sync_is_init", ns["S"])
+    assert cls(username="u", password="").is_init() is False
+    assert cls(username="u", password="tok").is_init() is True
+
+
 def test_adapter_is_custom_provider_subclass():
     src = """
 class C:
@@ -435,11 +731,110 @@ def test_hook_aliases_documented():
         "headers", "build_url", "base_url", "payload", "parse_chunk",
         "account_schema", "build_auth_start", "handle_auth_callback",
         "begin_device_flow", "poll_device_flow", "handle_loopback_callback",
-        "refresh_auth",
+        "begin_step_auth", "submit_step_auth", "parse_credential_file",
+        "refresh_auth", "refresh_token", "perform_action",
         "on_response_headers", "update_quota", "check_message",
         "on_channel_attached", "clear_conversations", "close",
     ):
         assert must in HOOK_ALIASES, must
+
+
+# ---- refresh_auth 拆分：纯 token 钩子 + 复合回落 ----
+
+def _adapter_from(src: str, name: str):
+    ns: dict = {}
+    exec(src, ns)
+    spec_cls = next(v for v in ns.values() if isinstance(v, type))
+    return build_adapter_class(name, spec_cls)
+
+
+def test_pure_refresh_token_hook_serves_both_entries():
+    """只声明纯 refresh_token 的 spec：refresh_account_token 与旧 refresh_account_auth
+    两个入口都走纯换票（迁移完成形态，老调用点零改动）。"""
+    cls = _adapter_from("""
+class PureSpec:
+    @staticmethod
+    async def refresh_token(p, account, cfg=None):
+        return {"access_token": "new"}
+""", "pure-refresh")
+    assert "refresh_token" in cls._spec_hooks
+    assert "refresh_account_token" in cls.__dict__, "纯钩子 → 注入 refresh_account_token"
+    assert "refresh_account_auth" in cls.__dict__, "纯钩子也要能从旧入口分发"
+    p = cls(username="u", password="")
+    assert asyncio.run(p.refresh_account_token({}, {})) == {"access_token": "new"}
+    assert asyncio.run(p.refresh_account_auth({}, {})) == {"access_token": "new"}
+
+
+def test_legacy_refresh_auth_only_has_no_token_entry():
+    """只声明复合 refresh_auth 的老 spec：不注入 refresh_account_token（admin 回落复合）。"""
+    cls = _adapter_from("""
+class Legacy:
+    @staticmethod
+    async def refresh_auth(p, account, cfg=None):
+        return {"access_token": "legacy"}
+""", "legacy-refresh")
+    assert "refresh_account_token" not in cls.__dict__
+    p = cls(username="u", password="")
+    assert asyncio.run(p.refresh_account_auth({}, {})) == {"access_token": "legacy"}
+
+
+def test_both_hooks_composite_wins_on_legacy_entry():
+    """两个钩子都声明：旧复合入口走 refresh_auth（全刷语义不被降级），纯入口走 refresh_token。"""
+    cls = _adapter_from("""
+class Both:
+    @staticmethod
+    async def refresh_auth(p, account, cfg=None):
+        return {"access_token": "composite"}
+
+    @staticmethod
+    async def refresh_token(p, account, cfg=None):
+        return {"access_token": "pure"}
+""", "both-refresh")
+    p = cls(username="u", password="")
+    assert asyncio.run(p.refresh_account_auth({}, {})) == {"access_token": "composite"}
+    assert asyncio.run(p.refresh_account_token({}, {})) == {"access_token": "pure"}
+
+
+def test_clear_conversations_injected_only_when_declared():
+    """presence 探测：声明了 clear_conversations 钩子才注入分发方法，否则只剩 BaseProvider 空壳。"""
+    declared = _adapter_from("""
+class WithClear:
+    @staticmethod
+    async def clear_conversations(p, max_age_hours=2):
+        return 0
+""", "with-clear")
+    absent = _adapter_from("""
+class NoClear:
+    @staticmethod
+    async def init_auth(p, is_check=False):
+        return True
+""", "no-clear")
+    assert "clear_conversations" in declared.__dict__
+    assert "clear_conversations" not in absent.__dict__
+
+
+def test_scheduled_tasks_label_passthrough():
+    """SCHEDULED_TASKS 的 label（双语 dict 或单串）透传到规范化任务表（注册表展示用）。"""
+    from providers.code_spec import validate_scheduled_tasks
+    cls = _adapter_from("""
+class TaskSpec:
+    SCHEDULED_TASKS = [
+        {"id": "a", "frequency_unit": "minutes", "frequency_value": 5,
+         "label": {"zh": "保活", "en": "Keepalive"}},
+        {"id": "b", "frequency_unit": "daily", "daily_time": "03:00", "label": "清理"},
+    ]
+
+    @staticmethod
+    def a(p):
+        return None
+
+    @staticmethod
+    def b(p):
+        return None
+""", "task-label")
+    tasks = {t["id"]: t for t in validate_scheduled_tasks("task-label", cls.spec)}
+    assert tasks["a"]["label"] == {"zh": "保活", "en": "Keepalive"}
+    assert tasks["b"]["label"] == "清理"
 
 
 # ---- 账号字段：OAuth 型渠道的前提 ----

@@ -35,23 +35,30 @@ _TIMEOUT = 30
 def _headers(session: dict[str, Any], anisette_headers: dict[str, str]) -> dict[str, str]:
     # isideload DeveloperSession::get_headers：anisette 三头 + GS token + 身份 id，
     # 叠在 GrandSlam base_headers 上（plist Accept + Client-Info + Xcode 头）。
-    # 远程 v3 anisette 不返回 X-Mme-Client-Info，取空会 404——落 isideload 固定值。
+    # Client-Info 跟 GSA 登录用同一套**当前生效**身份（gsa._ACTIVE_IDENTITY，
+    # Windows/Mac 自适应后 sticky）——同一 session 不换身份，避免风控。
+    from . import gsa as _gsa
+
     headers = {
         "Content-Type": "text/x-xml-plist",
         "User-Agent": "akd/1.0 CFNetwork/808.1.4",
         "Accept": "text/x-xml-plist",
         "Accept-Language": "en-us",
-        "X-Mme-Client-Info": anisette_headers.get("X-Mme-Client-Info")
-        or "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+        "X-Mme-Client-Info": _gsa._ACTIVE_IDENTITY,
         "X-Apple-App-Info": _APP_INFO,
         "X-Xcode-Version": "27.0 (27A5218g)",
         "X-Apple-I-Identity-Id": session["adsid"],
         "X-Apple-GS-Token": session["auth_token"],
     }
     # v3 服务器 JSON 带 result 等非头键——只透传 X- 头，绝不把垃圾键发给 Apple。
+    # Client-Info 例外：本地 anisette 库会带一个 Mac 身份的 X-MMe-Client-Info，
+    # 大小写不同的同名头叠加会让 Apple 看到两份身份（风控）。身份只认上面那套。
     for key, value in anisette_headers.items():
-        if key.startswith("X-"):
-            headers[key] = value
+        if not key.startswith("X-"):
+            continue
+        if key.lower() == "x-mme-client-info":
+            continue
+        headers[key] = value
     return headers
 
 

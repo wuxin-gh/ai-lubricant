@@ -33,6 +33,7 @@ def _isolate_from_real_env(monkeypatch):
         "DOCKER_REGISTRY_PREFIX",
         "NPM_REGISTRY",
         "APK_MIRROR",
+        "AI_LUBRICANT_PIP_MIRROR",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -62,14 +63,19 @@ def test_compat_explicit_false_still_disables(monkeypatch):
     assert cfg.settings.enabled is False
 
 
-def test_agent_compose_base_url_default_is_loopback(monkeypatch):
-    """未配置时兜底指向本机 node_server，避免节点页报「未配置控制面」。"""
+def test_agent_compose_base_url_default_follows_main_port(monkeypatch):
+    """未配置时兜底指向主服务自身端口（D1 后控制面在主进程内），避免节点页报「未配置控制面」。"""
     _isolate_from_real_env(monkeypatch)
     monkeypatch.delenv("AGENT_COMPOSE_BASE_URL", raising=False)
+    monkeypatch.delenv("SERVER_PORT", raising=False)
     import user_platform.config as cfg
 
     importlib.reload(cfg)
-    assert cfg.settings.agent_compose_base_url == "http://127.0.0.1:8003"
+    assert cfg.settings.agent_compose_base_url == "http://127.0.0.1:8001"
+
+    monkeypatch.setenv("SERVER_PORT", "7860")
+    importlib.reload(cfg)
+    assert cfg.settings.agent_compose_base_url == "http://127.0.0.1:7860"
 
 
 def test_system_user_id_is_deterministic(monkeypatch):
@@ -143,3 +149,30 @@ def test_cn_mirror_settings_allow_registry_overrides(monkeypatch):
         "npm_registry": "https://npm.example.com",
         "apk_mirror": "apk.example.com",
     }
+
+
+def test_cn_mode_defaults_pip_mirror_to_tuna(monkeypatch):
+    """MIRROR_MODE=cn 时内置运行时 pip 依赖默认走清华源——节点直连 PyPI 弱网
+    下「Connection interrupted」装不满依赖，是国内部署 pip 失败的头号根因。"""
+    _isolate_from_real_env(monkeypatch)
+    monkeypatch.setenv("MIRROR_MODE", "cn")
+    import user_platform.config as cfg
+
+    importlib.reload(cfg)
+    assert cfg.settings.ai_lubricant_pip_mirror == "https://pypi.tuna.tsinghua.edu.cn/simple"
+
+
+def test_pip_mirror_non_cn_empty_and_explicit_override_wins(monkeypatch):
+    """非 cn 部署保持 pip 默认源（行为不变）；显式 env 始终优先（自建源兜底）。"""
+    _isolate_from_real_env(monkeypatch)
+    monkeypatch.delenv("MIRROR_MODE", raising=False)
+    monkeypatch.delenv("AI_LUBRICANT_PIP_MIRROR", raising=False)
+    import user_platform.config as cfg
+
+    importlib.reload(cfg)
+    assert cfg.settings.ai_lubricant_pip_mirror == ""
+
+    monkeypatch.setenv("MIRROR_MODE", "cn")
+    monkeypatch.setenv("AI_LUBRICANT_PIP_MIRROR", "https://pypi.example.com/simple")
+    importlib.reload(cfg)
+    assert cfg.settings.ai_lubricant_pip_mirror == "https://pypi.example.com/simple"

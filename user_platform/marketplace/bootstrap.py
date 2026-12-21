@@ -15,25 +15,58 @@ from typing import Any
 from loguru import logger
 
 from . import config as mp_config
-from .github import MarketplaceGitHub
+from .storage import MarketStorage
 from .validator import index_path, item_path, safe_item_id
 
 BOOTSTRAP_FLAG_KEY = "marketplace_store_bootstrapped"
 
 
-def _client() -> MarketplaceGitHub:
-    return MarketplaceGitHub(mp_config.settings)
+def _client() -> MarketStorage:
+    """meta zone 主源（走存储注册表）。P0 绑定恒为 github，行为不变。"""
+    from . import storage as mp_storage
+
+    return mp_storage.meta_storage()
 
 
-async def _fetch_repo_items(client: MarketplaceGitHub) -> list[tuple[str, dict]]:
-    """读仓库全部模块的 index + 每条 manifest。读失败/缺文件按空处理。"""
-    from .validator import empty_index
+async def _module_client(module: str) -> MarketStorage:
+    """模块绑定的源实例（统一源模型）。读严格：源不可用即抛，不回落官方源。"""
+    from . import storage as mp_storage
+
+    return mp_storage.module_storage(module)
+
+
+async def _bound_modules() -> list[str]:
+    """参与 bootstrap/resync 的模块清单（配置层 MODULES 存在时以它为准）。"""
+    from . import storage_config
+
+    modules = getattr(storage_config, "MODULES", None)
+    if modules:
+        return list(dict.fromkeys([*modules]))
+    return list(dict.fromkeys(
+        [*mp_config.settings.modules, "node-versions", "mobile-versions", "server-versions"]
+    ))
+
+
+async def _fetch_repo_items(client: MarketStorage | None = None) -> list[tuple[str, dict]]:
+    """读全部模块的 index + 每条 manifest（按模块各自的源）。
+
+    ``client`` 显式传入时（测试/单源场景）所有模块都用它；否则按统一源模型
+    逐模块解析 ``module_storage(module)``——每源只读它绑定的模块。
+    读失败/缺文件按空处理。
+    """
+    from . import storage as mp_storage
 
     out: list[tuple[str, dict]] = []
-    modules = [*mp_config.settings.modules, "node-versions", "mobile-versions", "server-versions"]
-    for module in dict.fromkeys(modules):
+    for module in await _bound_modules():
+        if client is not None:
+            src = client
+        else:
+            try:
+                src = mp_storage.module_storage(module)
+            except Exception:  # noqa: BLE001 - 单模块源不可用不拖垮其余
+                continue
         try:
-            got = await client.read_json_or_none(
+            got = await src.read_json_or_none(
                 index_path(module, mp_config.settings.index_name)
             )
         except Exception:  # noqa: BLE001 - 单模块失败不拖垮其余
@@ -50,7 +83,7 @@ async def _fetch_repo_items(client: MarketplaceGitHub) -> list[tuple[str, dict]]
                 continue
             path = row.get("item_path") or item_path(module, safe)
             try:
-                manifest, _sha = await client.read_json(path)
+                manifest, _sha = await src.read_json(path)
             except Exception:  # noqa: BLE001
                 continue
             if isinstance(manifest, dict):
@@ -75,8 +108,8 @@ async def bootstrap_once() -> dict[str, Any]:
         # 有数据但没 flag（resync 后从未置位等场景）：直接置 flag，不重复导入。
         await PostgresClient.set_config(BOOTSTRAP_FLAG_KEY, {"done": True})
         return {"ok": True, "skipped": "store already populated"}
-    client = _client()
-    items = await _fetch_repo_items(client)
+    # 统一源模型：逐模块走各自绑定的源（单源/official 部署与旧行为一致）。
+    items = await _fetch_repo_items()
     if items:
         # DO NOTHING：导入窗口内管理员已保存的同 id 行（store 是真相源）绝不能被
         # 仓库旧值覆盖；只把 store 还没有的条目补进来。
@@ -97,8 +130,8 @@ async def resync_from_repo() -> dict[str, Any]:
 
     if not mp_config.settings.writable:
         return {"ok": False, "error": "marketplace admin not configured"}
-    client = _client()
-    items = await _fetch_repo_items(client)
+    # 统一源模型：逐模块走各自绑定的源。
+    items = await _fetch_repo_items()
     count = await store.bootstrap_items(items)
     logger.info("[marketplace-resync] merged {} item(s) from repo", count)
     return {"ok": True, "merged": count}

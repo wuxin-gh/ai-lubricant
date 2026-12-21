@@ -163,7 +163,7 @@ def seconds_until_month_end() -> int:
 
 
 # 冻结条件类型
-FREEZE_CONDITION_TYPES = ("status_code", "headers", "exception", "error_type", "body")
+FREEZE_CONDITION_TYPES = ("status_code", "headers", "exception", "error_type", "error_kind", "body")
 # 比较运算符
 #   in       "包括"：value 为逗号分隔的多值列表，actual 命中其中任意一个即为真（默认运算符，状态码可填 501,502 等）
 #   contains "包含"：actual 字符串包含 expected 子串（用于 error.message 文本匹配）
@@ -189,7 +189,7 @@ FREEZE_OPERATORS = ("in", "==", "!=", "<=", ">=", "<", ">", "exists", "contains"
 # freeze_value：分钟/小时/天/秒 周期填正整数数值；其余周期填 0（忽略）
 # enabled：单条规则开关（缺省视为开）。关掉的规则原样保留配置，只是匹配时整条跳过，
 # 便于临时停用某条规则而不必删掉再重建。与策略级 enabled 是两层：策略关＝全部不生效。
-FREEZE_OBJECTS = ("account", "account_model", "channel", "channel_model")
+FREEZE_OBJECTS = ("account", "account_model", "channel", "channel_model", "account_state")
 FREEZE_PERIODS = ("none", "disabled", "permanent", "seconds", "minutes", "hours", "days", "today", "week", "month")
 # 需要 freeze_value 的周期
 FREEZE_PERIODS_WITH_VALUE = ("seconds", "minutes", "hours", "days")
@@ -198,6 +198,13 @@ FREEZE_OBJECTS_SUPPORT_DISABLED = ("account", "channel")
 # permanent（永久冻结）仅对账号有效：置 is_frozen=True，是冻结，可被定时检测成功解冻。
 # 渠道没有永久冻结（渠道级停摆走 disabled）。
 FREEZE_OBJECTS_SUPPORT_PERMANENT = ("account",)
+
+# 账号状态对象（freeze_object="account_state"）：规则命中后不冻结，而是把账号**置为指定状态**。
+# 此时 freeze_period 字段填的是目标状态名（AccountState 六态之一，不含 checking 这种瞬时态——
+# checking 是体检未做的初始态，不能被规则强制写入），freeze_value 忽略。
+# 各状态的恢复语义沿用状态机：disabled=人工启用；credential_invalid=重新授权/探测成功；
+# quota_exhausted=签到/请求成功；frozen=定时检测成功或 TTL 到期；available=清除冻结与条件态。
+ACCOUNT_STATE_TARGETS = ("disabled", "credential_invalid", "quota_exhausted", "frozen", "available")
 
 # 自然边界周期：到当天/本周日/月末结束的冻结，在接近边界时触发会很快解冻，
 # 解冻后又立刻被请求、再次触发、又只冻到边界结束，反复横跳。
@@ -310,7 +317,7 @@ def normalize_freeze_rule(rule: dict | None) -> dict | None:
     # headers / body 条件必须有 key（headers 是响应头名，body 是响应体点分路径如 error.code）。
     if condition in ("headers", "body") and not key:
         return None
-    if condition in ("status_code", "exception", "error_type"):
+    if condition in ("status_code", "exception", "error_type", "error_kind"):
         key = ""
 
     operator = str(rule.get("operator") or "").strip()
@@ -345,6 +352,20 @@ def normalize_freeze_rule(rule: dict | None) -> dict | None:
 
     if freeze_object not in FREEZE_OBJECTS:
         return None
+    if freeze_object == "account_state":
+        # 账号状态对象：freeze_period 承载目标状态名，freeze_value 忽略。
+        if freeze_period not in ACCOUNT_STATE_TARGETS:
+            return None
+        return {
+            "condition": condition,
+            "key": key,
+            "operator": operator,
+            "value": value,
+            "freeze_object": freeze_object,
+            "freeze_period": freeze_period,
+            "freeze_value": 0,
+            "enabled": rule.get("enabled", True) is not False,
+        }
     if freeze_period not in FREEZE_PERIODS:
         return None
     # disabled 仅对账号/渠道有效；模型类对象不支持禁用
@@ -409,7 +430,7 @@ def validate_freeze_policy(policy: dict | None) -> dict:
             raise ValueError(f"第 {idx + 1} 条冻结规则必须是 JSON 对象")
         condition = str(rule.get("condition") or "").strip().lower()
         if condition not in FREEZE_CONDITION_TYPES:
-            raise ValueError(f"第 {idx + 1} 条冻结规则 condition 非法（只能是 status_code/headers/exception/error_type）")
+            raise ValueError(f"第 {idx + 1} 条冻结规则 condition 非法（只能是 status_code/headers/exception/error_type/error_kind/body）")
         if condition == "exception":
             pass
         else:
@@ -427,7 +448,12 @@ def validate_freeze_policy(policy: dict | None) -> dict:
         freeze_period = str(rule.get("freeze_period") or "").strip().lower()
         freeze_value = _int_value(rule.get("freeze_value"), 0)
         if freeze_object not in FREEZE_OBJECTS:
-            raise ValueError(f"第 {idx + 1} 条冻结规则 freeze_object 非法（只能是 account/account_model/channel/channel_model）")
+            raise ValueError(f"第 {idx + 1} 条冻结规则 freeze_object 非法（只能是 account/account_model/channel/channel_model/account_state）")
+        if freeze_object == "account_state":
+            # 账号状态对象：freeze_period 承载目标状态名
+            if freeze_period not in ACCOUNT_STATE_TARGETS:
+                raise ValueError(f"第 {idx + 1} 条冻结规则 账号状态对象的目标状态非法（只能是 {'/'.join(ACCOUNT_STATE_TARGETS)}）")
+            continue
         if freeze_period not in FREEZE_PERIODS:
             raise ValueError(f"第 {idx + 1} 条冻结规则 freeze_period 非法")
         if freeze_period == "disabled" and freeze_object not in FREEZE_OBJECTS_SUPPORT_DISABLED:
@@ -463,39 +489,87 @@ def freeze_rule_to_action(freeze_object: str, freeze_period: str, freeze_value: 
     """把新二维模型（对象+周期）翻译为冷却动作。
 
     返回:
-      scope: "account" | "account_model" | "channel" | "channel_model"
+      scope: "account" | "account_model" | "channel" | "channel_model" | "account_state"
       seconds: 临时冻结的实际冷却秒数；禁用/永久冻结/不冻结均为 0（不走 TTL）
       permanent: 是否为永久冻结（is_frozen 状态位，可被定时检测解冻）
       disable: 是否为禁用（账号 switch off / 渠道 enabled off，非冻结，不被探测解冻）
+      state: 账号状态对象时的目标状态名（AccountState，其余对象为空串）
       freeze_mode: 供读取侧 reason 展示用的兼容字符串
     """
     obj = str(freeze_object or "").strip().lower()
     period = str(freeze_period or "").strip().lower()
     scope = obj if obj in FREEZE_OBJECTS else "account"
     if period == "none":
-        return {"scope": scope, "seconds": 0, "permanent": False, "disable": False, "freeze_mode": "no_freeze"}
+        return {"scope": scope, "seconds": 0, "permanent": False, "disable": False, "state": "", "freeze_mode": "no_freeze"}
+    if obj == "account_state":
+        # 账号状态对象：period 字段承载目标状态名（normalize 已校验合法），不冻结只改状态。
+        target = period if period in ACCOUNT_STATE_TARGETS else ""
+        return {"scope": "account_state", "seconds": 0, "permanent": False, "disable": False,
+                "state": target, "freeze_mode": f"account_state_{target}" if target else "no_freeze"}
     if period == "disabled":
         # 禁用：账号 switch off / 渠道 enabled off。是禁用不是冻结，不写 TTL、不写 is_frozen，
         # 不被定时检测解冻（禁用账号永不进入检测候选）。需人工启用。
-        return {"scope": scope, "seconds": 0, "permanent": False, "disable": True, "freeze_mode": f"{obj}_disabled"}
+        return {"scope": scope, "seconds": 0, "permanent": False, "disable": True, "state": "", "freeze_mode": f"{obj}_disabled"}
     if period == "permanent":
         # 永久冻结：仅账号，置 is_frozen=True。是冻结，可被定时检测成功解冻。
-        return {"scope": "account", "seconds": 0, "permanent": True, "disable": False, "freeze_mode": "account_permanent"}
+        return {"scope": "account", "seconds": 0, "permanent": True, "disable": False, "state": "", "freeze_mode": "account_permanent"}
     seconds = _period_to_seconds(period, freeze_value)
-    return {"scope": scope, "seconds": seconds, "permanent": False, "disable": False, "freeze_mode": f"{obj}_{period}"}
+    return {"scope": scope, "seconds": seconds, "permanent": False, "disable": False, "state": "", "freeze_mode": f"{obj}_{period}"}
+
+
+def _parse_body_text(text: str):
+    """把响应体文本解析成 JSON；失败返回 None。
+
+    两种形态都要认：
+    - 非流式错误体：整段就是 JSON（``{"code":11128,"msg":"..."}``）；
+    - 流式错误体：上游用 SSE 帧回错误，原文是 ``event: error\ndata: {...}`` 多行文本，
+      错误信封通常在最后一帧。整段 parse 失败时逐行倒序找 ``data:`` 载荷再试。
+    """
+    text = str(text or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        pass
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            return json.loads(payload)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+    return None
+
+
+def _body_candidates(body) -> tuple:
+    """响应体候选序列（冻结规则 condition="body" 的匹配体）。
+
+    调用方会把「上游原始响应体」和「异常 detail 归一信封」一起传进来，匹配时按顺序
+    逐个尝试字段路径——同一份规则既能写上游字段（code/msg），也能写归一字段
+    （error.code）。
+    """
+    if body is None:
+        return ()
+    if isinstance(body, (list, tuple)):
+        return tuple(item for item in body if item is not None)
+    return (body,)
 
 
 def _resolve_body_field(body, key: str):
     """从上游响应体按点分路径取字段值。
 
-    body 支持已解析的 dict 或 JSON 字符串（上游错误响应体文本）；
+    body 支持已解析的 dict、JSON 字符串（上游错误响应体文本）或 SSE 帧文本；
     key 为点分路径，如 ``error.code`` / ``error.message`` / ``request_id``。
     解析失败或路径不存在时返回 None。
     """
     if isinstance(body, str):
-        try:
-            body = json.loads(body)
-        except (TypeError, ValueError, json.JSONDecodeError):
+        body = _parse_body_text(body)
+        if body is None:
             return None
     cur = body
     for part in str(key or "").split("."):
@@ -516,17 +590,22 @@ def match_freeze_rules(
     headers: dict | None = None,
     exception: bool = False,
     error_code: str | None = None,
+    error_kind: str | None = None,
     body=None,
 ) -> dict | None:
     """根据响应上下文匹配冻结规则，返回第一条命中的冻结动作。
 
+    body 是 condition="body" 的匹配上下文：可传上游响应体原文（str，含 SSE 帧形态）、
+    已解析的 dict，或它们组成的 list（按顺序逐个尝试字段路径）。
+
     返回 None 表示无命中。命中返回:
       {
         "rule": <规范化后的规则>,
-        "scope": "account" | "account_model",
+        "scope": "account" | "account_model" | "channel" | "channel_model" | "account_state",
         "seconds": int,
         "permanent": bool,
         "disable": bool,
+        "state": str,        # scope=account_state 时的目标账号状态（AccountState 名）
         "freeze_mode": str,
       }
     """
@@ -556,13 +635,24 @@ def match_freeze_rules(
         elif condition == "headers":
             actual = header_map.get(rule["key"].strip().lower())
         elif condition == "body":
-            actual = _resolve_body_field(body, rule["key"])
+            # 多个候选体（上游原文 + 异常 detail 信封）逐个取字段，取到第一个非 None 的即用。
+            actual = None
+            for candidate in _body_candidates(body):
+                actual = _resolve_body_field(candidate, rule["key"])
+                if actual is not None:
+                    break
             if actual is None and operator != "exists":
                 continue
         elif condition == "error_type":
             if not error_code:
                 continue
             actual = error_code
+        elif condition == "error_kind":
+            # 渠道语义异常的 kind（providers/base.py ChannelError 家族：
+            # credential_invalid / quota_exhausted / temporary_freeze / …）
+            if not error_kind:
+                continue
+            actual = error_kind
         else:  # exception
             if not exception:
                 continue
@@ -573,6 +663,7 @@ def match_freeze_rules(
                 "seconds": action["seconds"],
                 "permanent": action["permanent"],
                 "disable": action["disable"],
+                "state": action.get("state", ""),
                 "freeze_mode": action["freeze_mode"],
             }
             continue
@@ -585,6 +676,7 @@ def match_freeze_rules(
             "seconds": action["seconds"],
             "permanent": action["permanent"],
             "disable": action["disable"],
+            "state": action.get("state", ""),
             "freeze_mode": action["freeze_mode"],
         }
     return None
@@ -705,6 +797,19 @@ def get_effective_provider_policy_sync(provider_name: str) -> dict:
         "freeze_policy": default_freeze_policy(),
         "extra": {},
     }
+
+
+def peek_cached_provider_policy(provider_name: str) -> dict | None:
+    """只在缓存**确实命中**时返回策略，冷缓存返回 None（而非全零模板）。
+
+    与 :func:`get_effective_provider_policy_sync` 的区别：后者冷缓存兜底一份全零，
+    适合「必须有 dict 才能继续」的调用方；但热加载/60s 对账据此装配运行对象限额时，
+    会把这份并不存在的零策略当权威，反向抹掉渠道 ``rate_limit`` 里的限额（并发归 0 =
+    「设了不生效」的另一半根因）。这类调用方要的是「有权威策略就用、没有就走渠道档」，
+    故用本函数：None 表示「尚无权威策略」，交由兜底链落到渠道 ``*_per_account``。
+    """
+    cached = _policy_cache.get(provider_name)
+    return dict(cached[1]) if cached else None
 
 
 def clear_policy_cache(provider_name: str | None = None):

@@ -5,7 +5,8 @@ send logs. Storage only; multi-user isolation is enforced by ``owner_id`` in
 the service layer. The channel ``secret`` is masked before leaving the service.
 
 Enums (from upstream consts):
-* NotifyChannelKind: dingtalk | feishu | wecom | webhook | wechat_mp
+* NotifyChannelKind: dingtalk | feishu | wecom | webhook | wechat_mp |
+                     notify_center | mobile_push | bot（平台 Bot，target_id=mc_bots.id）
 * NotifyOwnerType:   user | team | platform
 * NotifyEventType:   task.created | task.ended | vm.expiring_soon |
                      quota.refreshed | quota.basic_exhausted |

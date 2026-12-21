@@ -1,4 +1,4 @@
-"""Node orchestration routes — agent-compose nodes ↔ team groups.
+"""Node orchestration routes — agent-compose nodes ↔ platform users.
 
 Two surfaces, one service (:mod:`nodes_service`):
 
@@ -7,9 +7,8 @@ Two surfaces, one service (:mod:`nodes_service`):
   Gated to platform admins (or the emergency admin token). These admin routes are
   the *sole* control entrypoint: the node server no longer exposes an
   unauthenticated HTTP control surface.
-* **Team self-service** ``/api/v1/teams/{...}/groups/{gid}/nodes*`` — a group's
-  members act on the nodes bound to their group. The permission is derived from
-  the bound node's role (management ⇒ may launch execution nodes).
+* **Team self-service** ``/api/v1/teams/*`` — a user acts on the machines they
+  own (``NodeOwner``). 2026-11 分组退役后，节点可见性与权限都只认归属表。
 
 If the node server is switched off (the emergency escape hatch), control-plane
 calls raise ``NodeServerUnavailable`` which is surfaced as HTTP 503.
@@ -19,11 +18,10 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from urllib.parse import urlparse
 
 from .node_client import NodeServerUnavailable, RPCError
 from .deps import client_meta, get_current_team_id, get_current_user
-from .models import TeamGroup, User
+from .models import User
 from .nodes_service import (
     SUPPORTED_EDITORS,
     NodesServiceError,
@@ -39,25 +37,6 @@ from .routes_shell_approval import _normalize_shell, _validate_command_key
 
 from loguru import logger
 
-# 进程内一次性门闩：节点 dial-back URL 配成回环时只警告一次（每个 onboard 都会走这条路，
-# 但日志风暴无用），让"远程机器节点连不上"这类配置坑能被服务端日志直接定位。
-_LOOPBACK_DIALBACK_WARNED = False
-
-
-async def _group_team_id(group_id: str) -> str | None:
-    """Resolve a group's owning team id for audit scoping (None on any failure).
-
-    ``mc_audits`` is team-scoped; the node delete surfaces only carry a group
-    id, so we look up the group's team. A miss must never block the unbind, so
-    every failure degrades to ``None`` and the caller simply skips the audit.
-    """
-    try:
-        import uuid as _uuid
-
-        group = await TeamGroup.get_or_none(id=_uuid.UUID(str(group_id)))
-        return str(group.team_id) if group is not None else None
-    except Exception:
-        return None
 
 # Admin-global node control plane.
 admin_router = APIRouter(prefix="/api/v1/admin", tags=["user-platform-nodes-admin"])
@@ -75,19 +54,12 @@ class OnboardNodeReq(BaseModel):
     manager_node_id: str | None = None  # execution role only; empty = synthetic manager
     labels: dict[str, str] | None = None
     proxy_config_id: str = ""  # 该节点绑定的出口代理池条目；空=直连
-
-
-class BindNodeReq(BaseModel):
-    node_id: str
-
-
-class CreateExecutionNodeReq(BaseModel):
-    startup_method: str = "docker"
-    node_name: str | None = None
-    image: str | None = None
-    # 该节点绑定的出口代理池条目 id（空 = 直连）。落进节点记录 + install bootstrap，
-    # 节点从 GitHub 下载安装/升级二进制走它；与 admin onboard 同口径。
-    proxy_config_id: str = ""
+    # 该节点要拨号的服务端地址（含端口）。空 = 用全局配置/请求 origin 兜底。
+    #
+    # 为什么要按节点单独指定：同一个服务端下不同节点网络位置不同——局域网里的
+    # 节点该拨内网地址，跑在公网托管平台（创空间等）的节点该拨公网地址，一个全局
+    # 值满足不了两边。前端预填当前服务地址+节点端口，用户可改。
+    server_address: str = ""
 
 
 class PutNodeShellApprovalReq(BaseModel):
@@ -115,6 +87,7 @@ _REASON_STATUS = {
     "group_not_found": 404,
     "node_not_found": 404,
     "node_not_bound": 404,
+    "not_found": 404,
     "node_id_required": 400,
     "no_manage_rights": 403,
     # 数据侧 select/解析类错误，与控制面 RPC 同名代码对齐（412/400）。
@@ -202,11 +175,27 @@ async def _guard(coro):
     try:
         return await coro
     except NodeServerUnavailable as exc:
+        logger.warning("[nodes] request failed: 节点服务未启用: {}", exc)
         raise HTTPException(status_code=503, detail=f"节点服务未启用：{exc}")
     except RPCError as exc:
         # In-process NodeService domain error (invalid_argument/not_found/…).
+        # 4xx 是用户可自行纠正的操作错误（选错代理、节点不在线等），原样留痕：
+        # 日志里只有「POST /xxx 400」时，排查只能靠复现反推（2026-11-08 实测）。
+        # not_found 例外：升级进度接口被前端每 3s 轮询，「暂无进度」是常态而不是
+        # 故障，记下来会刷爆日志。
+        if exc.code == "not_found":
+            pass
+        elif _RPC_CODE_STATUS.get(exc.code, 400) < 500:
+            logger.info("[nodes] request rejected ({}): {}", exc.code, exc.message)
+        else:
+            logger.warning("[nodes] request failed ({}): {}", exc.code, exc.message)
         raise HTTPException(status_code=_RPC_CODE_STATUS.get(exc.code, 400), detail=exc.message)
     except NodesServiceError as exc:
+        # NodesServiceError 的形状是 reason + str(exc)（见 _raise_domain），不是
+        # RPCError 的 code/message——别混用，否则这里自己抛 AttributeError。
+        # not_found 同上：轮询常态，不记。
+        if exc.reason != "not_found":
+            logger.info("[nodes] request rejected ({}): {}", exc.reason, exc)
         _raise_domain(exc)
 
 
@@ -215,40 +204,41 @@ async def _guard(coro):
 
 @admin_router.get("/nodes")
 async def admin_list_nodes(status: str | None = None, _: User = Depends(_require_admin)) -> dict:
+    """列出全部节点（可按 status 过滤）；节点服务关闭时返回 503。"""
     return await _guard(nodes_service.list_nodes(status))
 
 
-def _node_server_url(request: Request) -> str:
-    """Public origin a remote node agent dials back to.
+@admin_router.get("/machines")
+async def admin_list_machines(_: User = Depends(_require_admin)) -> dict:
+    """设置页「运维 → 机器」：全平台机器扁平列表（跨项目/跨用户，含归属列）。
 
-    Prefers the configured ``node_server_public_url`` (set behind a reverse
-    proxy / for a stable console URL); otherwise derives it from the current
-    request origin so a single-host deployment needs no extra config.
-
-    Note this is the DIAL-BACK origin, not the control-plane address: the node
-    control process is separate (``python -m node_server``), and this data
-    service reaches it via ``agent_compose_base_url`` / ``node_control_token``
-    (see ``node_client/client.py``); when that is unreachable, node listings
-    surface HTTP 503.
+    与 ``GET /nodes``（控制面台账原样，节点管理页拿去画管理节点树）不同，
+    本接口是「一台机器一行」的扁平视图，另附 agent_count / creator_id /
+    editor_occupancy 三个归属列。
     """
-    from . import config
+    return await _guard(nodes_service.list_all_machines())
 
-    configured = (config.settings.node_server_public_url or "").strip().rstrip("/")
-    if configured:
-        # 远程节点用这个地址拨回控制面。配成 127.0.0.1/localhost 时，只有同机
-        # 节点能连（别的机器上 127.0.0.1 指向它自己）——远程节点会永远停在
-        # 「等待节点上线」。有显式配置就说明管理员在意这个值，回环几乎必是坑。
-        global _LOOPBACK_DIALBACK_WARNED
-        host = (urlparse(configured).hostname or "").lower()
-        if host in ("127.0.0.1", "localhost", "::1", "") and not _LOOPBACK_DIALBACK_WARNED:
-            _LOOPBACK_DIALBACK_WARNED = True
-            logger.warning(
-                "[nodes] AGENT_COMPOSE_NODE_SERVER_PUBLIC_URL 配成了回环地址 {}，"
-                "远程机器上的节点将拨到自己机器而永远连不上；如需远程节点接入，"
-                "请改为本机局域网/公网可达地址", configured,
-            )
-        return configured
-    # Derive from the request: scheme://host (host already includes any port).
+
+def _node_server_url(request: Request, explicit: str = "") -> str:
+    """Origin a node agent dials back to (``scheme://host[:port]``).
+
+    D1 把节点控制面并进了主进程（``/ws/node`` + NodeService 都挂在 ``SERVER_PORT`` 上），
+    所以「节点该拨哪个地址」就等于「操作者此刻用哪个地址访问控制台」——直接取请求
+    origin 即可，不再需要一个单独的全局 ``node_server_public_url`` 配置（它只会从旧部署
+    残留一个退役端口，把每个新节点烘成拨死端口）。
+
+    仍保留 **per-node 显式地址** 优先：同一个服务端下不同节点网络位置不同——局域网节点
+    拨内网地址、公网托管平台节点拨公网地址——控制台入驻弹框已按当前 origin 预填这一栏，
+    反代后面的部署可手改成实际映射。空值时才回退到请求 origin。
+    """
+    # 节点自带的地址优先。只补协议、剥尾斜杠，不做别的猜测——用户可能填
+    # ``192.168.1.5:8001`` 或 ``node.example.com:8001``。
+    node_specific = (explicit or "").strip().rstrip("/")
+    if node_specific:
+        if not node_specific.lower().startswith(("http://", "https://")):
+            node_specific = "http://" + node_specific
+        return node_specific
+    # D1 后控制面就在本进程，请求 origin 就是节点要拨的地址。
     return f"{request.url.scheme}://{request.url.netloc}"
 
 
@@ -256,6 +246,12 @@ def _node_server_url(request: Request) -> str:
 async def admin_onboard_node(
     body: OnboardNodeReq, request: Request, _: User = Depends(_require_admin)
 ) -> dict:
+    """入驻一个新节点（管理/执行），返回 node_id + secret 并写入短期 bootstrap。
+
+    可安装节点（返回 secret）会把自包含 bootstrap 脚本所需信息（拨回地址、
+    角色、代理）存入 Redis，新机器按 node_id 即可取用，无需管理员会话；
+    Redis 写入失败只告警，不影响入驻结果本身。
+    """
     result = await _guard(
         nodes_service.onboard_node(
             role=body.role,
@@ -276,7 +272,7 @@ async def admin_onboard_node(
             await save_node_bootstrap(
                 result["node_id"],
                 secret=result["secret"],
-                server_url=_node_server_url(request),
+                server_url=_node_server_url(request, body.server_address),
                 role=(result.get("node") or {}).get("role") or body.role,
                 startup_method=(result.get("node") or {}).get("startup_method") or body.startup_method,
                 proxy_config_id=body.proxy_config_id,
@@ -292,11 +288,13 @@ async def admin_onboard_node(
 
 @admin_router.post("/nodes/{node_id}/approve")
 async def admin_approve_node(node_id: str, _: User = Depends(_require_admin)) -> dict:
+    """审批通过一个节点（管理端控制面动作）。"""
     return await _guard(nodes_service.approve_node(node_id))
 
 
 @admin_router.post("/nodes/{node_id}/revoke")
 async def admin_revoke_node(node_id: str, _: User = Depends(_require_admin)) -> dict:
+    """撤销一个节点：记录保留为 REVOKED 状态以便留痕（硬删除见 delete）。"""
     return await _guard(nodes_service.revoke_node(node_id))
 
 
@@ -304,6 +302,10 @@ async def admin_revoke_node(node_id: str, _: User = Depends(_require_admin)) -> 
 async def admin_node_shell_approval_catalog(
     node_id: str, _: User = Depends(_require_admin)
 ) -> dict:
+    """返回节点可用的 shell 审批预设命令目录（按 shell 类型分组）。
+
+    附带推断出的节点实际 shell flavor，供管理端渲染预置项。
+    """
     node = await _require_execution_node(node_id)
     grouped = {flavor: [] for flavor in ("posix", "powershell", "cmd", "unknown")}
     for item in PRESET_APPROVAL_CATALOG:
@@ -319,6 +321,7 @@ async def admin_node_shell_approval_catalog(
 async def admin_list_node_shell_approval(
     node_id: str, _: User = Depends(_require_admin)
 ) -> dict:
+    """列出节点当前的 shell 命令审批策略。"""
     node = await _require_execution_node(node_id)
     return {
         "node_id": node_id,
@@ -335,6 +338,10 @@ async def admin_put_node_shell_approval(
     request: Request,
     user: User = Depends(_require_admin),
 ) -> dict:
+    """新增/更新一条节点的 shell 命令审批策略，并记录审计。
+
+    note 超过 255 字返回 422；command_key 按 shell 类型校验规范化。
+    """
     await _require_execution_node(node_id)
     shell = _normalize_shell(body.shell_flavor)
     if len(body.note or "") > 255:
@@ -357,6 +364,7 @@ async def admin_delete_node_shell_approval(
     request: Request,
     user: User = Depends(_require_admin),
 ) -> dict:
+    """删除一条节点的 shell 审批策略，并记录审计；command_key 为空返回 422。"""
     await _require_execution_node(node_id)
     shell = _normalize_shell(shell_flavor)
     key = (command_key or "").strip().lower()
@@ -378,6 +386,7 @@ async def admin_clear_node_shell_approval(
     shell_flavor: str | None = None,
     user: User = Depends(_require_admin),
 ) -> dict:
+    """清空节点的 shell 审批策略（可选按 shell_flavor 限定），并记录审计。"""
     await _require_execution_node(node_id)
     shell = _normalize_shell(shell_flavor) if shell_flavor is not None else None
     deleted = await shell_approval_service.clear_node_policy(node_id, shell)
@@ -403,6 +412,7 @@ async def admin_delete_node(node_id: str, _: User = Depends(_require_admin)) -> 
 
 @admin_router.delete("/nodes/{node_id}/onboard")
 async def admin_revoke_onboard_node(node_id: str, _: User = Depends(_require_admin)) -> dict:
+    """撤销节点的入驻（未注册的删记录，已注册的按入驻回退处理）。"""
     return await _guard(nodes_service.revoke_onboard_node(node_id))
 
 
@@ -461,13 +471,14 @@ async def admin_update_node_global_config(
     )
 
 
-    manager_node_id: str
-
-
 class NodeCapacityReq(BaseModel):
     max_sessions: int | None = None
     cpu_total: float | None = None
     memory_total: int | None = None
+
+
+class MoveNodeReq(BaseModel):
+    manager_node_id: str
 
 
 @admin_router.patch("/nodes/{node_id}/capacity")
@@ -487,27 +498,87 @@ async def admin_set_node_capacity(
 async def admin_move_node(
     node_id: str, body: MoveNodeReq, _: User = Depends(_require_admin)
 ) -> dict:
-    """把执行节点挪到 body.manager_node_id 指定的管理节点下。"""
+    """把执行节点挪到 body.manager_node_id 指定的管理节点下。
+
+    **spec ``movable=False`` 的类型拒绝移动**（后端是最终防线，不能只在前端藏按钮）：
+    如创空间子节点依赖其管理节点的 ModelScope 令牌，挪走就失凭据。
+    """
+    await _guard_move_movable(node_id)
     return await _guard(nodes_service.move_node(node_id, body.manager_node_id))
+
+
+async def _guard_move_movable(node_id: str) -> None:
+    """按「当前所属管理节点」的 spec ``movable`` 决定能否移动。缺 spec/无绑定 → 放行。"""
+    from fastapi import HTTPException
+
+    try:
+        from .models_carrier import NodeCarrierBinding
+        from .carrier_service import load_spec_for_binding
+
+        child = await NodeCarrierBinding.get_or_none(node_id=node_id)
+        if child is None or not str(child.manager_node_id or "").strip():
+            return  # 没有管理节点归属（老节点/独立执行节点）：不拦
+        mgr = await NodeCarrierBinding.get_or_none(node_id=child.manager_node_id)
+        if mgr is None:
+            return
+        spec = await load_spec_for_binding(mgr)
+        manifest = dict(getattr(spec, "MANIFEST", {}) or {})
+        if manifest.get("movable") is False:
+            raise HTTPException(
+                status_code=400,
+                detail=f"该类型管理节点（{manifest.get('label') or mgr.carrier_name}）的子节点"
+                       f"不支持移动到其它管理节点（spec movable=False）")
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001 - 载体层不可用时不拦（普通节点移动照常）
+        return
 
 
 @admin_router.post("/nodes/{node_id}/editors/{editor}/install")
 async def admin_install_node_editor(
     node_id: str, editor: str, _: User = Depends(_require_admin)
 ) -> dict:
-    """在该节点上安装一个受支持的编辑器 CLI（claude/codex/gemini/opencode）。"""
-    return await _guard(nodes_service.manage_editor(node_id, editor, "install"))
+    """在该节点上安装一个受支持的编辑器 CLI（claude/codex/gemini/opencode）。
+
+    异步受理：真实安装在后台任务跑（npm 安装/内置部署动辄数分钟，同步长请求
+    会被网关 600s 掐断报假 503——2026-11 实测），进度经
+    ``GET /nodes/{id}/editors/{editor}/install-status`` 轮询。
+    """
+    return await _guard(nodes_service.start_editor_install(node_id, editor))
+
+
+@admin_router.get("/nodes/{node_id}/editors/{editor}/install-status")
+async def admin_editor_install_status(
+    node_id: str, editor: str, _: User = Depends(_require_admin)
+) -> dict:
+    """轮询一次编辑器/内置运行时的安装进度快照。"""
+    return await _guard(nodes_service.editor_install_status(node_id, editor))
+
+
+@admin_router.post("/nodes/{node_id}/editors/{editor}/uninstall")
+async def admin_uninstall_node_editor(
+    node_id: str, editor: str, request: Request, user: User = Depends(_require_admin)
+) -> dict:
+    """卸载该节点上的一个编辑器 CLI 或内置运行时（editor=lubricant）。
+
+    占用守卫：该节点上还有绑定同 provider 的编辑器实例时返回 409（CLI 没了
+    会话全起不来）。手动安装类编辑器（cursor/码道/QoderCN）节点侧拒绝并携带
+    官方安装器提示。
+    """
+    result = await _guard(nodes_service.uninstall_editor(node_id, editor))
+    await _audit_node_action(user, node_id, "node.editor_uninstall", {"editor": editor}, result)
+    return result
 
 
 @admin_router.post("/nodes/{node_id}/host-tools/{tool}/install")
 async def admin_install_node_host_tool(
     node_id: str, tool: str, request: Request, _: User = Depends(_require_admin)
 ) -> dict:
-    """在该节点上安装宿主级运行依赖（当前仅 nodejs：Node.js + npm）。
+    """在该节点上安装宿主级运行依赖。
 
-    环境面板/审批弹窗的「安装」按钮走这里。下载在节点上经其出口代理执行，
-    控制面守卫与编辑器安装同口径（在线即可，不要求已审批——审批门禁本身
-    就卡在缺 Node.js 上）。
+    nodejs / python：异步受理（归档 ~60MB，同步请求会挂十几分钟再 500），进度经
+    ``GET .../host-tools/{tool}/install-status`` 轮询；xcode 是检测/异步 job 型，
+    仍走原同步入口（内部起 HostToolJob）。下载在节点上经其出口代理执行。
     """
     body: dict = {}
     try:
@@ -516,13 +587,29 @@ async def admin_install_node_host_tool(
             body = parsed
     except Exception:
         body = {}
+    if (tool or "").strip().lower() == "xcode":
+        return await _guard(
+            nodes_service.install_host_tool(
+                node_id,
+                tool,
+                proxy_config_id=str(body.get("proxy_config_id") or ""),
+            )
+        )
     return await _guard(
-        nodes_service.install_host_tool(
+        nodes_service.start_host_tool_install(
             node_id,
             tool,
             proxy_config_id=str(body.get("proxy_config_id") or ""),
         )
     )
+
+
+@admin_router.get("/nodes/{node_id}/host-tools/{tool}/install-status")
+async def admin_host_tool_install_status(
+    node_id: str, tool: str, _: User = Depends(_require_admin)
+) -> dict:
+    """轮询宿主工具安装进度快照。"""
+    return await _guard(nodes_service.host_tool_install_status(node_id, tool))
 
 
 @admin_router.post("/nodes/{node_id}/refresh-labels")
@@ -624,6 +711,34 @@ async def admin_latest_node_release(_: User = Depends(_require_admin)) -> dict:
     }
 
 
+@admin_router.get("/nodes/release-cache")
+async def admin_node_release_cache(_: User = Depends(_require_admin)) -> dict:
+    """服务器本地节点包缓存状态。
+
+    节点安装已改为「从服务端本地缓存下载」（不再由节点直连 GitHub、也不再让
+    操作者给节点配下载代理）。当 ``ok=false``（本地没有任何已缓存版本）时，
+    说明服务器还没把节点包拉下来——应提示管理员到「资源管理 → 市场拉取代理」
+    配置代理，让服务器自动下载，而不是让节点去直连。
+    """
+    from server import node_release_sync
+
+    status = await node_release_sync.download_status()
+    status["manual"] = node_release_sync.manual_cache_state()
+    return status
+
+
+@admin_router.post("/nodes/release-cache/download")
+async def admin_trigger_node_release_cache(_: User = Depends(_require_admin)) -> dict:
+    """管理员点「立即缓存」：把市场最新版本下载到服务器本地。
+
+    幂等：已有任务在跑则直接返回其状态。下载结果通过 GET /nodes/release-cache
+    的 ``manual`` 字段轮询。
+    """
+    from server import node_release_sync
+
+    return await node_release_sync.trigger_manual_cache()
+
+
 @admin_router.post("/nodes/{node_id}/upgrade")
 async def admin_upgrade_node(
     node_id: str, request: Request, _: User = Depends(_require_admin)
@@ -641,6 +756,7 @@ async def admin_upgrade_node(
         nodes_service.upgrade_node(
             node_id,
             proxy_config_id=str(body.get("proxy_config_id") or ""),
+            request_base_url=str(request.base_url).rstrip("/"),
         )
     )
 
@@ -664,6 +780,7 @@ async def admin_self_upgrade_node(
         nodes_service.upgrade_node(
             node_id,
             proxy_config_id=str(body.get("proxy_config_id") or ""),
+            request_base_url=str(request.base_url).rstrip("/"),
         )
     )
 
@@ -687,6 +804,7 @@ async def admin_runtime_upgrade_node(
         nodes_service.upgrade_node(
             node_id,
             proxy_config_id=str(body.get("proxy_config_id") or ""),
+            request_base_url=str(request.base_url).rstrip("/"),
         )
     )
 
@@ -697,6 +815,17 @@ async def admin_node_upgrade_defaults(node_id: str, _: User = Depends(_require_a
     node = await nodes_service.get_node_if_exists(node_id)
     last_proxy = str(node.get("last_proxy_config_id") or "") if node else ""
     return {"last_proxy_id": last_proxy}
+
+
+@admin_router.get("/nodes/{node_id}/upgrade-status")
+async def admin_node_upgrade_status(node_id: str, _: User = Depends(_require_admin)) -> dict:
+    """升级进度快照（runtime / 节点程序两步：阶段 + 下载字节 + 终态）。
+
+    控制面内存态、按 node_id 跨重连存活——节点程序替换必然断连，重启窗口
+    正是轮询最需要的时候，所以这里不做在线检查。404=该节点没跑过升级
+    （前端弹窗据此区分「暂无进度」与「进行中」）。
+    """
+    return await _guard(nodes_service.upgrade_status(node_id))
 
 
 # ── admin: node agent binaries (served by ai-lubricant, not agent-compose) ────
@@ -739,32 +868,6 @@ async def admin_get_node_detail(node_id: str, _: User = Depends(_require_admin))
 
 
 # ── admin: node ↔ group bindings ──────────────────────────────────────────
-
-
-@admin_router.get("/groups/{group_id}/nodes")
-async def admin_list_group_nodes(group_id: str, _: User = Depends(_require_admin)) -> dict:
-    return await _guard(nodes_service.list_group_nodes(group_id))
-
-
-@admin_router.post("/groups/{group_id}/nodes")
-async def admin_bind_group_node(group_id: str, body: BindNodeReq, _: User = Depends(_require_admin)) -> dict:
-    return await _guard(nodes_service.bind_node_to_group(group_id, body.node_id))
-
-
-@admin_router.delete("/groups/{group_id}/nodes/{node_id}")
-async def admin_unbind_group_node(
-    group_id: str, node_id: str, request: Request, user: User = Depends(_require_admin)
-) -> dict:
-    ok = await _guard(nodes_service.unbind_node_from_group(group_id, node_id))
-    if not ok:
-        raise HTTPException(status_code=404, detail="绑定不存在")
-    ip, ua = client_meta(request)
-    await team_users_service.record_audit(
-        await _group_team_id(group_id), str(user.id), "node.unbind",
-        request={"group_id": group_id, "node_id": node_id}, response={"deleted": True},
-        source_ip=ip, user_agent=ua,
-    )
-    return {}
 
 
 # ── team self-service (permission derived from bound node role) ─────────────
@@ -810,58 +913,6 @@ async def team_list_proxies(user: User = Depends(get_current_user)) -> list[dict
     return out
 
 
-@team_router.get("/groups/{group_id}/nodes")
-async def team_list_group_nodes(
-    group_id: str, team_id: str = Depends(get_current_team_id)
-) -> dict:
-    return await _guard(nodes_service.list_team_group_nodes(team_id, group_id))
-
-
-@team_router.get("/groups/{group_id}/node-picker")
-async def team_group_node_picker(
-    group_id: str, team_id: str = Depends(get_current_team_id)
-) -> dict:
-    return await _guard(nodes_service.list_group_node_picker(team_id, group_id))
-
-
-@team_router.post("/groups/{group_id}/nodes")
-async def team_bind_group_node(
-    group_id: str,
-    body: BindNodeReq,
-    request: Request,
-    user: User = Depends(get_current_user),
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    result = await _guard(nodes_service.bind_team_group_node(team_id, group_id, body.node_id))
-    ip, ua = client_meta(request)
-    await team_users_service.record_audit(
-        team_id, str(user.id), "group.bind_node",
-        request={"group_id": group_id, "node_id": body.node_id}, response=result,
-        source_ip=ip, user_agent=ua,
-    )
-    return result
-
-
-@team_router.delete("/groups/{group_id}/nodes/{node_id}")
-async def team_unbind_group_node(
-    group_id: str,
-    node_id: str,
-    request: Request,
-    user: User = Depends(get_current_user),
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    deleted = await _guard(nodes_service.unbind_team_group_node(team_id, group_id, node_id))
-    if not deleted:
-        raise HTTPException(status_code=404, detail="绑定不存在")
-    ip, ua = client_meta(request)
-    await team_users_service.record_audit(
-        team_id, str(user.id), "group.unbind_node",
-        request={"group_id": group_id, "node_id": node_id}, response={"deleted": True},
-        source_ip=ip, user_agent=ua,
-    )
-    return {"deleted": True}
-
-
 @team_router.post("/nodes/{node_id}/approve")
 async def team_approve_node(node_id: str, user: User = Depends(get_current_user)) -> dict:
     """成员侧审批：对用户有权管理的节点放行审批。
@@ -879,29 +930,165 @@ async def team_approve_node(node_id: str, user: User = Depends(get_current_user)
 async def team_install_node_editor(
     node_id: str, editor: str, user: User = Depends(get_current_user)
 ) -> dict:
-    if editor not in SUPPORTED_EDITORS:
+    """成员侧安装受支持的编辑器 CLI（claude/codex/gemini/opencode）。
+
+    编辑器不在支持列表返回 400；``user_can_use_node`` 派生不到管理权返回 403。
+    editor == "lubricant" 是内置运行时：走幂等部署编排（装托管 Python → 推
+    服务文件 → venv → 后台拉起 → /healthz 确认），不是装 CLI。
+    两者都是异步受理：真实安装在后台任务跑（动辄数分钟，同步长请求会被网关
+    掐断），进度经 ``GET .../install-status`` 轮询。
+    """
+    if editor != "lubricant" and editor not in SUPPORTED_EDITORS:
         raise HTTPException(status_code=400, detail="不支持该编辑器")
     if await nodes_service.user_can_use_node(str(user.id), node_id) is None:
         raise HTTPException(status_code=403, detail="无权管理该节点")
-    return await _guard(nodes_service.manage_editor(node_id, editor, "install"))
+    return await _guard(nodes_service.start_editor_install(node_id, editor))
+
+
+@team_router.get("/nodes/{node_id}/editors/{editor}/install-status")
+async def team_editor_install_status(
+    node_id: str, editor: str, user: User = Depends(get_current_user)
+) -> dict:
+    """轮询一次编辑器/内置运行时的安装进度快照。"""
+    if await nodes_service.user_can_use_node(str(user.id), node_id) is None:
+        raise HTTPException(status_code=403, detail="无权管理该节点")
+    return await _guard(nodes_service.editor_install_status(node_id, editor))
+
+
+@team_router.post("/nodes/{node_id}/editors/{editor}/uninstall")
+async def team_uninstall_node_editor(
+    node_id: str, editor: str, request: Request, user: User = Depends(get_current_user)
+) -> dict:
+    """用户侧卸载执行节点上的一个编辑器 CLI 或内置运行时（editor=lubricant）。
+
+    与升级同权限口径（``_require_user_node(execution_only=True)``）；占用守卫：
+    该节点上还有绑定同 provider 的编辑器实例时返回 409。手动安装类编辑器
+    （cursor/码道/QoderCN）节点侧拒绝并携带官方安装器提示。
+    """
+    if editor != "lubricant" and editor not in SUPPORTED_EDITORS:
+        raise HTTPException(status_code=400, detail="不支持该编辑器")
+    await _require_user_node(user, node_id, execution_only=True)
+    result = await _guard(nodes_service.uninstall_editor(node_id, editor))
+    await _audit_node_action(user, node_id, "node.editor_uninstall", {"editor": editor}, result)
+    return result
 
 
 @team_router.post("/nodes/{node_id}/host-tools/{tool}/install")
 async def team_install_node_host_tool(
-    node_id: str, tool: str, user: User = Depends(get_current_user)
+    node_id: str, tool: str, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
-    """成员侧同一安装能力：节点装 Node.js/npm（权限口径与编辑器安装一致）。"""
-    if tool != "nodejs":
+    """成员侧同一安装能力：nodejs（Node.js/npm，编辑器与 runtime 的宿主）、
+    python（托管解释器，内置运行时 venv 的前置）、adb（Android platform-tools，
+    设备自动发现/接入的前提）与 xcode（macOS 构建环境，项目页「构建」打 WDA
+    ipa 的工具链）——权限口径与编辑器安装一致。
+    nodejs/python/adb 异步受理：归档 ~60MB，节点源站慢时同步请求会挂十几分钟
+    再 500；进度经 ``GET .../host-tools/{tool}/install-status`` 轮询。
+    xcode 与 admin 同款走异步 job 三件套（.xip 下载数十分钟，内部起
+    HostToolJob，经 ``POST .../host-tools/xcode/jobs`` 返回 job_id 轮询）。"""
+    if tool not in ("nodejs", "python", "adb", "xcode"):
         raise HTTPException(status_code=400, detail="不支持该宿主工具")
     if await nodes_service.user_can_use_node(str(user.id), node_id) is None:
         raise HTTPException(status_code=403, detail="无权管理该节点")
-    return await _guard(nodes_service.install_host_tool(node_id, tool))
+    if tool == "xcode":
+        body: dict = {}
+        try:
+            parsed = await request.json()
+            if isinstance(parsed, dict):
+                body = parsed
+        except Exception:
+            body = {}
+        return await _guard(
+            nodes_service.start_xcode_install_job(
+                node_id,
+                target_version=str(body.get("target_version") or ""),
+                proxy_config_id=str(body.get("proxy_config_id") or ""),
+            )
+        )
+    return await _guard(nodes_service.start_host_tool_install(node_id, tool))
+
+
+@team_router.get("/nodes/{node_id}/host-tools/{tool}/install-status")
+async def team_host_tool_install_status(
+    node_id: str, tool: str, user: User = Depends(get_current_user)
+) -> dict:
+    """轮询宿主工具安装进度快照。"""
+    if await nodes_service.user_can_use_node(str(user.id), node_id) is None:
+        raise HTTPException(status_code=403, detail="无权管理该节点")
+    return await _guard(nodes_service.host_tool_install_status(node_id, tool))
+
+
+# ── 成员侧 Xcode 安装 job 三件套（与 admin 同一实现，权限口径 user_can_use_node） ──
+
+@team_router.post("/nodes/{node_id}/host-tools/xcode/jobs")
+async def team_start_node_xcode_install(
+    node_id: str, request: Request, user: User = Depends(get_current_user)
+) -> dict:
+    """成员侧启动一次 Xcode 自动安装任务，立即返回 job_id（节点后台执行）。
+
+    body 可选 target_version（"latest" 或显式版本号）与 proxy_config_id；
+    进度用 GET .../jobs/{job_id} 轮询，取消用 POST cancel。"""
+    if await nodes_service.user_can_use_node(str(user.id), node_id) is None:
+        raise HTTPException(status_code=403, detail="无权管理该节点")
+    body: dict = {}
+    try:
+        parsed = await request.json()
+        if isinstance(parsed, dict):
+            body = parsed
+    except Exception:
+        body = {}
+    return await _guard(
+        nodes_service.start_xcode_install_job(
+            node_id,
+            target_version=str(body.get("target_version") or ""),
+            proxy_config_id=str(body.get("proxy_config_id") or ""),
+        )
+    )
+
+
+@team_router.get("/nodes/{node_id}/host-tools/xcode/jobs/{job_id}")
+async def team_get_node_xcode_install(
+    node_id: str, job_id: str, user: User = Depends(get_current_user)
+) -> dict:
+    """成员侧轮询 Xcode 安装任务快照（stage/percent/字节/日志尾/终态）。"""
+    if await nodes_service.user_can_use_node(str(user.id), node_id) is None:
+        raise HTTPException(status_code=403, detail="无权管理该节点")
+    return await _guard(nodes_service.get_xcode_install_job(node_id, job_id))
+
+
+@team_router.post("/nodes/{node_id}/host-tools/xcode/jobs/{job_id}/cancel")
+async def team_cancel_node_xcode_install(
+    node_id: str, job_id: str, user: User = Depends(get_current_user)
+) -> dict:
+    """成员侧请求取消运行中的 Xcode 安装任务（节点在阶段边界协作取消）。"""
+    if await nodes_service.user_can_use_node(str(user.id), node_id) is None:
+        raise HTTPException(status_code=403, detail="无权管理该节点")
+    return await _guard(nodes_service.cancel_xcode_install_job(node_id, job_id))
+
+
+@team_router.post("/nodes/{node_id}/refresh-labels")
+async def team_refresh_node_labels(
+    node_id: str, user: User = Depends(get_current_user)
+) -> dict:
+    """成员侧刷新节点能力标签（与 admin 同一实现、同一守卫链）。
+
+    iOS usbmuxd / adb 等设备环境组件在节点详情「检测」时用它：节点立即重探
+    并回报最新标签，无需重启节点进程、不用等 10 分钟周期能力上报。
+    """
+    if await nodes_service.user_can_use_node(str(user.id), node_id) is None:
+        raise HTTPException(status_code=403, detail="无权管理该节点")
+    return await _guard(nodes_service.refresh_node_labels(node_id))
 
 
 @team_router.post("/nodes/{node_id}/tools/{tool}/install")
 async def team_install_node_tool(
     node_id: str, tool: str, user: User = Depends(get_current_user)
 ) -> dict:
+    """成员侧安装 ocr 工具，并在下发前预检节点是否具备 npm。
+
+    权限口径与其他 team 节点路由一致（``user_can_use_node``）。节点能力快照里
+    没有 npm_version 时不派发注定失败的命令，改为 422 + 结构化引导
+    ``{code: missing_runtime, missing: npm, guide: docker|standalone}``。
+    """
     if tool != "ocr":
         raise HTTPException(status_code=400, detail="不支持该工具")
     if await nodes_service.user_can_use_node(str(user.id), node_id) is None:
@@ -923,71 +1110,66 @@ async def team_install_node_tool(
     return await _guard(nodes_service.manage_editor(node_id, "ocr", "install"))
 
 
-@team_router.post("/groups/{group_id}/management-nodes")
-async def team_create_management_node(
-    group_id: str,
-    body: CreateExecutionNodeReq,
-    request: Request,
-    user: User = Depends(get_current_user),
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    """在分组下创建**管理节点**（用户侧自助）。
+class CreateTeamMachineReq(BaseModel):
+    """用户侧「接入机器」：只说方式与名字，归属由服务端挂创建者。
 
-    用途：首页「接入自己的编辑器」的「创建隔离环境」路径——用户自己没有机器时，
-    让平台起一个 docker 管理节点当运行位置（管理节点会再拉起执行节点）。
-
-    归属隔离：新节点自动绑到该分组（GroupNode），而 ``list_my_nodes`` 只返回用户
-    所属分组的节点，故「只能看到自己的」自然成立——别人的分组他不是成员。
-    ``_owned_group`` 校验分组属于本 team，避免跨 team 建节点。
+    mode：management=管理节点（建新机器用）；cloud=平台自定义机器（优先由自己
+    名下的管理节点自动拉起，或经 manager_id 指定父管理节点）；own=导入自己
+    的机器（standalone 贴命令）。manager_id 仅 cloud 用：管理 tab 建子机器。
     """
-    return await _guard(
-        nodes_service.create_group_management_node(
-            team_id, group_id,
-            startup_method=body.startup_method or "docker",
-            node_name=body.node_name,
-            proxy_config_id=body.proxy_config_id,
-            server_url=_node_server_url(request),
-        )
-    )
+
+    mode: str = "own"
+    node_name: str | None = None
+    proxy_config_id: str = ""
+    manager_id: str = ""
 
 
-@team_router.post("/groups/{group_id}/execution-nodes")
-async def team_create_execution_node(
-    group_id: str,
-    body: CreateExecutionNodeReq,
-    request: Request,
-    team_id: str = Depends(get_current_team_id),
-) -> dict:
-    return await _guard(
-        nodes_service.create_group_execution_node(
-            team_id, group_id,
-            startup_method=body.startup_method,
-            node_name=body.node_name,
-            image=body.image,
-            proxy_config_id=body.proxy_config_id,
-            server_url=_node_server_url(request),
-        )
-    )
+@team_router.get("/nodes/release-cache")
+async def team_node_release_cache(user: User = Depends(get_current_user)) -> dict:
+    """服务器本地节点包缓存状态（用户侧自助接入前检查）。
+
+    与 admin 同名端点同源：节点从服务端本地缓存下载，``ok=false`` 时向导应
+    提示用户联系管理员到「资源管理 → 市场拉取代理」配置代理，让服务器自动
+    下载节点包，而不是让节点直连 GitHub。
+    """
+    from server import node_release_sync
+
+    status = await node_release_sync.download_status()
+    status["manual"] = node_release_sync.manual_cache_state()
+    return status
 
 
-@team_router.delete("/groups/{group_id}/execution-nodes/{node_id}")
-async def team_delete_execution_node(
-    group_id: str,
-    node_id: str,
+@team_router.post("/machines")
+async def team_create_machine(
+    body: CreateTeamMachineReq,
     request: Request,
     user: User = Depends(get_current_user),
     team_id: str = Depends(get_current_team_id),
 ) -> dict:
-    result = await _guard(
-        nodes_service.delete_group_execution_node(team_id, group_id, node_id)
+    """接入一台机器（用户侧自助）。**不再有分组**——机器直接归创建者。
+
+    三种方式（见 ``nodes_service.create_machine``）：management=管理节点、
+    cloud=平台自定义机器、own=导入自己的机器。管理节点也是节点，出现在
+    机器列表里；它的详情页用「管理」tab 创建新机器。
+    """
+    mode = (body.mode or "own").strip()
+    if mode not in ("management", "cloud", "own"):
+        raise HTTPException(status_code=400, detail="mode 必须是 management / cloud / own")
+    # cloud 指定 manager_id 时，校验该管理节点归调用者（防止建到别人机器名下）。
+    if mode == "cloud" and body.manager_id:
+        if await nodes_service.user_can_use_node(str(user.id), body.manager_id) is None:
+            raise HTTPException(status_code=403, detail="无权在该管理节点下创建机器")
+    return await _guard(
+        nodes_service.create_machine(
+            team_id=team_id,
+            user_id=str(user.id),
+            mode=mode,
+            node_name=body.node_name,
+            proxy_config_id=body.proxy_config_id or "",
+            server_url=_node_server_url(request),
+            manager_id=body.manager_id or "",
+        )
     )
-    ip, ua = client_meta(request)
-    await team_users_service.record_audit(
-        team_id, str(user.id), "node.delete",
-        request={"group_id": group_id, "node_id": node_id}, response=result,
-        source_ip=ip, user_agent=ua,
-    )
-    return result
 
 
 # ── team self-service: execution-node runtime management ─────────────────────
@@ -1030,6 +1212,124 @@ async def team_get_node_detail(node_id: str, user: User = Depends(get_current_us
     return await _guard(nodes_service.get_node_detail(node_id))
 
 
+# ── Android 设备（机器详情「Android 设备」Tab）──────────────────────────────
+#
+# 节点 androidhost 每 30s 用 `adb devices -l` 枚举 USB/网络设备并上报 inventory
+# （serial/model/present/tcpip/初始化阶段与进度/最近错误/认领态）。这里把它连同
+# 节点级诊断（是否装了 adb、枚举错误）一起给前端——用户排查「USB 插没插到节点」的
+# 唯一入口就是这张表。
+
+
+async def _latest_android_apk() -> dict:
+    """市场最新 Android 控制 App 的三要素（url/sha256/size/version），供节点重装。
+
+    与 ``/mcp/device-control/apk/latest``（节点「发现即装」的目录端点）同源，只读
+    内存快照；没有 Android 资产时 409（节点侧同样会报 apk_unresolved）。
+    """
+    import device_control_release_catalog as dcrc
+
+    snapshot = await dcrc.get_latest_release()
+    asset = dcrc.select_android_asset(snapshot) or {}
+    url = str(asset.get("download_url") or "").strip()
+    if not url:
+        raise HTTPException(status_code=409, detail="市场还没有发布 Android 控制 App 版本，无法重连")
+    digest = str(asset.get("digest") or asset.get("sha256") or "")
+    if digest.lower().startswith("sha256:"):
+        digest = digest[len("sha256:"):]
+    return {
+        "url": url,
+        "sha256": digest,
+        "size": int(asset.get("size_bytes") or 0),
+        "version": str(snapshot.get("version") or asset.get("version") or ""),
+    }
+
+
+@team_router.get("/nodes/{node_id}/android-devices")
+async def team_node_android_devices(
+    node_id: str, user: User = Depends(get_current_user)
+) -> dict:
+    """机器详情「Android 设备」Tab：节点 adb devices 的真实情况。
+
+    返回节点诊断（adb_available/adb_version/enumerate_error/reported_at）与设备
+    清单。节点没装 adb、控制面不可用、节点离线都不报 500——Tab 要能把「为什么
+    看不到设备」讲清楚（这也是本 Tab 存在的理由）。
+    """
+    row = await _require_user_node(user, node_id)
+    caps = row.get("capabilities") or {}
+    adb_available = str(caps.get("android_mgmt") or "").strip().lower() == "true"
+    base: dict = {
+        "node_id": node_id,
+        "adb_available": adb_available,
+        "adb_version": str(caps.get("adb_version") or ""),
+        "devices": [],
+        "enumerate_error": "",
+        "reported_at": "",
+        "snapshot_revision": 0,
+        "error": "",
+    }
+    if not adb_available:
+        # 常见原因：节点启动时就没有 adb，host-tools 装完后刷新标签即可自举
+        # （节点侧 androidhost.LazyFrameHandler 会在下一帧重试构造）。
+        base["error"] = "节点未安装 adb：先在「机器信息」安装 adb 宿主工具并刷新标签"
+        return base
+    from .node_client import get_node_client
+
+    try:
+        inv = await get_node_client().get_android_devices(node_id)
+    except NodeServerUnavailable as exc:
+        base["error"] = f"节点控制面不可用：{exc}"
+        return base
+    except RPCError as exc:
+        base["error"] = str(exc)
+        return base
+    if isinstance(inv, dict):
+        base.update(
+            {
+                "devices": inv.get("devices") or [],
+                "enumerate_error": str(inv.get("enumerate_error") or ""),
+                "reported_at": str(inv.get("reported_at") or ""),
+                "snapshot_revision": int(inv.get("snapshot_revision") or 0),
+            }
+        )
+    return base
+
+
+@team_router.post("/nodes/{node_id}/android-devices/{serial}/reconnect")
+async def team_node_android_reconnect(
+    node_id: str, serial: str, user: User = Depends(get_current_user)
+) -> dict:
+    """对一台 Android 设备重跑节点初始化流水线（PREPARE，幂等）。
+
+    节点侧 PREPARE = 探测 → 按需装/更新控制 App → 启动 → `adb tcpip 5555` →
+    连接；这就是界面上「重连」按钮的语义（同时覆盖 USB 掉线、tcpip 丢失、APK
+    版本落后三种常见故障）。APK 三要素由服务端从市场快照解析，调用方不传。
+    """
+    await _require_user_node(user, node_id, execution_only=True)
+    serial = (serial or "").strip()
+    if not serial:
+        raise HTTPException(status_code=400, detail="serial 不能为空")
+    apk = await _latest_android_apk()
+    from .node_client import get_node_client
+
+    try:
+        res = await get_node_client().android_start_job(
+            node_id,
+            serial,
+            "prepare",
+            apk_url=apk["url"],
+            apk_sha256=apk["sha256"],
+            apk_size_bytes=apk["size"],
+            apk_version=apk["version"],
+        )
+    except (NodeServerUnavailable, RPCError) as exc:
+        raise HTTPException(status_code=409, detail=f"重连下发失败：{exc}") from exc
+    return {
+        "accepted": True,
+        "serial": serial,
+        "job_id": str((res or {}).get("job_id") or ""),
+    }
+
+
 @team_router.get("/nodes/{node_id}/upgrade-defaults")
 async def team_node_upgrade_defaults(
     node_id: str, user: User = Depends(get_current_user)
@@ -1039,13 +1339,57 @@ async def team_node_upgrade_defaults(
     return {"last_proxy_id": str(row.get("last_proxy_config_id") or "")}
 
 
+@team_router.get("/nodes/{node_id}/upgrade-status")
+async def team_node_upgrade_status(
+    node_id: str, user: User = Depends(get_current_user)
+) -> dict:
+    """用户侧升级进度轮询：与 POST /upgrade 同权（只读）。
+
+    权限与下发动作一致（执行节点归属校验）——进度本身不敏感，但只有被授权
+    操作该节点的用户才看得到它的运行状态。
+    """
+    await _require_user_node(user, node_id, execution_only=True)
+    return await _guard(nodes_service.upgrade_status(node_id))
+
+
 class TeamUpgradeNodeReq(BaseModel):
     proxy_config_id: str = ""
 
 
+@team_router.post("/nodes/{node_id}/credential/reset")
+async def team_reset_node_credential(
+    node_id: str, request: Request, user: User = Depends(get_current_user)
+) -> dict:
+    """用户侧重置执行节点密钥（同一 node_id，不重新入驻）。
+
+    生成新 TOTP secret、用当前主密钥封存覆盖旧值，并**立即踢掉在线连接**
+    （旧连接=持有作废凭证）。操作者须在机器上执行 `config set-credentials`
+    并重启节点。响应里的新 secret 只此一次可见——审计只记 node_id/断线，
+    **绝不落 secret**。
+
+    权限：与删除/升级/编辑器同一闸（``user_can_use_node`` + 仅执行节点）。
+    主密钥轮换后老凭证解不开时（``wrong master key``），这正是免重入驻的修复入口。
+    """
+    await _require_user_node(user, node_id, execution_only=True)
+    result = await _guard(
+        nodes_service.reset_node_credential(
+            node_id, server_url=_node_server_url(request)
+        )
+    )
+    await _audit_node_action(
+        user,
+        node_id,
+        "node.credential.reset",
+        {},
+        # 审计只记脱敏信息：secret 绝不进审计表。
+        {"node_id": node_id, "disconnected": bool(result.get("disconnected"))},
+    )
+    return result
+
+
 @team_router.post("/nodes/{node_id}/upgrade")
 async def team_upgrade_node(
-    node_id: str, body: TeamUpgradeNodeReq, user: User = Depends(get_current_user)
+    node_id: str, body: TeamUpgradeNodeReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
     """用户侧统一升级执行节点：Runtime 热切换 + 节点程序替换，与管理端同口径。
 
@@ -1054,7 +1398,11 @@ async def team_upgrade_node(
     """
     await _require_user_node(user, node_id, execution_only=True)
     result = await _guard(
-        nodes_service.upgrade_node(node_id, proxy_config_id=body.proxy_config_id or "")
+        nodes_service.upgrade_node(
+            node_id,
+            proxy_config_id=body.proxy_config_id or "",
+            request_base_url=str(request.base_url).rstrip("/"),
+        )
     )
     await _audit_node_action(user, node_id, "node.upgrade", {"proxy_config_id": body.proxy_config_id or ""}, result)
     return result
@@ -1064,8 +1412,13 @@ async def team_upgrade_node(
 async def team_upgrade_node_editor(
     node_id: str, editor: str, user: User = Depends(get_current_user)
 ) -> dict:
-    """用户侧升级执行节点上一个已安装的编辑器 CLI 到最新版本。"""
-    if editor not in SUPPORTED_EDITORS:
+    """用户侧升级执行节点上一个已安装的编辑器 CLI 到最新版本。
+
+    ``lubricant``（内置运行时）同样放行：它的 upgrade 是幂等强制重部署
+    （停旧进程 → 重推服务文件 → 重启），是服务端代码更新后让节点侧运行时
+    收敛的唯一入口——与 install 排他会把自己的更新通道堵死。
+    """
+    if editor != "lubricant" and editor not in SUPPORTED_EDITORS:
         raise HTTPException(status_code=400, detail="不支持该编辑器")
     await _require_user_node(user, node_id, execution_only=True)
     result = await _guard(nodes_service.manage_editor(node_id, editor, "upgrade"))
@@ -1097,16 +1450,60 @@ async def team_update_node_proxy_config(
     return result
 
 
+class RenameNodeReq(BaseModel):
+    node_name: str
+
+
+@team_router.put("/nodes/{node_id}")
+async def team_rename_node(
+    node_id: str, body: RenameNodeReq, user: User = Depends(get_current_user)
+) -> dict:
+    """改机器显示名（机器详情页顶部就地编辑用）。
+
+    权限走 ``_require_user_node``（无 execution_only——改名是对「这台机器」的
+    操作，不是运行时管理动作，任何该用户可见的节点都可改名）。
+    """
+    node_name = (body.node_name or "").strip()
+    if not node_name:
+        raise HTTPException(status_code=400, detail="机器名称不能为空")
+    await _require_user_node(user, node_id)
+    result = await _guard(nodes_service.rename_node(node_id, node_name))
+    await _audit_node_action(user, node_id, "node.rename", {"node_name": node_name}, result)
+    return result
+
+
+@team_router.get("/nodes/{node_id}/children")
+async def team_list_node_children(
+    node_id: str, user: User = Depends(get_current_user)
+) -> dict:
+    """管理节点详情页「管理」tab：列出该管理节点名下的执行机器。
+
+    仅管理节点可查；归属校验走 ``_require_user_node``（机器归创建者）。
+    """
+    await _require_user_node(user, node_id)
+    return await _guard(nodes_service.manager_child_nodes(node_id))
+
+
 @team_router.delete("/nodes/{node_id}")
 async def team_delete_node(
     node_id: str, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
-    """用户侧删除执行节点，与管理端同口径：
+    """删除机器（用户侧，**不区分节点类型**——执行节点和管理节点都能删）。
 
     pending（从未上线）→ 撤销入驻（未注册删记录）；其余状态 → 硬删除（记录从
-    台账消失，并清理全部分组绑定/任务占用/shell 授权）。管理节点不允许删除。
+    台账消失，并清理全部分组绑定/任务占用/shell 授权）。管理节点若名下还有执行
+    节点，底层会拒（要先把子机器删掉/挪走），这是防误删的真实约束，不是权限限制。
     """
-    row = await _require_user_node(user, node_id, execution_only=True)
+    row = await _require_user_node(user, node_id)
+    # 管理节点名下还有机器时先给中文可操作提示（底层是 412 英文拒删）。
+    role = str(row.get("role") or "").strip()
+    if role in ("management", "passive_management"):
+        children = await nodes_service.manager_child_nodes(node_id)
+        if children:
+            raise HTTPException(
+                status_code=412,
+                detail=f"该管理节点名下还有 {len(children)} 台机器，请先删除这些机器再删它",
+            )
     if str(row.get("status") or "") == "pending":
         result = await _guard(nodes_service.revoke_onboard_node(node_id))
     else:

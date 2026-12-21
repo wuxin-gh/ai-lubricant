@@ -31,10 +31,13 @@ class PluginLoadError(Exception):
 # SSE Gateway 每请求注入的 token，供插件 handler 读取。
 # 对 cdp-bridge，cdp_bridge_plugin 的 _wrap 会把它桥接到 cdp 的 current_token。
 current_request_token: ContextVar[str] = ContextVar("current_request_token", default="")
-# Optional logical holder/session for long-lived CDP tab leases. Empty holder
-# means a per-call lease; empty session falls back to the holder's selected tab.
-current_cdp_holder: ContextVar[str] = ContextVar("current_cdp_holder", default="")
+# 调用方希望操作的 CDP 标签页（session_key）。空则由 cdp 侧回落到该客户端
+# 最近使用/默认的标签页。
 current_cdp_session_id: ContextVar[str] = ContextVar("current_cdp_session_id", default="")
+# 调用方被授权操作的 CDP 客户端集合（会话绑定的那个浏览器，或多个浏览器）。
+# 这是服务端边界：插件据此只允许模型选择域内的浏览器，跨域一律拒绝；模型无法
+# 通过工具参数设置它，只能从授权域里选择。
+current_cdp_client_ids: ContextVar[tuple[str, ...]] = ContextVar("current_cdp_client_ids", default=())
 
 
 @dataclass
@@ -43,6 +46,11 @@ class ToolDef:
     description: str
     params: dict
     handler: Callable[[dict, "PluginContext"], Awaitable[Any]]
+    # 工具的读写性质：read（查询）/ write（落数据）/ execute（真跑）。
+    # 方法级授权用：read 随服务授权放行，write/execute 需显式 grant
+    # （sse_gateway 的 tools/list 过滤 + tools/call 拦截，见 grant_key='tool'/'tool_kind'）。
+    # 默认 read 兜底：现有插件不传 kind 不受影响。
+    kind: str = "read"
 
 
 @dataclass
@@ -100,7 +108,8 @@ class PluginRegistrar:
         # intentionally be exposed as a tool, action, and/or view.
         self._names: dict[str, set[str]] = {"tool": set(), "action": set(), "view": set()}
 
-    def _register(self, kind: str, definition_type, name: str, description: str, params: dict | None):
+    def _register(self, kind: str, definition_type, name: str, description: str, params: dict | None,
+                  tool_kind: str | None = None):
         if not name or not isinstance(name, str):
             raise PluginLoadError(f"invalid {kind} name: {name!r}")
         names = self._names[kind]
@@ -115,15 +124,19 @@ class PluginRegistrar:
         def deco(fn: Callable[[dict, PluginContext], Awaitable[Any]]):
             if not callable(fn):
                 raise PluginLoadError(f"{kind} {name} handler is not callable")
+            # tool_kind 只有 tool 路径传（read/write/execute）；action/view 的
+            # definition_type 没有该字段，不传即保持原构造。
+            extra = {"kind": tool_kind} if tool_kind is not None else {}
             getattr(self, f"{kind}s").append(
-                definition_type(name=name, description=description, params=params, handler=fn)
+                definition_type(name=name, description=description, params=params, handler=fn, **extra)
             )
             return fn
 
         return deco
 
-    def tool(self, name: str, *, description: str = "", params: dict | None = None):
-        return self._register("tool", ToolDef, name, description, params)
+    def tool(self, name: str, *, description: str = "", params: dict | None = None, kind: str = "read"):
+        # kind ∈ read|write|execute —— 方法级读写授权的判据（见 sse_gateway 过滤/拦截）。
+        return self._register("tool", ToolDef, name, description, params, tool_kind=kind)
 
     def action(self, name: str, *, description: str = "", params: dict | None = None):
         return self._register("action", ActionDef, name, description, params)

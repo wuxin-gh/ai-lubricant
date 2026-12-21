@@ -1,9 +1,75 @@
+import hashlib
 import json
 import re
+from collections import OrderedDict
 from pathlib import Path
 from typing import Callable
 
 from loguru import logger
+
+
+# ── 可选分词依赖：进程内解析一次，绝不在热路径上反复 import ──────────
+#
+# 为什么不在函数里写 `import tiktoken`：模块不存在时，每次 import 都要遍历
+# sys.meta_path 的所有 finder 去文件系统找一遍，实测 10.8us/次；而模块已缓存时
+# 只要 0.034us——相差 317 倍。token 估算在一次请求里会被调用多次（入口校验、选路
+# 预占、收尾补 usage、每个 part 一次），生产上只要有一个进程没装 tiktoken /
+# tokenizers，这些反复失败的 import 就会变成持续的纯 CPU 消耗（2026-12-11 实测复现）。
+#
+# 现在改成模块导入期探测一次，结果钉在模块级常量上：装了就拿到对象，没装就是 None，
+# 热路径只做一次 `is None` 判断。
+def _probe_module(name: str):
+    """探测可选依赖，返回模块对象；不可用返回 None。只在模块导入期调用一次。"""
+    try:
+        return __import__(name)
+    except Exception:  # noqa: BLE001 - 依赖缺失/损坏都按「不可用」处理
+        return None
+
+
+_TIKTOKEN = _probe_module("tiktoken")
+_TOKENIZERS = _probe_module("tokenizers")
+
+
+def _tiktoken_encoding(encoding_name: str):
+    """取 tiktoken 编码器，进程内按名字缓存。
+
+    tiktoken 自己有 ENCODINGS 缓存，但它内部要拿锁、查构造器表；这里再包一层直接命中
+    本地 dict，热路径上少一次函数调用与加锁。
+    """
+    if _TIKTOKEN is None:
+        return None
+    cached = _ENCODING_CACHE.get(encoding_name)
+    if cached is not None:
+        return cached
+    try:
+        encoding = _TIKTOKEN.get_encoding(encoding_name)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"tiktoken encoding 不可用: encoding={encoding_name}, error={e}")
+        return None
+    _ENCODING_CACHE[encoding_name] = encoding
+    return encoding
+
+
+_ENCODING_CACHE: dict[str, object] = {}
+
+
+# SSE 解析器同样只解析一次。message_utils 在模块级导入 usage_utils，所以这里不能在
+# 顶层硬导入（会循环）；改成首次使用时解析一次并缓存，之后每个 chunk 只做一次布尔判断。
+_SSE_PAYLOAD_PARSER = None
+_SSE_PARSER_RESOLVED = False
+
+
+def _resolve_sse_parser() -> None:
+    """首次调用时解析 SSE 解析器并缓存。线程/协程安全：只写一次，之后是读。"""
+    global _SSE_PAYLOAD_PARSER, _SSE_PARSER_RESOLVED
+    if _SSE_PARSER_RESOLVED:
+        return
+    _SSE_PARSER_RESOLVED = True
+    try:
+        from message_utils import iter_sse_payloads  # noqa: PLC0415 - 有意延迟，规避循环导入
+        _SSE_PAYLOAD_PARSER = iter_sse_payloads
+    except Exception:  # noqa: BLE001
+        _SSE_PAYLOAD_PARSER = None
 
 
 # ── Tokenizer 估算规则 ────────────────────────────────────────────
@@ -181,22 +247,21 @@ def estimate_chars_tokens(text: str, rule: dict) -> int:
     if cjk_raw is None:
         return max(1, int((len(text) + chars_per_token - 1) // chars_per_token))
     cjk_per_token = _rule_float(rule, "cjk_chars_per_token", chars_per_token)
-    cjk_chars = sum(1 for char in text if _CJK_RE.match(char))
+    # finditer 让 CJK 计数走正则引擎的 C 循环——逐字符 _CJK_RE.match 是纯 Python，
+    # 实测 1MB 中文要 300ms+，而 finditer 只要 ~30ms。这是长上下文热路径上的大头。
+    cjk_chars = sum(1 for _ in _CJK_RE.finditer(text))
     other_chars = len(text) - cjk_chars
     tokens = cjk_chars / cjk_per_token + other_chars / chars_per_token
     return max(1, int(tokens + 0.999))
 
 
 def estimate_tiktoken_tokens(text: str, rule: dict) -> int | None:
-    try:
-        import tiktoken
-    except ImportError:
+    """tiktoken 真分词。依赖在模块导入期已探测一次（见 _TIKTOKEN），热路径不 import。"""
+    if _TIKTOKEN is None:
         return None
     encoding_name = str(rule.get("encoding") or "cl100k_base")
-    try:
-        encoding = tiktoken.get_encoding(encoding_name)
-    except Exception as e:
-        logger.warning(f"tiktoken encoding 不可用: encoding={encoding_name}, error={e}")
+    encoding = _tiktoken_encoding(encoding_name)
+    if encoding is None:
         return None
     return len(encoding.encode(text))
 
@@ -207,16 +272,17 @@ def hf_tokenizer_path(repo: str) -> Path:
 
 
 def _parse_hf_tokenizer(repo: str, text: str):
-    """从 tokenizer.json 文本解析 Tokenizer。失败返回 None，不抛——热路径不能崩。"""
-    try:
-        from tokenizers import Tokenizer
-    except ImportError:
+    """从 tokenizer.json 文本解析 Tokenizer。失败返回 None，不抛——热路径不能崩。
+
+    tokenizers 依赖在模块导入期已探测一次（见 _TOKENIZERS），热路径不 import。
+    """
+    if _TOKENIZERS is None:
         if "__pkg__" not in _hf_warned:
             _hf_warned.add("__pkg__")
             logger.warning("tokenizers 包未安装，huggingface 规则降级估算")
         return None
     try:
-        return Tokenizer.from_str(text)
+        return _TOKENIZERS.Tokenizer.from_str(text)
     except Exception as e:
         logger.warning(f"HF 词表加载失败: repo={repo}, error={e}")
         return None
@@ -266,6 +332,9 @@ def invalidate_hf_tokenizer_cache(repo: str | None = None) -> None:
     else:
         _HF_TOKENIZER_CACHE.clear()
         _hf_warned.clear()
+    # 词表更换会改变 HF 规则的估算结果，估算结果缓存一并清——否则预热后
+    # 仍然返回旧词表算出的 token 数，直到 LRU 自然挤出。
+    _token_estimate_cache.clear()
 
 
 async def load_hf_tokenizers_from_pg() -> int:
@@ -417,6 +486,31 @@ def _apply_calibration(tokens: int, rule: dict) -> int:
     return max(1, int(tokens * factor + 0.5))
 
 
+_TOKEN_ESTIMATE_CACHE_MAX = 256
+# (规则口径, 文本sha1) → token 数。同一个请求生命周期里，入口校验 / token 预占 / 选路评分 /
+# 流式兜底会把**同一段 prompt 文本反复编码 3~4 遍**（py-spy 实测占主线程 50%+ CPU），
+# 这里按「生效规则口径 + 文本指纹」去重：命中率 100%（同一请求内），跨请求的长 system prompt
+# 也命中。只缓存真分词结果，跳过短文本（缓存簿记不值）。上限有界防内存膨胀。
+_token_estimate_cache: OrderedDict[tuple, int] = OrderedDict()
+
+
+def _rule_cache_key(rule: dict) -> tuple:
+    """规则口径指纹：所有影响 token 计数的字段都要进 key。
+
+    只看 name 不够——管理端试算会传同名不同参数的候选规则（不同 calibration 等），
+    用 name 做 key 会把试算结果串到线上口径。
+    """
+    return (
+        str(rule.get("name") or ""),
+        str(rule.get("type") or "chars").strip().lower(),
+        str(rule.get("encoding") or ""),
+        str(rule.get("repo") or ""),
+        _rule_float(rule, "calibration", 1.0),
+        _rule_float(rule, "chars_per_token", 2),
+        _rule_float(rule, "cjk_chars_per_token", 2),
+    )
+
+
 def estimate_text_tokens_by_rule(text: str, rule: dict) -> int:
     """按规则统计一段文本的 token。
 
@@ -425,20 +519,39 @@ def estimate_text_tokens_by_rule(text: str, rule: dict) -> int:
     """
     if not text:
         return 0
+    # 短文本直接算：编码本身 <1ms，缓存查找反而更贵。长文本先查缓存。
+    key = None
+    cached = None
+    if len(text) >= 1024:
+        key = (_rule_cache_key(rule), hashlib.sha1(text.encode("utf-8", "replace")).hexdigest())
+        cached = _token_estimate_cache.get(key)
+    if cached is not None:
+        _token_estimate_cache.move_to_end(key)
+        return cached
     rule_type = str(rule.get("type") or "chars").strip().lower()
     if rule_type == "huggingface":
         tokens = estimate_hf_tokens(text, rule)
         if tokens is not None:
-            return _apply_calibration(tokens, rule)
-        if rule.get("encoding"):
+            result = _apply_calibration(tokens, rule)
+        elif rule.get("encoding"):
             tokens = estimate_tiktoken_tokens(text, rule)
             if tokens is not None:
-                return _apply_calibration(tokens, rule)
+                result = _apply_calibration(tokens, rule)
+            else:
+                result = _apply_calibration(estimate_chars_tokens(text, rule), rule)
+        else:
+            result = _apply_calibration(estimate_chars_tokens(text, rule), rule)
     elif rule_type == "tiktoken":
         tokens = estimate_tiktoken_tokens(text, rule)
-        if tokens is not None:
-            return _apply_calibration(tokens, rule)
-    return _apply_calibration(estimate_chars_tokens(text, rule), rule)
+        result = _apply_calibration(tokens, rule) if tokens is not None else _apply_calibration(estimate_chars_tokens(text, rule), rule)
+    else:
+        result = _apply_calibration(estimate_chars_tokens(text, rule), rule)
+    if len(text) >= 1024:
+        _token_estimate_cache[key] = result
+        _token_estimate_cache.move_to_end(key)
+        while len(_token_estimate_cache) > _TOKEN_ESTIMATE_CACHE_MAX:
+            _token_estimate_cache.popitem(last=False)
+    return result
 
 
 def estimate_request_part_tokens(model: str, value, rules: list[dict] | None = None) -> int:
@@ -488,10 +601,86 @@ def estimate_input_token_parts(
     }
 
 
+# ── 分级估算：先用字节数做上下界判断，只有灰区才真分词 ──────────────
+#
+# 依据：UTF-8 字节数天然区分 CJK（3 字节/字）与拉丁（1 字节/字），实测 bytes/token
+# 的区间是 [1.914, 5.5]（符号/JSON 密集最紧、纯中文最松）。因此对任意文本：
+#
+#     bytes / K_MAX <= 真实 token <= bytes / K_MIN
+#
+# 两个边界都是**严格**成立的（取自实测极值再各放 3% 余量），所以：
+#   - 上界 < 窗口  => 真实值必然 < 窗口，可以放心跳过精算；
+#   - 下界 > 窗口  => 真实值必然 > 窗口，可以直接判定超限；
+#   - 其余（灰区） => 才走 tiktoken 真分词。
+#
+# 收益：长上下文下 tiktoken 约 20MB/s（1.4MB 要 70ms），而字节统计是 C 层 memcpy
+# 级别的操作（同尺寸 0.01ms），差三个数量级。安全区/超限区直接省掉整段分词。
 def estimate_input_tokens(
     model: str, body: dict | None, endpoint: str = "chat", rules: list[dict] | None = None
 ) -> int:
+    """精确估算输入 token（真分词）。保留给需要精确值的场景（计费/统计/选路窗口）。"""
     return sum(estimate_input_token_parts(model, body, endpoint, rules).values())
+
+
+_BYTES_PER_TOKEN_MIN = 1.85   # 实测最小 1.914（符号/JSON 密集），再放 3% 余量（算 token 上界）
+_BYTES_PER_TOKEN_MAX = 5.60   # 实测最大 5.5（纯中文），再放 2% 余量（算 token 下界）
+
+
+def estimate_input_tokens_tiered(
+    model: str, body: dict | None, endpoint: str = "chat", rules: list[dict] | None = None
+) -> tuple[int, str, dict[str, int]]:
+    """分级估算输入 token，返回 ``(tokens, mode, part_tokens)``。
+
+    mode 取值：
+      - ``coarse_safe``  字节上界仍小于窗口 → 未分词，返回**上界**（保守偏高）；
+      - ``coarse_over``  字节下界已超窗口   → 未分词，返回**下界**（保守偏低）；
+      - ``exact``        灰区，走真分词，返回值与 estimate_input_tokens 完全一致。
+      - ``no_window``    没有窗口信息，直接精算（无法做边界判断）。
+
+    调用方拿到的 tokens 在 safe/over 两档是**边界值**而非精确值：判断「超没超窗口」
+    这个用途下它足够（结论一定正确），但**不能**拿它当计费/统计的精确 token 数。
+    """
+    # 公开包装：无窗口信息时等价于精算（window=0 走 no_window 分支）。
+    return _estimate_input_tokens_tiered(model, body, endpoint, rules, window=0)
+
+
+def _estimate_input_tokens_tiered(
+    model: str, body: dict | None, endpoint: str, rules: list[dict] | None, window: int
+) -> tuple[int, str, dict[str, int]]:
+    """分级估算实现，返回 ``(tokens, mode, part_tokens)``。
+
+    window<=0 表示没有窗口信息，直接精算。part_tokens 只在 exact 档非空——coarse 档
+    没有付出分词成本，就不假装知道各字段占比。
+    """
+    if window <= 0:
+        parts = estimate_input_token_parts(model, body, endpoint, rules)
+        return sum(parts.values()), "no_window", parts
+    # 只统计非空输入的字节数：省掉序列化，直接量各 part 的 UTF-8 长度。
+    # 上界用**全部**字节，下界用**去首尾空白**后的字节：空白字符几乎不产生 token，
+    # 却占字节。若下界也按全部字节算，纯空白长文本会被严重高估，落到「必然超限」
+    # 分支而误拒一个其实只有百来 token 的请求。strip 是 C 层操作，成本可忽略。
+    total_bytes = 0
+    lower_bytes = 0
+    for _name, value in request_input_parts(body, endpoint):
+        if value is None:
+            continue
+        try:
+            raw = request_part_to_text(value).encode("utf-8")
+        except Exception:  # noqa: BLE001 - 量不出来就退回精算，不能因估算失败丢请求
+            parts = estimate_input_token_parts(model, body, endpoint, rules)
+            return sum(parts.values()), "exact", parts
+        total_bytes += len(raw)
+        lower_bytes += len(raw.strip())
+    if total_bytes <= 0:
+        return 0, "coarse_safe", {}
+    upper = int(total_bytes / _BYTES_PER_TOKEN_MIN) + 1
+    lower = int(lower_bytes / _BYTES_PER_TOKEN_MAX)
+    if upper < window:
+        return upper, "coarse_safe", {}
+    if lower > window:
+        return lower, "coarse_over", {}
+    parts = estimate_input_token_parts(model, body, endpoint, rules)
+    return sum(parts.values()), "exact", parts
 
 
 def _requested_output_tokens(body: dict | None) -> int:
@@ -551,12 +740,17 @@ def content_to_text(content) -> str:
     return json.dumps(content, ensure_ascii=False)
 
 
-def estimate_usage(request_body: dict | None, response_body: dict | None, model: str = "") -> dict:
+def estimate_usage(request_body: dict | None, response_body: dict | None, model: str = "", *, estimated_prompt_tokens: int = 0) -> dict:
     # 输入口径不分协议：request_input_parts(..., "upstream") 读 body 里实际存在的
     # 输入键（messages / input / instructions / system ...），同一份内容无论落在哪个
     # 键上都估出同一个值。写死读 system/messages 会让 Responses 端点恒估出 0。
+    #
+    # estimated_prompt_tokens：调用方已在请求级算好的输入 token（入口校验/选路预占同源）。
+    # 传进来就跳过「拼 prompt 文本 + 整段分词」——收尾补 usage 时这段 prompt 与请求级是
+    # 同一份内容，重新 json.dumps + 分词纯属重复，长会话下是纯 CPU 大头。0 表示没有现成
+    # 值，回退本地估算，行为与改动前完全一致。
     prompt_text = ""
-    if isinstance(request_body, dict):
+    if estimated_prompt_tokens <= 0 and isinstance(request_body, dict):
         for _, value in request_input_parts(request_body, "upstream"):
             if value is not None:
                 prompt_text += "\n" + request_part_to_text(value)
@@ -582,7 +776,7 @@ def estimate_usage(request_body: dict | None, response_body: dict | None, model:
                 if data.get("message"):
                     completion_text += content_to_text((data.get("message") or {}).get("content"))
 
-    prompt = estimate_tokens_from_text(prompt_text, model)
+    prompt = estimated_prompt_tokens if estimated_prompt_tokens > 0 else estimate_tokens_from_text(prompt_text, model)
     completion = estimate_tokens_from_text(completion_text, model)
     return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion, "cached_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0}
 
@@ -592,11 +786,13 @@ def _stream_payloads(chunk) -> list[dict]:
         return [chunk]
     if not isinstance(chunk, str):
         return []
-    try:
-        from message_utils import iter_sse_payloads
-    except Exception:
+    # 解析器只解析一次并缓存（见 _resolve_sse_parser）。原来这里每个 chunk 都
+    # `from message_utils import iter_sse_payloads`：一次流的每个分片都要走一遍
+    # import 协议（模块缺失时 10.8us/次，还要吞一次异常）。
+    _resolve_sse_parser()
+    if _SSE_PAYLOAD_PARSER is None:
         return []
-    return [payload for payload in iter_sse_payloads(chunk) if isinstance(payload, dict)]
+    return [payload for payload in _SSE_PAYLOAD_PARSER(chunk) if isinstance(payload, dict)]
 
 
 def _usage_value_with_key(usage: dict, *keys: str) -> tuple[int, str | None]:

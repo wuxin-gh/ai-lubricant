@@ -244,3 +244,42 @@ async def test_bind_task_provider_thread_loses_race_returns_none(monkeypatch):
         "00000000-0000-0000-0000-00000000000a", "thread-1", "req-1"
     )
     assert result is None
+
+
+# ── lubricant：无 CLI 会话标识头，身份从 Key 绑定的任务行反推 ────────────────
+
+
+@pytest.mark.asyncio
+async def test_task_validator_lubricant_identity_from_task_key(monkeypatch):
+    """lubricant 任务的请求不带任何 CLI 会话标识头（HTTP 桥不是 CLI）：
+    身份从 task Key 反推，thread 取请求体 threadId，直接放行不绑定。"""
+    install_task_key_stubs(monkeypatch, task=make_task(provider="lubricant"))
+    ctx = await main._validate_task_request_context(
+        "sk-task", {}, {"threadId": "lubricant-123", "messages": []}
+    )
+    assert ctx["provider"] == "lubricant"
+    assert ctx["provider_thread_id"] == "lubricant-123"
+    assert ctx["first_request"] is False
+
+
+@pytest.mark.asyncio
+async def test_task_validator_lubricant_thread_falls_back_to_task_binding(monkeypatch):
+    """请求体没有 threadId（理论外，spec 协议必带）时回落任务行绑定 thread。"""
+    install_task_key_stubs(
+        monkeypatch,
+        task=make_task(provider="lubricant", provider_thread_id="lubricant-bound"),
+    )
+    ctx = await main._validate_task_request_context(
+        "sk-task", {}, {"messages": []}
+    )
+    assert ctx["provider_thread_id"] == "lubricant-bound"
+
+
+@pytest.mark.asyncio
+async def test_task_validator_missing_identity_still_rejected_for_cli_tasks(monkeypatch):
+    """非 lubricant 任务（CLI 型）缺标识头依旧 400——放行只对润滑服务生效。"""
+    install_task_key_stubs(monkeypatch, task=make_task(provider="claude"))
+    with pytest.raises(HTTPException, match="缺少任务会话标识"):
+        await main._validate_task_request_context(
+            "sk-task", {}, {"messages": []}
+        )

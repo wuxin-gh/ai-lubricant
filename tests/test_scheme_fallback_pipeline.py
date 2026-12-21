@@ -14,6 +14,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import main
+from llm.gateway import endpoints as _gw
 from model_catalog import SCHEME_GROUP_SEP
 from rate_limiter import NoAvailableAccountError
 
@@ -46,7 +47,7 @@ def test_pipeline_walks_scheme_fallback_chain_then_user_backup(monkeypatch):
     monkeypatch.setattr(main.model_catalog, "current_snapshot", lambda: snapshot)
     monkeypatch.setattr(main.config.Config, "resolve_model_group", classmethod(resolve))
     monkeypatch.setattr(main.config.Config, "get_model_group_response_model", classmethod(response_model))
-    monkeypatch.setattr(main, "_chat_with_retry_for_model", exhausted)
+    monkeypatch.setattr(_gw, "_chat_with_retry_for_model", exhausted)
 
     async def collect():
         with pytest.raises(NoAvailableAccountError):
@@ -86,7 +87,7 @@ def test_pipeline_stops_at_scheme_tail_when_no_user_backup(monkeypatch):
     monkeypatch.setattr(main.model_catalog, "current_snapshot", lambda: snapshot)
     monkeypatch.setattr(main.config.Config, "resolve_model_group", classmethod(resolve))
     monkeypatch.setattr(main.config.Config, "get_model_group_response_model", classmethod(response_model))
-    monkeypatch.setattr(main, "_chat_with_retry_for_model", exhausted)
+    monkeypatch.setattr(_gw, "_chat_with_retry_for_model", exhausted)
 
     async def collect():
         with pytest.raises(NoAvailableAccountError):

@@ -25,9 +25,11 @@ def _clear_provider_state():
     """每个测试前后清理 ModelClientPool 的渠道级命中状态，避免相互污染。"""
     ModelClientPool._provider_recent_picks.clear()
     ModelClientPool._provider_pick_history.clear()
+    ModelClientPool._channel_scores.clear()
     yield
     ModelClientPool._provider_recent_picks.clear()
     ModelClientPool._provider_pick_history.clear()
+    ModelClientPool._channel_scores.clear()
 
 
 def test_frequency_factor_no_penalty_below_soft_cap():
@@ -161,6 +163,28 @@ def test_provider_recent_usage_score_buckets():
     # 最近 20 次命中 >=8：极小概率池，受更低 cap 限制
     ModelClientPool._provider_pick_history = [(now, p) for p in (["p1", "p2"] * 8 + ["p3", "p4", "p5", "p6"])]
     assert ModelClientPool._provider_recent_usage_score("p1", base, median, now) == pytest.approx(median * 0.12)
+
+
+def test_channel_error_rate_decays_when_idle():
+    """渠道错误率按空闲时长指数衰减，避免一次坏账永久背锅。"""
+    now = time.time()
+    ModelClientPool._channel_scores["p1"] = {"error_rate": 0.8, "updated_at": now}
+
+    # 刚更新：保持原值
+    assert ModelClientPool._channel_error_rate("p1") == pytest.approx(0.8, abs=0.01)
+
+    # 空闲一个半衰期：减半
+    half = ModelClientPool.CHANNEL_ERROR_DECAY_HALF_LIFE_SECONDS
+    ModelClientPool._channel_scores["p1"]["updated_at"] = now - half
+    assert ModelClientPool._channel_error_rate("p1") == pytest.approx(0.4, abs=0.01)
+
+    # 空闲足够久：接近 0
+    ModelClientPool._channel_scores["p1"]["updated_at"] = now - 100 * half
+    assert ModelClientPool._channel_error_rate("p1") < 0.01
+
+    # 无 updated_at（旧数据）：不衰减，保持原值
+    ModelClientPool._channel_scores["p1"] = {"error_rate": 0.8}
+    assert ModelClientPool._channel_error_rate("p1") == pytest.approx(0.8)
 
 
 def test_provider_recent_usage_history_ttl_and_round_limit():

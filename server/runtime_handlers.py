@@ -1,9 +1,11 @@
 """跨实例同步 handler 注册：把 pubsub 事件落到本实例内存。
 
-设计（见方案 Part E/F）：
+设计（见方案 Part E/F + docs/sync-subsystem-design.md）：
 - 每类事件的 handler 从 DB/Redis 重读**单条**，更新本实例内存（消息不带全量数据）。
-- 60s 对账循环强制刷渠道配置内存快照，兜底 pubsub 丢消息。
-- 由 main.py lifespan 在"先订阅、再全量加载"之前调用 register_all()。
+- 对账循环强制刷内存快照，兜底 pubsub 丢消息。
+- 实体是**声明式**的：`SYNC_ENTITIES` 是唯一真相源，handler 与 reconciler 由它驱动注册；
+  进程按角色（main / gateway / scheduler）只订自己需要的实体，不再共用一张全量表。
+- 由各进程 lifespan 在"先订阅、再全量加载"之前调用 register_for_role(role)。
 """
 
 from __future__ import annotations
@@ -11,10 +13,155 @@ from __future__ import annotations
 from loguru import logger
 
 import runtime_sync
+from sync_registry import (
+    ROLE_ALL,
+    ROLE_GATEWAY,
+    ROLE_MAIN,
+    ROLE_SCHEDULER,
+    SyncEntity,
+    entities_for_role,
+    register_entities,
+)
+from sync_probes import probe_for_config_key, probe_for_provider_config, probe_for_table
+
+# 模型行对账节流：全量查库较贵（100+ 渠道 × 多模型），每 N 轮对账才真正扫一次。
+_PROVIDER_MODELS_RECONCILE_EVERY = 5
+_provider_models_reconcile_tick = 0
+# 冻结态对账节流：逐账号 GET+TTL + 全库 SCAN 冻结节，4 个网关 worker 每分钟全量
+# 扫一遍太重。事件路径覆盖正常变更，这里只是丢事件兜底，5 分钟时窗足够。
+_COOLDOWNS_RECONCILE_EVERY = 5
+_cooldowns_reconcile_tick = 0
+# 限流策略对账节流（与模型行对账同口径：事件路径覆盖正常变更，对账只是兜底）。
+_LIMIT_POLICY_RECONCILE_EVERY = 5
+_limit_policies_reconcile_tick = 0
+
+
+def _apply_channel_config(name: str, cfg: dict) -> None:
+    """把渠道配置快照应用到运行池的 Channel（enabled/协议/健康检查等配置桶）。
+
+    只更新配置桶，保留模型表与运行统计（Channel.apply 语义）。事件与 60s 对账
+    共用，避免两处各写一份 provider_extra 装配口径。
+    """
+    from rate_limiter import ModelClientPool
+
+    pool = ModelClientPool.get_provider_pool(name)
+    if pool is None or pool.channel is None:
+        return
+    provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "rate_limit")}
+    provider_extra.update({"provider_name": name, "rate_limit": cfg.get("rate_limit", {})})
+    pool.channel.apply(provider_extra)
+
+
+def _code_source_hash(cfg: dict) -> str:
+    """渠道源码指纹（必须与 code_loader._CLASS_CACHE 的 key 完全一致：sha1(源码原文)）。
+
+    非代码渠道返回空串；空源码也返回空串（视为「没有可比的类」）。
+    注意不能像 admin._code_fingerprint 那样先规范化换行——那样算出的值与
+    加载器缓存里存的 hash 不同，会让每次对账都误判「源码变了」而反复重建池。
+    """
+    if str(cfg.get("builtin_type") or "") != "code":
+        return ""
+    source = str(cfg.get("code") or "")
+    if not source.strip():
+        return ""
+    import hashlib
+
+    return hashlib.sha1(source.encode("utf-8")).hexdigest()
+
+
+def _runtime_code_hash(name: str) -> str | None:
+    """本进程**运行池里实际挂着**的该渠道源码指纹；未入池 / 池里不是代码渠道返回 None。
+
+    必须读池里的 ``client_class``，不能读 ``code_loader._CLASS_CACHE``：后者只要被任何
+    一次 ``_get_provider_class`` 解析刷新过，就会等于 DB 的当前哈希，但池里的 ``client_class``
+    仍是旧类——拿缓存当基准会让对账/事件误判「源码没变」而**永不重建池**，跨进程热更新
+    （gateway / scheduler 收到渠道 code 变更后换类）就此失效。``client_class.__code_source_hash__``
+    由 ``code_loader`` 在 exec 出类时烙上，才是池里真正跑的那版源码。
+    """
+    from rate_limiter import ModelClientPool
+
+    pool = ModelClientPool.get_provider_pool(name)
+    if pool is None:
+        return None
+    cls = getattr(pool, "client_class", None)
+    if cls is None:
+        return None
+    return getattr(cls, "__code_source_hash__", None) or None
+
+
+def _provider_is_loadable(cfg: dict) -> bool:
+    """该渠道行在启动引导阶段是否会被注册进运行池。
+
+    与 ``providers_boot.bootstrap_providers`` 的注册条件同一口径：内置渠道、代码渠道、
+    自定义渠道（``type=custom`` / ``custom_channel``）。用于对账时区分「新建渠道尚未入池」
+    与「历史遗留、本就不该加载」的行——后者不能被对账强行建池。
+    """
+    return bool(
+        (cfg.get("builtin_type") or "")
+        or cfg.get("type") == "custom"
+        or cfg.get("custom_channel")
+        or str(cfg.get("name") or "") in ("cloudflare", "edgeone-ai")
+    )
+
+
+def _needs_full_provider_reload(name: str, cfg: dict) -> str:
+    """判断接收端是否需要整体重建该渠道池（换类 / 首次入池）。
+
+    返回原因字符串（空串 = 只需就地刷新配置桶）：
+    - ``"missing"``：本进程还没有这个渠道的运行池（新建渠道，或启动后首次出现）。
+    - ``"code"``：代码渠道的源码变了，已加载的类与 DB 不一致，必须重新 exec 换类。
+    """
+    from rate_limiter import ModelClientPool
+
+    if ModelClientPool.get_provider_pool(name) is None:
+        return "missing"
+    expected = _code_source_hash(cfg)
+    if expected and expected != (_runtime_code_hash(name) or ""):
+        return "code"
+    return ""
+
+
+# 完整重载失败的冷却窗口（秒）：非法源码等持久性错误不逐分钟刷屏日志。
+_RELOAD_FAILURE_COOLDOWN = 300
+_last_reload_failure_at: dict[str, float] = {}
+
+
+async def _reload_provider_full(name: str, cfg: dict, reason: str) -> None:
+    """接收端完整重载：换类 / 建池，并立即重灌模型表（缩小白屏窗口）。
+
+    失败（典型：贴了非法源码的代码渠道，``_get_provider_class`` 抛 400）时给一个
+    冷却窗口：否则 60s 对账每轮都重试、日志每分钟刷一遍。冷却期内跳过，窗口过后
+    继续重试（修好源码后自然恢复）。
+    """
+    import time
+
+    import admin
+
+    failed_at = _last_reload_failure_at.get(name)
+    if failed_at is not None and (time.time() - failed_at) < _RELOAD_FAILURE_COOLDOWN:
+        logger.debug("[runtime_handlers] 渠道 {} 重载冷却中（原因={}）", name, reason)
+        return
+    logger.info("[runtime_handlers] 渠道 {} 完整重载（原因={}）", name, reason)
+    try:
+        await admin._load_provider_runtime(name, cfg)
+    except Exception as exc:
+        _last_reload_failure_at[name] = time.time()
+        logger.warning(
+            "[runtime_handlers] 渠道 {} 完整重载失败（{}s 内不再重试）: {}",
+            name, _RELOAD_FAILURE_COOLDOWN, exc,
+        )
+        raise
+    _last_reload_failure_at.pop(name, None)
 
 
 async def _on_channel_event(name: str | None, payload: dict) -> None:
-    """渠道基础配置变更：重读该渠道行 → 刷新内存快照 + 更新 pool.channel。"""
+    """渠道配置变更：刷新内存快照 + 应用配置桶；换类/新建时整体重建运行池。
+
+    事件本身只带渠道名，接收端从 DB 重读权威行。三类需要重建池的场景：
+    - 本进程还没有该渠道池（新建渠道，或本进程启动后首次收到）→ 建池；
+    - 代码渠道 ``code`` 变化 → 重新 exec 换类（旧池持有旧类，不换就永不生效）；
+    - 其余配置变更 → 就地 ``Channel.apply`` 刷新配置桶，保留运行统计。
+    """
     if not name:
         return
     try:
@@ -28,13 +175,24 @@ async def _on_channel_event(name: str | None, payload: dict) -> None:
             store = config.CONFIG_STORE
             if getattr(store, "_providers_cache", None) is not None:
                 store._providers_cache.pop(name, None)
-            ModelClientPool._provider_pools.pop(name, None)
+            pool = ModelClientPool._provider_pools.pop(name, None)
+            if pool is not None:
+                for client in list(getattr(pool, "clients", []) or []):
+                    try:
+                        await client.provider.close()
+                    except Exception:  # noqa: BLE001 — 释放资源失败不阻断移除
+                        pass
             return
-        pool = ModelClientPool.get_provider_pool(name)
-        if pool is not None and pool.channel is not None:
-            provider_extra = {k: v for k, v in cfg.items() if k not in ("accounts", "rate_limit")}
-            provider_extra.update({"provider_name": name, "rate_limit": cfg.get("rate_limit", {})})
-            pool.channel.apply(provider_extra)
+        reason = _needs_full_provider_reload(name, cfg)
+        if reason:
+            await _reload_provider_full(name, cfg, reason)
+        else:
+            # 就地刷新：配置桶 + 账号限额 + billing_mode。事件不带 changed_keys，
+            # 统一按「rate_limit/billing_mode 可能变了」处理——这两个字段的更新
+            # 都是幂等的，代价只有几次内存赋值，换来 rate_limit 改动不再等 60s 对账。
+            import admin
+
+            admin._hot_update_custom_provider(name, cfg, {"rate_limit", "billing_mode"})
     except Exception as exc:
         logger.warning(f"[runtime_handlers] channel 事件 {name} 处理失败: {exc}")
 
@@ -171,18 +329,20 @@ async def _on_cooldown_event(name: str | None, payload: dict) -> None:
     """
     extra = payload.get("extra") or {}
     if extra.get("scope") == "model_tpm":
+        # 模型 TPM 冷却按 (渠道, 模型) 隔离；旧版事件没有 provider 字段，无法定位渠道，忽略。
+        provider_name = str(extra.get("provider") or "")
         model_id = str(extra.get("model_id") or "")
-        if not model_id:
+        if not provider_name or not model_id:
             return
         try:
             from limits.backend import RedisLimitBackend
             from rate_limiter import ModelClientPool
 
-            until = await RedisLimitBackend.get_model_tpm_cooldown_until(model_id)
+            until = await RedisLimitBackend.get_model_tpm_cooldown_until(provider_name, model_id)
             if until is None:
-                ModelClientPool.clear_model_tpm_cooldown_event(model_id)
+                ModelClientPool.clear_model_tpm_cooldown_event(provider_name, model_id)
                 return
-            ModelClientPool.apply_model_tpm_cooldown_event(model_id, until)
+            ModelClientPool.apply_model_tpm_cooldown_event(provider_name, model_id, until)
         except Exception as exc:
             logger.warning(f"[runtime_handlers] model_tpm cooldown 事件处理失败: {exc}")
         return
@@ -215,45 +375,52 @@ async def _on_cooldown_event(name: str | None, payload: dict) -> None:
                 provider, username, model_id, until, str(info.get("reason") or "")
             )
             return
+        if cleared:
+            # 账号级显式解冻事件：发送端已经清过内存 + Redis 兜底键，接收端直接清镜像即可。
+            # **绝不能回读 Redis**：发送端的 DEL 与广播是两个异步任务，广播先到时回读会
+            # 读到尚未删除的旧键，把「额度耗尽」条件态重新装回来——签到成功后账号仍显示
+            # 额度耗尽、且 60s 对账只加不清，一旦复活就再也不会自己消失（2026-12-02 回归）。
+            ModelClientPool.clear_cooldown_event(
+                provider, username, None,
+                condition_kind=extra.get("condition_kind"),
+            )
+            return
         info = await RedisLimitBackend.get_account_cooldown_info(provider, username)
         if info is None:
             ModelClientPool.clear_cooldown_event(provider, username, None)
             return
         until = None if info.get("permanent") else float(info.get("until") or 0)
         ModelClientPool.apply_cooldown_event(
-            provider, username, None, until, str(info.get("reason") or "")
+            provider, username, None, until, str(info.get("reason") or ""),
+            str(info.get("category") or "")
         )
     except Exception as exc:
         logger.warning(f"[runtime_handlers] cooldown 事件 {name} 处理失败: {exc}")
+        return
+    # 认证状态顺带回灌：任何进程做认证/冻结都可能更新 auth_ok/auth_error（写 Redis），
+    # 这里把最新值同步到本实例内存，避免「scheduler 认证完、gateway 仍认为未认证」。
+    try:
+        from limits.backend import RedisLimitBackend
+        from rate_limiter import ModelClientPool
+
+        auth = await RedisLimitBackend.get_account_auth_state(provider, username)
+        if auth is not None:
+            ModelClientPool.apply_auth_state_event(
+                provider, username,
+                ok=bool(auth.get("ok")), error=str(auth.get("error") or ""),
+                checked_at=float(auth.get("checked_at") or 0),
+            )
+    except Exception as exc:
+        logger.debug(f"[runtime_handlers] auth 状态回灌失败 {name}: {exc}")
 
 
 async def _refresh_proxy_runtime() -> None:
-    """重读主配置代理列表 → 原地刷新运行中账号代理（不重建账号池）。
-
-    代理池存于 main 配置；接收方必须先刷新本实例 _main_cache，否则
-    _read_proxies 读到的是旧缓存。事件/对账均走此路径，幂等无害。
-    """
-    try:
-        import config
-        import admin
-        await config.CONFIG_STORE.read_main_async()
-        admin._hot_update_proxy_pool()
-        # 同步共享 ProxyManager：provider 出站按 proxy_config_id 路由，其配置源就是
-        # 代理池。update_proxy_config 内容变自动递增 version、触发旧实例重建，故改
-        # 代理 url/密码/模式在这里即时生效（事件 + 60s 对账都过此路径，幂等）。
-        # 已删除的代理条目也会在此被剪掉并关闭残留实例。
-        try:
-            from proxy_utils import sync_proxy_manager_configs
-            main_cfg = config.Config._load()
-            await sync_proxy_manager_configs(main_cfg.get("proxies", []) or [])
-        except Exception as exc:
-            logger.warning(f"[runtime_handlers] ProxyManager 代理配置同步失败: {exc}")
-    except Exception as exc:
-        logger.warning(f"[runtime_handlers] 代理池运行态刷新失败: {exc}")
+    """兼容调用点，统一委托公共代理同步服务。"""
+    from proxy_runtime import refresh
+    await refresh()
 
 
 async def _on_proxy_event(name: str | None, payload: dict) -> None:
-    """代理池变更：重读主配置 + 原地刷新运行中账号代理。"""
     await _refresh_proxy_runtime()
 
 
@@ -298,6 +465,54 @@ async def _on_model_rule_templates_event(name: str | None, payload: dict) -> Non
         logger.warning(f"[runtime_handlers] 模型规则模版事件处理失败: {exc}")
 
 
+async def _on_limit_policy_event(name: str | None, payload: dict) -> None:
+    """渠道限流/冷却/冻结策略变更：清本进程策略缓存 → 回源生效值 → 应用进池账号。
+
+    ``get_effective_provider_policy_sync``（冻结规则热路径读的那个）只读进程内缓存，
+    且 ``peek_cached_provider_policy`` 不按 TTL 过期。若不广播 + 回源，接收端会
+    永远沿用启动时那份策略——改冻结规则/账号限额在网关不生效、只有重启才更新。
+    """
+    if not name:
+        return
+    try:
+        import admin
+        from limit_policy_store import clear_policy_cache, get_effective_provider_policy
+
+        clear_policy_cache(name)
+        policy = await get_effective_provider_policy(name, refresh=True)
+        admin._apply_policy_to_runtime(name, policy)
+    except Exception as exc:
+        logger.warning(f"[runtime_handlers] limit_policy 事件 {name} 处理失败: {exc}")
+
+
+async def _reconcile_limit_policies() -> None:
+    """60s 对账：兜底 EVENT_LIMIT_POLICY 丢消息。
+
+    节流到每 5 轮（默认 5 分钟）才全量回源一次——逐渠道查 provider_limit_policies
+    100+ 行本身不贵，但 60s 一次太频繁；策略变更本来就有事件路径 + 事件里已回源。
+    """
+    global _limit_policies_reconcile_tick
+    _limit_policies_reconcile_tick += 1
+    if _limit_policies_reconcile_tick % _LIMIT_POLICY_RECONCILE_EVERY != 1:
+        return
+    try:
+        import admin
+        from limit_policy_store import clear_policy_cache, get_effective_provider_policy
+        from rate_limiter import ModelClientPool
+
+        for provider_name in list(ModelClientPool._provider_pools.keys()):
+            try:
+                clear_policy_cache(provider_name)
+                policy = await get_effective_provider_policy(provider_name, refresh=True)
+                admin._apply_policy_to_runtime(provider_name, policy)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    f"[runtime_handlers] limit_policy 对账 provider={provider_name} 失败: {exc}"
+                )
+    except Exception as exc:
+        logger.warning(f"[runtime_handlers] limit_policy 对账失败: {exc}")
+
+
 async def _reconcile_catalog() -> None:
     """60s 对账：重载模型组/元数据目录，兜底 pubsub 丢消息。"""
     try:
@@ -321,7 +536,9 @@ async def _reconcile_providers() -> None:
     """
     try:
         import config
-        await config.Config.reload_from_db()
+        # write_cache=False：对账只读不写缓存。回写是写路径的职责，这里再逐渠道
+        # json.dumps + SET 一遍纯属重复劳动（渠道上百时每 60s × 每 worker 一遍）。
+        await config.Config.reload_from_db(write_cache=False)
     except Exception as exc:
         logger.warning(f"[runtime_handlers] 渠道配置对账失败: {exc}")
     # 账号运行态对账：兜底 EVENT_ACCOUNT pubsub 丢消息导致的运行对象漂移。
@@ -339,9 +556,27 @@ async def _reconcile_providers() -> None:
         for provider_name, cfg in (providers or {}).items():
             if not isinstance(cfg, dict):
                 continue
+            # 换类/新建：与事件路径同一套判定，兜底丢 EVENT_CHANNEL 的实例。
+            # 「池缺失」只对本该入池的行建池——历史遗留、引导阶段就不加载的行不能被
+            # 对账强行拉起来（否则每 60s 都会尝试注册一批本不该存在的渠道）。
+            reason = _needs_full_provider_reload(provider_name, cfg)
+            if reason == "missing" and not _provider_is_loadable(cfg):
+                reason = ""
+            if reason:
+                try:
+                    await _reload_provider_full(provider_name, cfg, reason)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[runtime_handlers] 渠道对账整体重载 provider={provider_name} 失败: {exc}")
+                    continue
             pool = ModelClientPool.get_provider_pool(provider_name)
             if pool is None:
-                continue  # 渠道未入池（禁用/未初始化），跳过；入池由 channel 事件负责
+                continue  # 渠道未入池（禁用/未初始化），跳过；入池由上面的重载负责
+            # 渠道配置桶（enabled/协议/健康检查）对账：EVENT_CHANNEL 丢失时运行池
+            # 会一直停在旧 enabled——禁用渠道继续被选路，或已启用渠道不接流量。
+            try:
+                _apply_channel_config(provider_name, cfg)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[runtime_handlers] 渠道配置对账 provider={provider_name} 失败: {exc}")
             rpm = admin._provider_rpm(cfg)
             extra = admin._provider_extra(provider_name, cfg)
             accounts = cfg.get("accounts", [])
@@ -390,7 +625,91 @@ async def _reconcile_providers() -> None:
     except Exception as exc:
         logger.warning(f"[runtime_handlers] 账号运行态对账失败: {exc}")
     # 代理池对账：兜底代理池 pubsub 丢消息/Redis 不可用/订阅重连期间的遗漏。
-    await _refresh_proxy_runtime()
+    # 代理对账由公共 proxy_runtime 独立注册。
+
+
+async def _reconcile_cooldowns() -> None:
+    """60s 对账：以 Redis 兜底键为准回灌账号级/模型级冻结 + 条件态 + 模型 TPM 冷却。
+
+    冻结/条件态只活在进程内存 + Redis，pubsub 只发「变更那一刻」的增量事件：
+    进程重启期间、订阅断线重连、事件丢失都会让某实例对历史冻结长期失明——额度
+    耗尽/凭证失效账号在 state()=CHECKING 下被反复选中（2026-11-24 CatPaw 实锤）。
+    模型 TPM 冻结同样只在内存镜像里判（选路热路径不查 Redis）。
+
+    口径是「只加不清」：Redis 抖动/键刚写入尚不可见时宁可多冻不可误清；清方向
+    由事件（cleared）与成功路径（clear_runtime_freeze_on_success）负责。
+    """
+    global _cooldowns_reconcile_tick
+    _cooldowns_reconcile_tick += 1
+    if _cooldowns_reconcile_tick % _COOLDOWNS_RECONCILE_EVERY != 1:
+        return
+    try:
+        from limits.backend import RedisLimitBackend
+        from rate_limiter import ModelClientPool
+
+        if RedisLimitBackend.redis() is None:
+            return  # Redis 不可用：本轮回灌全跳过（读不到 ≠ 没有）
+        await ModelClientPool.restore_runtime_state()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[runtime_handlers] 冻结态对账失败: {exc}")
+
+
+def _model_row_signature(row: dict) -> tuple:
+    """模型行对账签名：只取运行时路由真正读的字段，避免每分钟无谓重灌。"""
+    import json as _json
+
+    extra = row.get("extra_config") or {}
+    if not isinstance(extra, dict):
+        extra = {}
+    return (
+        row.get("model_id"),
+        row.get("upstream_model_id"),
+        row.get("enabled") is not False,
+        row.get("cost_multiplier"),
+        _json.dumps(extra, sort_keys=True, ensure_ascii=False),
+    )
+
+
+async def _reconcile_provider_models() -> None:
+    """60s 对账：渠道模型行（enabled/映射/配置）与 DB 对齐，兜底 EVENT_MODEL 丢消息。
+
+    请求面启动只 ``refresh_models`` 一次、之后只靠事件增量：丢一条 EVENT_MODEL，
+    该实例的模型路由表（含模型停用）会陈旧到下次重启。一次全量查询后在内存里
+    按渠道算签名，只有变化的渠道才重灌（重灌会置 /v1/models 脏 + 清理幽灵冻结）。
+
+    模型行变更频率很低，全量查询本身也不便宜（100+ 渠道 × 多模型），这里节流到
+    每 5 轮（默认 5 分钟）才真正查库；其余轮次直接返回。
+    """
+    global _provider_models_reconcile_tick
+    _provider_models_reconcile_tick += 1
+    if _provider_models_reconcile_tick % _PROVIDER_MODELS_RECONCILE_EVERY != 1:
+        return
+    try:
+        from db import PostgresClient
+        from rate_limiter import ModelClientPool
+
+        rows = await PostgresClient.list_provider_models(None)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[runtime_handlers] 模型行对账读 PG 失败: {exc}")
+        return
+    per_provider: dict[str, list[dict]] = {}
+    for r in rows or []:
+        provider = r.get("provider")
+        if provider:
+            per_provider.setdefault(provider, []).append(r)
+    for provider_name, pool in list(ModelClientPool._provider_pools.items()):
+        channel = getattr(pool, "channel", None)
+        if channel is None:
+            continue
+        fresh = [ModelClientPool._route_row_from_db(r) for r in per_provider.get(provider_name, [])]
+        current = list(getattr(channel, "models", None) or [])
+        if sorted(map(_model_row_signature, fresh)) == sorted(map(_model_row_signature, current)):
+            continue
+        try:
+            ModelClientPool.reload_channel_models(provider_name, per_provider.get(provider_name, []))
+            logger.info(f"[runtime_handlers] 模型行对账重灌 provider={provider_name} rows={len(fresh)}")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[runtime_handlers] 模型行对账重灌失败 provider={provider_name}: {exc}")
 
 
 async def _reconcile_main_config() -> None:
@@ -509,30 +828,214 @@ async def _reconcile_tokenizer_vocabs() -> None:
 
 
 def register_all() -> None:
-    """注册全部事件 handler + 对账回调。lifespan 在订阅前调用。"""
-    registrations = (
-        (runtime_sync.EVENT_CHANNEL, _on_channel_event),
-        (runtime_sync.EVENT_ACCOUNT, _on_account_event),
-        (runtime_sync.EVENT_MODEL, _on_model_event),
-        (runtime_sync.EVENT_METADATA, _on_metadata_event),
-        (runtime_sync.EVENT_GROUP, _on_group_event),
-        (runtime_sync.EVENT_APIKEY, _on_apikey_event),
-        (runtime_sync.EVENT_COOLDOWN, _on_cooldown_event),
-        (runtime_sync.EVENT_PROXY, _on_proxy_event),
-        (runtime_sync.EVENT_MAIN_CONFIG, _on_main_config_event),
-        (runtime_sync.EVENT_HEADER_TEMPLATES, _on_header_templates_event),
-        (runtime_sync.EVENT_MODEL_RULE_TEMPLATES, _on_model_rule_templates_event),
-        (runtime_sync.EVENT_CHANNEL_CATALOG, _on_channel_catalog_event),
-        (runtime_sync.EVENT_NODE_RELEASE, _on_node_release_event),
-        (runtime_sync.EVENT_MOBILE_RELEASE, _on_mobile_release_event),
-        (runtime_sync.EVENT_DEVICE_CONTROL_RELEASE, _on_device_control_release_event),
-        (runtime_sync.EVENT_TOKENIZER_VOCAB, _on_tokenizer_vocab_event),
-    )
-    for event_type, handler in registrations:
-        handlers = runtime_sync._handlers.get(event_type, [])
-        if handler not in handlers:
-            runtime_sync.register_handler(event_type, handler)
-    for reconciler in (_reconcile_catalog, _reconcile_providers, _reconcile_api_keys, _reconcile_main_config, _reconcile_header_templates, _reconcile_model_rule_templates, _reconcile_channel_catalog, _reconcile_node_release, _reconcile_mobile_release, _reconcile_device_control_release, _reconcile_tokenizer_vocabs):
-        if reconciler not in runtime_sync._reconcilers:
-            runtime_sync.register_reconciler(reconciler)
-    logger.info("[runtime_handlers] 已注册全部同步 handler 与对账回调")
+    """注册全部事件 handler + 对账回调（等价 role=ROLE_ALL）。lifespan 在订阅前调用。"""
+    from proxy_runtime import register as register_proxy_runtime
+    register_proxy_runtime()
+    register_entities(SYNC_ENTITIES, role=ROLE_ALL)
+
+
+def register_for_role(role: str) -> dict[str, int]:
+    """按进程角色登记同步实体：网关/定时面/主服务各自订自己需要的。
+
+    与 register_all() 的区别只在过滤（register_all = ROLE_ALL，行为完全不变）。
+    拆分部署下三个进程曾共用一份无差别注册表，网关被迫每 60s 全量重读它零引用的
+    市场/节点目录；角色化后「谁需要什么」写在实体声明里，不再靠事后删特例。
+    详见 docs/sync-subsystem-design.md。
+    """
+    from proxy_runtime import register as register_proxy_runtime
+    register_proxy_runtime()
+    return register_entities(SYNC_ENTITIES, role=role)
+
+# ==================== 同步实体声明（唯一真相源）====================
+# 每个实体一行：谁需要它（subscribers）、怎么实时更新（handler）、怎么兜底（reconciler）。
+# 新增一类需要跨进程同步的数据时，只需在这里加一行——不再有「写了 handler 忘了
+# reconciler」或「忘了加进 register_all」的漏项形态。
+#
+# 顺序即 reconciler 注册顺序（与重构前逐一对应，便于对照与回滚）。
+# 角色归属依据 docs/architecture.md §14.1 与 docs/sync-subsystem-design.md §1.3：
+# 市场/节点域的版本目录只有 main 需要（网关/定时面 grep 无任何读取点）。
+_ALL = frozenset({ROLE_MAIN, ROLE_GATEWAY, ROLE_SCHEDULER})
+_MAIN_ONLY = frozenset({ROLE_MAIN})
+
+SYNC_ENTITIES: tuple[SyncEntity, ...] = (
+    # ① 模型目录（模型组 + 元数据，同源 model_groups，一个对账覆盖两者）
+    SyncEntity(
+        name="model_catalog",
+        scope="global",
+        subscribers=_ALL,
+        event_type=runtime_sync.EVENT_METADATA,
+        handler=_on_metadata_event,
+        reconciler=_reconcile_catalog,
+        probe=probe_for_table("model_groups"),
+        reconcile_seconds=60,
+    ),
+    # ② 渠道配置（含账号：同一张 provider_configs，账号事件另有专用 handler 做就地热更）
+    SyncEntity(
+        name="provider_config",
+        scope="item",
+        subscribers=_ALL,
+        event_type=runtime_sync.EVENT_CHANNEL,
+        handler=_on_channel_event,
+        reconciler=_reconcile_providers,
+        # 探针必须同时盖住 provider_accounts：账号窄写（改代理/凭据/switch…）不碰
+        # provider_configs.updated_at，纯账号变更对单表探针不可见——丢 EVENT_ACCOUNT
+        # 的实例只能等 900s 强制全量兜底（「改了代理久久不生效」的兜底盲区）。落库侧
+        # （upsert/delete_provider_account）会把账号变更回灌渠道行 updated_at，双保险。
+        probe=probe_for_provider_config(),
+        reconcile_seconds=60,
+    ),
+    # ③ 冻结态（Redis 权威，只能 SCAN + TTL 比对，不套行版本模型）
+    SyncEntity(
+        name="cooldown",
+        scope="global",
+        subscribers=_ALL,
+        event_type=runtime_sync.EVENT_COOLDOWN,
+        handler=_on_cooldown_event,
+        reconciler=_reconcile_cooldowns,
+        # 注意：无探针（Redis 冻结态无行版本），且内部有「每 5 轮才扫」的节流——
+        # 门控必须是 60（基础 tick），否则 300 × 内部 5 = 25 分钟才回灌一次。
+        reconcile_seconds=60,
+    ),
+    # ④ 渠道模型行（provider_models）
+    SyncEntity(
+        name="model_row",
+        scope="item",
+        subscribers=_ALL,
+        event_type=runtime_sync.EVENT_MODEL,
+        handler=_on_model_event,
+        reconciler=_reconcile_provider_models,
+        # 无探针：该 reconciler 内部有「每 5 轮才真正查库」的节流（_PROVIDER_MODELS_RECONCILE_EVERY）。
+        # 门控与内部节流是两套东西，叠在一起会把 5 分钟变成 25 分钟，故门控取基础 tick 60。
+        reconcile_seconds=60,
+    ),
+    # ⑤ API Key（鉴权热路径；错判代价是 401 / 越权，兜底最积极）
+    SyncEntity(
+        name="api_key",
+        scope="global",
+        subscribers=_ALL,
+        event_type=runtime_sync.EVENT_APIKEY,
+        handler=_on_apikey_event,
+        reconciler=_reconcile_api_keys,
+        probe=probe_for_table("api_keys"),
+        reconcile_seconds=60,
+    ),
+    # ⑥ 主配置（app_config['main']，含代理池）
+    SyncEntity(
+        name="main_config",
+        scope="global",
+        subscribers=_ALL,
+        event_type=runtime_sync.EVENT_MAIN_CONFIG,
+        handler=_on_main_config_event,
+        reconciler=_reconcile_main_config,
+        probe=probe_for_config_key("main"),
+        reconcile_seconds=180,
+    ),
+    # ⑦ Header 模板（请求头拼装）
+    SyncEntity(
+        name="header_template",
+        scope="global",
+        subscribers=_ALL,
+        event_type=runtime_sync.EVENT_HEADER_TEMPLATES,
+        handler=_on_header_templates_event,
+        reconciler=_reconcile_header_templates,
+        probe=probe_for_config_key("header_templates"),
+        reconcile_seconds=180,
+    ),
+    # ⑧ 模型规则模版（渠道 model_id 改写引用）
+    SyncEntity(
+        name="model_rule_template",
+        scope="global",
+        subscribers=_ALL,
+        event_type=runtime_sync.EVENT_MODEL_RULE_TEMPLATES,
+        handler=_on_model_rule_templates_event,
+        reconciler=_reconcile_model_rule_templates,
+        probe=probe_for_config_key("model_rule_templates"),
+        reconcile_seconds=180,
+    ),
+    # ⑨ 限流/冻结策略（选路热路径读进程内缓存）
+    SyncEntity(
+        name="limit_policy",
+        scope="item",
+        subscribers=_ALL,
+        event_type=runtime_sync.EVENT_LIMIT_POLICY,
+        handler=_on_limit_policy_event,
+        reconciler=_reconcile_limit_policies,
+        # 无探针：内部「每 5 轮」节流（_LIMIT_POLICY_RECONCILE_EVERY），门控取基础 tick 60。
+        reconcile_seconds=60,
+    ),
+    # ⑩ 市场/节点域：只有 main 需要（网关/定时面对这四份快照零引用）
+    SyncEntity(
+        name="channel_catalog",
+        scope="global",
+        subscribers=_MAIN_ONLY,
+        event_type=runtime_sync.EVENT_CHANNEL_CATALOG,
+        handler=_on_channel_catalog_event,
+        reconciler=_reconcile_channel_catalog,
+        probe=probe_for_config_key("channel_catalog_snapshot"),
+        reconcile_seconds=600,
+    ),
+    SyncEntity(
+        name="node_release",
+        scope="global",
+        subscribers=_MAIN_ONLY,
+        event_type=runtime_sync.EVENT_NODE_RELEASE,
+        handler=_on_node_release_event,
+        reconciler=_reconcile_node_release,
+        probe=probe_for_config_key("node_release_snapshot"),
+        reconcile_seconds=600,
+    ),
+    SyncEntity(
+        name="mobile_release",
+        scope="global",
+        subscribers=_MAIN_ONLY,
+        event_type=runtime_sync.EVENT_MOBILE_RELEASE,
+        handler=_on_mobile_release_event,
+        reconciler=_reconcile_mobile_release,
+        probe=probe_for_config_key("mobile_release_snapshot"),
+        reconcile_seconds=600,
+    ),
+    SyncEntity(
+        name="device_control_release",
+        scope="global",
+        subscribers=_MAIN_ONLY,
+        event_type=runtime_sync.EVENT_DEVICE_CONTROL_RELEASE,
+        handler=_on_device_control_release_event,
+        reconciler=_reconcile_device_control_release,
+        probe=probe_for_config_key("device_control_release_snapshot"),
+        reconcile_seconds=600,
+    ),
+    # ⑪ 词表（极低频，已是「比 updated_at」的形态）
+    SyncEntity(
+        name="tokenizer_vocab",
+        scope="global",
+        subscribers=_ALL,
+        event_type=runtime_sync.EVENT_TOKENIZER_VOCAB,
+        handler=_on_tokenizer_vocab_event,
+        reconciler=_reconcile_tokenizer_vocabs,
+        probe=probe_for_table("tokenizer_vocabs"),
+        reconcile_seconds=600,
+    ),
+    # —— 仅事件、无独立对账的实体（变更被上面的实体对账覆盖）——
+    SyncEntity(
+        name="account",
+        scope="item",
+        subscribers=_ALL,
+        event_type=runtime_sync.EVENT_ACCOUNT,
+        handler=_on_account_event,
+        reconcile_seconds=60,
+    ),
+    # 模型组与元数据同源（model_groups），由 model_catalog 对账覆盖。
+    SyncEntity(
+        name="model_group",
+        scope="global",
+        subscribers=_ALL,
+        event_type=runtime_sync.EVENT_GROUP,
+        handler=_on_group_event,
+        reconcile_seconds=60,
+    ),
+)
+
+
+def sync_entities_for_role(role: str) -> tuple[SyncEntity, ...]:
+    """该角色订阅的同步实体（供 /admin 观测与测试断言）。"""
+    return entities_for_role(SYNC_ENTITIES, role)

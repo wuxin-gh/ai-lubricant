@@ -4,7 +4,8 @@
 1. `_provider_summary_response` 的 auth 计数改用真实 `auth_ok`（而非 is_init），
    并新增 auth_failed / checking / supports_token_auto_refresh 字段；
 2. provider 的 SUPPORTS_TOKEN_AUTO_REFRESH 标记正确（自动 vs 人工）；
-3. ProviderPool.check_account 对自动刷新渠道走 init_auth（可刷新），
+3. ProviderPool.check_account 是**纯探针**：对自动刷新渠道走 spec 声明的
+   check_auth/health_check 钩子（绝不 init_auth——那是探测+自愈，体检烧票），
    对人工凭据渠道只走 health_check（不隐藏登录）。
 """
 from __future__ import annotations
@@ -122,37 +123,111 @@ def test_auto_refresh_classification_on_classes():
         assert cls.SUPPORTS_TOKEN_AUTO_REFRESH is False, f"{cls.__name__} 应为人工凭据"
 
 
-def test_check_account_auto_refresh_calls_init_auth(monkeypatch):
-    """可自愈渠道定时体检应走 init_auth(True)（触发 refresh_token 刷新），
-    而非仅 health_check。"""
+def _build_auto_spec_adapter(src: str, name: str, spec_name: str, calls: list[str]):
+    """用真 spec 源码造适配器（SUPPORTS_TOKEN_AUTO_REFRESH=True 的渠道在生产中**只有**
+    代码渠道适配器这一种形态——内置渠道该类旗标恒 False），比手搓子类更贴近真实钩子表。
+
+    spec 源码里用 ``_calls.append(...)`` 记录被调钩子；``_calls`` 注入进 exec 命名空间，
+    钩子运行时的 ``__globals__`` 就是这份命名空间，故能直接写到调用方给的 list。
+    """
+    from providers.code_spec import build_adapter_class
+    ns: dict = {"_calls": calls}
+    exec(src, ns)
+    adapter = build_adapter_class(name, ns[spec_name])
+    adapter.SUPPORTS_TOKEN_AUTO_REFRESH = True
+    return adapter
+
+
+def test_check_account_auto_refresh_probes_without_touching_tokens():
+    """可自愈渠道定时体检是**纯探针**：走 spec 声明的 check_auth 钩子，绝不调 init_auth。
+
+    旧语义（体检 → recheck_auth → init_auth(is_check=True)，spec 把 init_auth 实现成
+    「探测+自愈」）已退役——单次有效 refresh_token 的实网教训：体检探一次就烧一张票。
+    token 换新统一收敛到 refresh_token 任务（admin 调度器按账号状态派发）。
+    """
     calls: list[str] = []
+    src = """
+class ProbeSpec:
+    @staticmethod
+    async def init_auth(p, is_check=False):
+        _calls.append("init_auth")
+        return True
 
-    class AutoProvider(CustomProvider):
-        PROVIDER_NAME = "auto-test"
-        SUPPORTS_TOKEN_AUTO_REFRESH = True
+    @staticmethod
+    async def check_auth(p):
+        _calls.append("check_auth")
+        return True
 
-        async def init_auth(self, is_check: bool = False) -> bool:
-            calls.append("init_auth")
-            return True
+    @staticmethod
+    async def health_check(p):
+        _calls.append("health_check")
+        return True
 
-        async def health_check(self) -> bool:
-            calls.append("health_check")
-            return True
-
-        async def check_auth(self) -> bool:
-            calls.append("check_auth")
-            return True
-
-    provider = AutoProvider(username="u", password="")
+    @staticmethod
+    def is_init(p):
+        _calls.append("is_init")
+        return True
+"""
+    adapter = _build_auto_spec_adapter(src, "auto-probe", "ProbeSpec", calls)
+    provider = adapter(username="u", password="")
     client = _make_client(provider, auth_ok=None)
-    pool = ProviderPool("auto-test", AutoProvider)
+    pool = ProviderPool("auto-probe", adapter)
     pool.clients = [client]
 
     asyncio.run(pool.check_account())
 
-    assert "init_auth" in calls
-    assert "health_check" not in calls
+    assert calls == ["check_auth"], f"体检只打 check_auth 探针，实际={calls}"
     assert client.auth_ok is True
+
+
+def test_check_account_auto_refresh_falls_back_to_health_check():
+    """spec 只声明 health_check、没声明 check_auth：体检走 health_check，仍不碰 init_auth。"""
+    calls: list[str] = []
+    src = """
+class HealthOnlySpec:
+    @staticmethod
+    async def init_auth(p, is_check=False):
+        _calls.append("init_auth")
+        return True
+
+    @staticmethod
+    async def health_check(p):
+        _calls.append("health_check")
+        return True
+"""
+    adapter = _build_auto_spec_adapter(src, "health-only", "HealthOnlySpec", calls)
+    provider = adapter(username="u", password="")
+    client = _make_client(provider, auth_ok=None)
+    pool = ProviderPool("health-only", adapter)
+    pool.clients = [client]
+
+    asyncio.run(pool.check_account())
+
+    assert calls == ["health_check"], f"实际={calls}"
+    assert client.auth_ok is True
+    assert client.auth_error == ""
+
+
+def test_check_account_auto_refresh_no_hooks_falls_back_to_is_init():
+    """spec 两个探针钩子都没声明：回落 is_init() 本地判定，不发任何上游请求。"""
+    calls: list[str] = []
+    src = """
+class NoProbeSpec:
+    @staticmethod
+    async def init_auth(p, is_check=False):
+        _calls.append("init_auth")
+        return True
+"""
+    adapter = _build_auto_spec_adapter(src, "no-probe", "NoProbeSpec", calls)
+    provider = adapter(username="u", password="key", base_url="https://api.example.com")
+    client = _make_client(provider, auth_ok=None)
+    pool = ProviderPool("no-probe", adapter)
+    pool.clients = [client]
+
+    asyncio.run(pool.check_account())
+
+    assert calls == [], f"无探针钩子不得发任何请求，实际={calls}"
+    assert client.auth_ok is True, "CustomProvider.is_init()（api_key+base_url 齐备）→ 探测通过"
 
 
 def test_check_account_manual_provider_only_health_check(monkeypatch):
@@ -252,37 +327,36 @@ def test_check_account_default_respects_channel_gates(monkeypatch):
     assert debug_messages == []
 
 
-def test_clean_message_only_uses_enabled_authenticated_initialized_accounts():
-    """历史清理不得请求禁用、认证失败、尚未检查或未初始化的账号。"""
-    calls: list[str] = []
+def test_clear_conversations_presence_gated_on_adapter():
+    """会话清理改 presence 探测：spec 声明 clear_conversations 钩子 → 适配器挂**分发方法**；
+    未声明 → 适配器不注入分发方法，类上只剩 BaseProvider 的 no-op 空壳。
 
-    class ClearProvider(CustomProvider):
-        PROVIDER_NAME = "clear-gated-test"
+    注册表据此区分「spec 注册了清理」（钩子表里有 clear_conversations）与「no-op」
+    （继承的空壳）；旧框架清理循环退役后 spec 的 SCHEDULED_TASKS 声明是唯一通路。"""
+    from providers.code_spec import build_adapter_class
 
-        def __init__(self, username: str, *, initialized: bool = True):
-            super().__init__(username=username, password="")
-            self.initialized = initialized
+    with_declared_src = """
+class ClearSpec:
+    @staticmethod
+    async def clear_conversations(p, max_age_hours: int = 2):
+        return 0
+"""
+    without_declared_src = """
+class NoClearSpec:
+    @staticmethod
+    async def init_auth(p, is_check=False):
+        return True
+"""
+    ns: dict = {}
+    exec(with_declared_src, ns)
+    cleared_cls = build_adapter_class("clear-declared", ns["ClearSpec"])
+    assert "clear_conversations" in cleared_cls._spec_hooks
+    # 注入了自己的分发方法（不是 BaseProvider 的空壳）
+    assert cleared_cls.__dict__.get("clear_conversations") is not None
 
-        @property
-        def invitation_interval(self):
-            return 0
-
-        def is_init(self) -> bool:
-            return self.initialized
-
-        async def clear_conversations(self, max_age_hours: int = 2):
-            calls.append(f"{self.username}:{max_age_hours}")
-            return 0
-
-    pool = ProviderPool("clear-gated-test", ClearProvider)
-    pool.clients = [
-        _make_client(ClearProvider("ready"), auth_ok=True),
-        _make_client(ClearProvider("auth-failed"), auth_ok=False),
-        _make_client(ClearProvider("checking"), auth_ok=None),
-        _make_client(ClearProvider("disabled"), auth_ok=True, disabled=True),
-        _make_client(ClearProvider("not-initialized", initialized=False), auth_ok=True),
-    ]
-
-    asyncio.run(pool.clean_message(6))
-
-    assert calls == ["ready:6"]
+    ns2: dict = {}
+    exec(without_declared_src, ns2)
+    plain_cls = build_adapter_class("clear-absent", ns2["NoClearSpec"])
+    assert "clear_conversations" not in plain_cls._spec_hooks
+    # 未声明 → 适配器不注入分发方法，clear_conversations 只剩继承的 BaseProvider 空壳
+    assert plain_cls.__dict__.get("clear_conversations") is None

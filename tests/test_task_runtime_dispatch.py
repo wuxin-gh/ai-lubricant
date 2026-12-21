@@ -201,7 +201,7 @@ async def test_send_task_message_lazy_dispatches_storage_state(monkeypatch):
 
     assert client.dispatch_calls == 1
     assert client.sent[0][1] == "human_message"
-    assert client.sent[0][2] == task_service_module._with_git_credential_note("hello")
+    assert client.sent[0][2] == "hello"
     assert task.node_session_id == "session-1"
     assert task.status == "processing"
 
@@ -254,7 +254,7 @@ async def test_send_task_message_revives_finished_task_by_probing_runtime(monkey
     assert client.start_calls == ["existing"]  # probed/started, not re-dispatched
     assert client.dispatch_calls == 0
     assert client.sent[0][0] == "existing"
-    assert client.sent[0][2] == task_service_module._with_git_credential_note("again")
+    assert client.sent[0][2] == "again"
     assert task.status == "processing"
     assert len(enables) == 1
 
@@ -291,7 +291,7 @@ async def test_send_task_message_redispatches_stale_placement(monkeypatch):
     # The stale handle was rejected by the pre-send probe, so only the fresh
     # session ever receives the message (no doomed first write to stale stdin).
     assert [entry[0] for entry in client.sent] == ["session-1"]
-    assert client.sent[0][2] == task_service_module._with_git_credential_note("hello")
+    assert client.sent[0][2] == "hello"
 
 
 @pytest.mark.asyncio
@@ -1438,7 +1438,7 @@ async def test_send_to_finished_task_resumes_key_before_delivery(monkeypatch):
     assert client.start_calls == ["existing"]
     assert client.dispatch_calls == 0
     assert events == ["resume"]
-    assert client.sent[0][2] == task_service_module._with_git_credential_note("again")
+    assert client.sent[0][2] == "again"
 
 
 @pytest.mark.asyncio
@@ -1471,3 +1471,180 @@ async def test_restart_task_runtime_resumes_key(monkeypatch):
     await service.restart_task_runtime(str(USER_ID), str(TASK_ID))
 
     assert events == ["resume", "node_restart"]
+
+
+@pytest.mark.asyncio
+async def test_restart_clear_context_drops_provider_thread_binding(monkeypatch):
+    """A "clear context" restart (load_session=False) must forget the thread.
+
+    The node runs restartRuntime(fresh=true) → resetRuntimeState, wiping the
+    provider state dir, so the runtime starts a brand-new thread. Keeping the
+    Task's old binding would 403 the next request ("Task API Key 与 provider 会话
+    不匹配"). A normal restart (load_session=True) keeps the binding — the runtime
+    resumes the same thread.
+    """
+    import db as db_module
+
+    events: list[str] = []
+
+    class _RestartClient(_Client):
+        async def restart_node_session_runtime(self, session_id, fresh=True):
+            events.append(f"node_restart:fresh={fresh}")
+            return {"accepted": True}
+
+    async def clear(cls, task_id):
+        events.append(f"clear_thread:{task_id}")
+        return True
+
+    monkeypatch.setattr(db_module.PostgresClient, "clear_task_provider_thread", classmethod(clear))
+
+    task = _task(node_session_id="existing")
+    _install(monkeypatch, _RestartClient(), task=task)
+    service = TaskService()
+    monkeypatch.setattr(service, "_owned_task_or_raise", lambda *a, **kw: _return(task))
+
+    await service.restart_task_runtime(str(USER_ID), str(TASK_ID), load_session=False)
+    assert "clear_thread:" + str(TASK_ID) in events
+
+    events.clear()
+    await service.restart_task_runtime(str(USER_ID), str(TASK_ID), load_session=True)
+    assert not any(e.startswith("clear_thread:") for e in events)
+
+
+
+# ── 节点离线/升级挂起等待 + 在途消息重投（2026-11-21，TASK-018 定案）─────────
+
+
+@pytest.mark.asyncio
+async def test_worker_waits_instead_of_burning_retry_budget(monkeypatch):
+    """UNAVAILABLE → 挂起等待：不写 auto_retry_count，盖 node_wait_until 戳。"""
+    from user_platform.node_client.errors import Code, RPCError
+    from user_platform import task_runtime_worker as worker_module
+
+    client = _Client(raise_exc=RPCError(Code.UNAVAILABLE, "node offline"))
+    task = _task()
+    task.config_snapshot = {}
+    _install(monkeypatch, client, task=task)
+    monkeypatch.setattr(
+        task_service_module.Task,
+        "filter",
+        lambda **kw: SimpleNamespace(
+            order_by=lambda *a: _return([task]),
+            update=lambda **u: _return(1),
+            first=lambda: _return(None),
+            exclude=lambda **_kw: SimpleNamespace(order_by=lambda *a: _return([task])),
+        ),
+    )
+    monkeypatch.setattr(worker_module, "get_local_node_client", lambda: client)
+
+    worked = await worker_module.task_runtime_worker.recover_pending()
+
+    # 派发尝试过一次（被打到 UNAVAILABLE），但预算没被消耗。
+    assert client.dispatch_calls == 1
+    snap = task.config_snapshot
+    assert snap.get("node_wait_until"), "60s 复查戳必须落上"
+    assert "auto_retry_count" not in snap, "等待语义不得消耗自动重试预算"
+    assert "dispatch_retry_at" not in snap, "等待语义不写重试退避戳"
+    assert task.workspace_state == "dispatch_failed"  # 原因可见（详情页渲染）
+
+
+@pytest.mark.asyncio
+async def test_worker_wait_stamp_skips_dispatch_until_due(monkeypatch):
+    """node_wait_until 未到期：本轮直接跳过，不打节点。"""
+    from datetime import UTC, datetime, timedelta
+    from user_platform import task_runtime_worker as worker_module
+
+    client = _Client()
+    task = _task()
+    task.config_snapshot = {
+        "node_wait_until": (datetime.now(UTC) + timedelta(seconds=120)).isoformat()
+    }
+    _install(monkeypatch, client, task=task)
+    monkeypatch.setattr(
+        task_service_module.Task,
+        "filter",
+        lambda **kw: SimpleNamespace(
+            order_by=lambda *a: _return([task]),
+            update=lambda **u: _return(1),
+            first=lambda: _return(None),
+            exclude=lambda **_kw: SimpleNamespace(order_by=lambda *a: _return([task])),
+        ),
+    )
+    monkeypatch.setattr(worker_module, "get_local_node_client", lambda: client)
+
+    worked = await worker_module.task_runtime_worker.recover_pending()
+
+    assert client.dispatch_calls == 0, "等待期内不得派发"
+    assert client.start_calls == []
+
+
+@pytest.mark.asyncio
+async def test_worker_redelivers_cancelled_message_after_redispatch(monkeypatch):
+    """重派成功 → cancelled/failed 的 user_input 被重新领取投递（缺陷 1 闭环）。"""
+    from user_platform import task_runtime_worker as worker_module
+
+    client = _Client()
+    task = _task(node_session_id=None, title="t")
+    task.content = "原始任务内容"
+    task.config_snapshot = {}
+    _install(monkeypatch, client, task=task)
+
+    delivered: list[tuple[str, str, int]] = []
+
+    claimed_row = SimpleNamespace(
+        id=uuid.uuid4(),
+        task_id=task.id,
+        seq=1,
+        event_type="user_input",
+        delivery_status="cancelled",
+        delivery_attempt=1,
+        client_message_id="brief-x",
+        payload={"item": {"text": "设备已重新插好，请继续"}},
+        logical_event_id="brief-x",
+    )
+
+    async def fake_get_or_none(**kw):
+        # PG payload 兜底读取：返回 inline 形态行（kind="item"）。
+        assert kw.get("client_message_id") == "brief-x"
+        return claimed_row
+
+    monkeypatch.setattr(
+        worker_module.TaskEvent,
+        "get_or_none",
+        classmethod(lambda cls, **kw: fake_get_or_none(**kw)),
+    )
+
+    async def scan_rows(**kw):
+        assert kw.get("delivery_status__in") == ("pending", "failed", "cancelled")
+        return [claimed_row]
+
+    class _RowsStub:
+        def filter(self, **kw):
+            return self
+
+    monkeypatch.setattr(
+        worker_module.TaskEvent,
+        "filter",
+        classmethod(lambda cls, **kw: SimpleNamespace(
+            order_by=lambda *a: scan_rows(**kw),
+        )),
+    )
+
+    service = TaskService()
+    async def fake_claim(t, row):
+        # cancelled → pending 的显式重试边：attempt 递增。
+        return "pending", 2
+    async def fake_deliver(t, sid, content, mid, attempt, title):
+        delivered.append((sid, content, attempt))
+        return {}
+    monkeypatch.setattr(service, "_claim_message_for_dispatch", fake_claim)
+    monkeypatch.setattr(service, "_deliver_turn", fake_deliver)
+
+    task.node_session_id = "session-1"
+    await worker_module.task_runtime_worker._deliver_inflight_after_redispatch(service, task)
+
+    assert len(delivered) == 1
+    sid, body, attempt = delivered[0]
+    assert sid == "session-1"
+    assert "设备已重新插好" in body, "正文必须从存储读回，不能拿任务 content 冒充"
+    assert attempt == 2, "cancelled→pending 显式重试必须递增 attempt（节点侧幂等键）"

@@ -1,0 +1,27 @@
+[project]
+name = "gateway-lite"
+version = "0.1.0"
+description = "轻量 LLM 网关：OpenAI/Anthropic 兼容转发 + API Key 鉴权 + 请求日志，单文件配置，不依赖数据库"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-asyncio>=0.24"]
+
+[project.scripts]
+gateway-lite = "gateway_lite.__main__:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["gateway_lite*"]

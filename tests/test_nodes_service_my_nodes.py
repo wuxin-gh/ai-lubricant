@@ -180,37 +180,6 @@ class _OrderedLinks:
         return resolve().__await__()
 
 
-@pytest.mark.asyncio
-async def test_list_my_nodes_deduplicates_bindings_without_dropping_telemetry(monkeypatch) -> None:
-    service = NodesService()
-    duplicate_links = [_link("node-1"), _link("node-1")]
-    live = _live_node("node-1")
-
-    async def user_group_ids(_user_id: str) -> list[uuid.UUID]:
-        return [duplicate_links[0].group_id]
-
-    async def live_node_map_ex() -> tuple[dict[str, dict], bool]:
-        return {"node-1": live}, True
-
-    async def attach_editor_occupancy(_live_map: dict[str, dict]) -> None:
-        return None
-
-    class FakeGroupNode:
-        @staticmethod
-        def filter(**_kwargs) -> _OrderedLinks:
-            return _OrderedLinks(duplicate_links)
-
-    monkeypatch.setattr(nodes_service_module, "GroupNode", FakeGroupNode)
-    monkeypatch.setattr(service, "_user_group_ids", user_group_ids)
-    monkeypatch.setattr(service, "_live_node_map_ex", live_node_map_ex)
-    monkeypatch.setattr(service, "_attach_editor_occupancy", attach_editor_occupancy)
-
-    result = await service.list_my_nodes("22222222-2222-2222-2222-222222222222")
-
-    assert len(result["nodes"]) == 1
-    assert result["nodes"][0]["capabilities"] == live["capabilities"]
-    assert result["control_plane_online"] is True
-
 
 @pytest.mark.asyncio
 async def test_list_my_nodes_reports_control_plane_offline_when_node_service_is_down(monkeypatch) -> None:
@@ -219,30 +188,26 @@ async def test_list_my_nodes_reports_control_plane_offline_when_node_service_is_
     service = NodesService()
     link = _link("node-1")
 
-    async def user_group_ids(_user_id: str) -> list[uuid.UUID]:
-        return [link.group_id]
-
     async def live_node_map_ex() -> tuple[dict[str, dict], bool]:
         return {}, False
 
     async def attach_editor_occupancy(_live_map: dict[str, dict]) -> None:
         return None
 
-    class FakeGroupNode:
-        @staticmethod
-        def filter(**_kwargs) -> _OrderedLinks:
-            return _OrderedLinks([link])
+    async def visible_ids(_user_id: str) -> set[str]:
+        # 分组退役后可见性只认 NodeOwner；单测注入该集合，避免真连库。
+        return {link.node_id}
 
-    monkeypatch.setattr(nodes_service_module, "GroupNode", FakeGroupNode)
-    monkeypatch.setattr(service, "_user_group_ids", user_group_ids)
     monkeypatch.setattr(service, "_live_node_map_ex", live_node_map_ex)
     monkeypatch.setattr(service, "_attach_editor_occupancy", attach_editor_occupancy)
+    monkeypatch.setattr(service, "_visible_node_ids_for_user", visible_ids)
 
     result = await service.list_my_nodes("22222222-2222-2222-2222-222222222222")
 
-    # 直接绑定的节点仍会以 unknown 状态返回（本地绑定行），但降级标志必须为 false。
-    assert len(result["nodes"]) == 1
-    assert result["nodes"][0]["status"] == "unknown"
+    # 2026-11：节点列表只投影台账里真实存在的节点（避免「点进去 404」的幽灵行），
+    # 因此控制面不可达时列表为空；关键是降级标志必须如实为 false，让 C 端把
+    # 「查不到」归因为服务离线而不是节点不存在。
+    assert result["nodes"] == []
     assert result["control_plane_online"] is False
 
 
@@ -256,69 +221,40 @@ class _DeleteQuery:
         return 1
 
 
-@pytest.mark.asyncio
-async def test_delete_node_removes_local_group_bindings(monkeypatch) -> None:
-    service = NodesService()
-
-    class FakeClient:
-        async def delete_node(self, node_id: str) -> dict:
-            return {"deleted": node_id == "node-1"}
-
-    class FakeGroupNode:
-        deleted: list[dict] = []
-
-        @classmethod
-        def filter(cls, **criteria):
-            return _DeleteQuery(cls, criteria)
-
-    monkeypatch.setattr(nodes_service_module, "get_local_node_client", lambda: FakeClient())
-    monkeypatch.setattr(nodes_service_module, "GroupNode", FakeGroupNode)
-
-    result = await service.delete_node("node-1")
-
-    assert result == {"deleted": True}
-    assert FakeGroupNode.deleted == [{"node_id": "node-1"}]
-
 
 @pytest.mark.asyncio
-async def test_reconcile_bindings_deletes_orphans_and_refreshes_snapshots(monkeypatch) -> None:
+async def test_reconcile_bindings_deletes_orphan_owners(monkeypatch) -> None:
+    """分组退役后，对账只剩一件事：台账里没有的节点，其 NodeOwner 归属行要清掉。
+
+    残留行会让 my-nodes 列出「点进去 404」的幽灵机器，而权限闸去台账查不到 →
+    用户看到「无权管理该节点」。可见性与权限必须同源。
+    """
     service = NodesService()
-    orphan = _link("old-node")
-    orphan.id = uuid.uuid4()
-    current = _link("node-1")
-    current.id = uuid.uuid4()
-    saved_fields: list[list[str]] = []
+    deleted: list[str] = []
 
-    async def save(*, update_fields: list[str]) -> None:
-        saved_fields.append(update_fields)
+    class FakeOwner:
+        def __init__(self, node_id: str) -> None:
+            self.node_id = node_id
 
-    current.save = save
+        async def delete(self) -> None:
+            deleted.append(self.node_id)
+
+    class FakeOwnerQuery:
+        @staticmethod
+        async def all() -> list[FakeOwner]:
+            return [FakeOwner("node-1"), FakeOwner("old-node")]
 
     class FakeClient:
         async def list_nodes(self) -> list[dict]:
             return [_live_node("node-1", role="management")]
 
-    class FakeGroupNode:
-        deleted: list[dict] = []
-
-        @staticmethod
-        async def all():
-            return [orphan, current]
-
-        @classmethod
-        def filter(cls, **criteria):
-            return _DeleteQuery(cls, criteria)
-
     monkeypatch.setattr(nodes_service_module, "get_local_node_client", lambda: FakeClient())
-    monkeypatch.setattr(nodes_service_module, "GroupNode", FakeGroupNode)
+    monkeypatch.setattr(nodes_service_module, "NodeOwner", FakeOwnerQuery)
 
     result = await service.reconcile_bindings()
 
-    assert result == {"skipped": False, "deleted": 1, "updated": 1}
-    assert FakeGroupNode.deleted == [{"id": orphan.id}]
-    assert current.node_role == "management"
-    assert current.node_name == "live-node-1"
-    assert saved_fields == [["node_role", "node_name"]]
+    assert result == {"skipped": False, "deleted": 1, "updated": 0}
+    assert deleted == ["old-node"]
 
 
 @pytest.mark.asyncio
@@ -329,18 +265,101 @@ async def test_reconcile_bindings_never_deletes_when_control_plane_is_unavailabl
         async def list_nodes(self) -> list[dict]:
             raise NodeServerUnavailable("offline")
 
-    class FakeGroupNode:
-        touched = False
-
-        @staticmethod
-        async def all():
-            FakeGroupNode.touched = True
-            return []
-
     monkeypatch.setattr(nodes_service_module, "get_local_node_client", lambda: FakeClient())
-    monkeypatch.setattr(nodes_service_module, "GroupNode", FakeGroupNode)
 
     result = await service.reconcile_bindings()
 
     assert result == {"skipped": True, "deleted": 0, "updated": 0}
-    assert FakeGroupNode.touched is False
+
+
+class _FakeOwnerTable:
+    """替身 NodeOwner：all() 同步返回 queryset，values() 异步返回行。"""
+
+    def __init__(self, rows: list[dict]) -> None:
+        self._rows = rows
+
+    def all(self) -> "_FakeOwnerTable":
+        return self
+
+    async def values(self, *_fields: str) -> list[dict]:
+        return self._rows
+
+
+class _FakeEnvTable:
+    """替身 TaskEnvironment：filter(enabled=True).values(...)；raises 模拟 DB 不可用。"""
+
+    def __init__(self, rows: list[dict], *, raises: bool = False) -> None:
+        self._rows = rows
+        self._raises = raises
+
+    def filter(self, *_a: object, **_kw: object) -> "_FakeEnvTable":
+        return self
+
+    async def values(self, *_fields: str) -> list[dict]:
+        if self._raises:
+            raise RuntimeError("db down")
+        return self._rows
+
+
+@pytest.mark.asyncio
+async def test_attach_agent_counts_creator_prefers_owner(monkeypatch) -> None:
+    """creator_id=生成凭证的人（NodeOwner），不是「谁先建了智能体」。
+
+    旧实现只从 TaskEnvironment 取首个 owner，机器接入了但还没建智能体时
+    creator_id 恒为空（列表页/详情页显示「—」）。归属链：自身归属 → 管理节点
+    归属（拉起的子机器无独立行）→ 环境 owner（老机器兜底）→ 空。
+    """
+    owner_uid = str(uuid.uuid4())
+    manager_uid = str(uuid.uuid4())
+    env_uid = str(uuid.uuid4())
+    monkeypatch.setattr(nodes_service_module, "NodeOwner", _FakeOwnerTable([
+        {"node_id": "own-node", "user_id": uuid.UUID(owner_uid)},
+        {"node_id": "mgr-node", "user_id": uuid.UUID(manager_uid)},
+    ]))
+    import user_platform.models_environment as models_environment
+
+    monkeypatch.setattr(
+        models_environment,
+        "TaskEnvironment",
+        _FakeEnvTable([
+            # own-node 两个环境、且 owner 与机器创建者不同：创建者必须取 NodeOwner。
+            {"node_id": "own-node", "owner_user_id": env_uid},
+            {"node_id": "own-node", "owner_user_id": env_uid},
+            # legacy-node 没有任何归属行：退到环境 owner。
+            {"node_id": "legacy-node", "owner_user_id": env_uid},
+        ]),
+    )
+
+    service = NodesService()
+    nodes = [
+        {"node_id": "own-node", "manager_node_id": ""},
+        {"node_id": "child-node", "manager_node_id": "mgr-node"},
+        {"node_id": "legacy-node", "manager_node_id": ""},
+        {"node_id": "stray-node", "manager_node_id": "mgr-gone"},
+    ]
+    await service._attach_agent_counts(nodes)
+
+    assert nodes[0]["creator_id"] == owner_uid
+    assert nodes[0]["agent_count"] == 2
+    assert nodes[1]["creator_id"] == manager_uid
+    assert nodes[2]["creator_id"] == env_uid
+    assert nodes[3]["creator_id"] == ""
+    assert nodes[3]["agent_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_attach_agent_counts_survives_env_table_failure(monkeypatch) -> None:
+    """环境表挂了不能连带吞掉创建者：agent_count 按 0 兜底，creator_id 照常注入。"""
+    owner_uid = str(uuid.uuid4())
+    monkeypatch.setattr(nodes_service_module, "NodeOwner", _FakeOwnerTable([
+        {"node_id": "own-node", "user_id": uuid.UUID(owner_uid)},
+    ]))
+    import user_platform.models_environment as models_environment
+
+    monkeypatch.setattr(models_environment, "TaskEnvironment", _FakeEnvTable([], raises=True))
+
+    nodes = [{"node_id": "own-node", "manager_node_id": ""}]
+    await NodesService()._attach_agent_counts(nodes)
+
+    assert nodes[0]["creator_id"] == owner_uid
+    assert nodes[0]["agent_count"] == 0

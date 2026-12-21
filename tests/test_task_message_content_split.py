@@ -98,8 +98,10 @@ def _pg_row(
 @pytest.fixture(autouse=True)
 def _detach_client():
     """Every test attaches what it needs; none may leak into the next."""
+    task_message_store.clear_merge_cache()  # 读侧合并缓存同样不能跨测试泄漏
     yield
     task_message_store.attach_client(None)
+    task_message_store.clear_merge_cache()
 
 
 # ── build_row / merge_frames ────────────────────────────────────────────────
@@ -437,3 +439,42 @@ async def test_short_page_ends_pagination(monkeypatch):
 
     assert out["next_before"] is None
 
+
+
+# ── streaming text deltas on one logical id ─────────────────────────────────
+
+
+def test_merge_frames_concatenates_text_deltas_of_one_logical_id():
+    """The lubricant mapper streams one reply's token deltas onto ONE logical id
+    (2026-11-15). Last-wins on ``text`` would leave only the final token in the
+    replayed bubble — concatenate in seq order instead."""
+    merged = task_message_store.merge_frames([
+        _ch_frame("m1", 10, {"id": "m1", "type": "agent_message", "text": "你好"}),
+        _ch_frame("m1", 11, {"id": "m1", "type": "agent_message", "text": "，世"}),
+        _ch_frame("m1", 12, {"id": "m1", "type": "agent_message", "text": "界"}),
+    ])
+
+    assert merged["item"]["text"] == "你好，世界"
+    assert merged["item"]["type"] == "agent_message"
+
+
+def test_merge_frames_concatenates_reasoning_deltas_too():
+    merged = task_message_store.merge_frames([
+        _ch_frame("r1", 10, {"id": "r1", "type": "reasoning", "text": "先想"}),
+        _ch_frame("r1", 11, {"id": "r1", "type": "reasoning", "text": "一步"}),
+    ])
+
+    assert merged["item"]["text"] == "先想一步"
+
+
+def test_merge_frames_tool_call_completion_still_last_wins():
+    """A tool call's closing frame carries ``output``, not ``text`` — the
+    concatenation path must not touch it, and title/input from the opening
+    frame must survive."""
+    merged = task_message_store.merge_frames([
+        _ch_frame("t1", 10, {"id": "t1", "type": "tool_call", "title": "Read", "input": {"p": "x"}, "status": "running"}),
+        _ch_frame("t1", 11, {"id": "t1", "type": "tool_call", "output": "ok", "status": "done"}),
+    ])
+
+    assert merged["item"]["title"] == "Read"
+    assert merged["item"]["output"] == "ok"

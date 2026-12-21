@@ -36,6 +36,16 @@ DEFAULT_NON_RETRYABLE_PARAMETER_ERRORS = {
 # 关闭时：既不做超限判定、也不做归一返回，退回普通错误流程（能重试则重试，否则原样透传）。
 DEFAULT_CONTEXT_OVERFLOW_NOT_RETRYABLE_ENABLED = True
 
+# 「超长单条消息切分」默认关闭。部分第三方上游对**单条**消息另设 token 上限（实测
+# bailu ≈40000，与模型上下文窗口无关），超限即 400 "Message N content exceeds
+# maximum length"。开启后出站前把超限的纯文本 user/assistant 消息按自然断点切成
+# 多条连续同角色消息；tool 消息与带 tool_calls 的 assistant 消息不切（配对不可拆）。
+# 默认关：这是特定上游的怪癖，且切分会改变消息边界（影响前缀缓存），应按渠道显式开启。
+DEFAULT_MESSAGE_SPLIT_ENABLED = False
+# 单条切分阈值（token）。取 32000 而非实测的 ~40000，留 20% 余量：估算器与上游
+# tokenizer 可能有偏差，且上游阈值可能随时调整。渠道级可覆盖。
+DEFAULT_MESSAGE_SPLIT_MAX_TOKENS = 32000
+
 # 「允许 token 预占触线放行」默认开启。渠道账号的 token（TPM/TPH/TPD）与模型 TPM 采用
 # 预占式计量：请求开始按估算预占，成功用真实 usage 补差，失败原子回滚。
 # 开启时：预占算出的 projected 超过限额，本次请求仍放行（并写冻结挡住后续请求），
@@ -118,6 +128,9 @@ DEFAULT_TEST_TYPES = [
     {"key": "tts", "label": "语音合成", "operation": "tts_generation",
      "messages": [],
      "body": {"input": "Hello, this is an account test.", "voice": "alloy", "response_format": "mp3"}},
+    {"key": "embedding", "label": "向量", "operation": "embedding",
+     "messages": [],
+     "body": {"input": ["Hello, this is an embedding test."]}},
 ]
 
 
@@ -567,6 +580,43 @@ class Config:
         return whitelist, blacklist
 
     @classmethod
+    async def get_model_group_compress_models(cls, model: str | None, *, snapshot: Any = None) -> list[str]:
+        """这个模型（自定义模型/真实模型/别名）配置的「压缩模型」**有序候选列表**；空 = 未配置。
+
+        与 selection_strategy / backup_group 同族：挂在模型/策略行上而非 api_key 上——因为
+        压缩模型取决于「被压缩的是哪个模型」（窗口/成本），不取决于哪把 key 调用。
+
+        解析顺序：自定义模型组（含别名）走 ``group_index``；真实模型行（kind='real'）直接读
+        快照 ``groups[model]``。两者同表（model_groups），统一从行上的 ``compress_models``
+        jsonb 数组读取。顺序即优先级，去空去重保序。
+        """
+        if not model:
+            return []
+        catalog = snapshot if snapshot is not None else current_snapshot()
+        # 自定义模型组 + 别名（group_index 排除 real 行）。
+        group = await cls._resolve_model_group_compatible(model, catalog)
+        if group is None:
+            # 真实模型行：直接读快照 groups。
+            row = _catalog_field(catalog, "groups").get(model)
+            group = row if isinstance(row, Mapping) else None
+        if not group:
+            return []
+        raw = group.get("compress_models")
+        if isinstance(raw, str):
+            # 兼容单值字符串。
+            raw = [raw] if raw.strip() else []
+        if not isinstance(raw, (list, tuple)):
+            return []
+        seen: set[str] = set()
+        out: list[str] = []
+        for item in raw:
+            name = str(item).strip()
+            if name and name not in seen:
+                seen.add(name)
+                out.append(name)
+        return out
+
+    @classmethod
     async def api_key_allows_model(cls, api_key: str | None, model: str) -> bool:
         """按 API Key 的模型白/黑名单判断是否放行请求的模型名（组主名/别名/真实模型名均按请求名匹配）。"""
         whitelist, blacklist = await cls.get_api_key_model_filter(api_key)
@@ -702,6 +752,36 @@ class Config:
         if value is None:
             return DEFAULT_CONTEXT_OVERFLOW_NOT_RETRYABLE_ENABLED
         return value is not False
+
+    @classmethod
+    def message_split_settings(cls) -> tuple[bool, int]:
+        """超长单条消息切分的 (是否启用, 单条 token 上限)。
+
+        部分第三方上游对单条消息另设 token 上限（实测 bailu ≈40000），超限即 400
+        "Message N content exceeds maximum length"。开启后出站前把超限的纯文本
+        user/assistant 消息切成多条连续同角色消息。
+
+        默认关闭——这是特定上游的怪癖，且切分改变消息边界（影响前缀缓存），
+        应由管理员按渠道显式开启。渠道级配置可覆盖（见 CustomProvider）。
+
+        本方法在**每次出站请求**的热路径上被调用，故对配置读取失败做兜底：读不到
+        配置时返回「不切分」，绝不因配置故障让请求失败（切分是可选优化，不是必需）。
+        """
+        try:
+            cfg = cls._load().get("message_split", {}) or {}
+        except Exception:
+            return DEFAULT_MESSAGE_SPLIT_ENABLED, DEFAULT_MESSAGE_SPLIT_MAX_TOKENS
+        enabled = cfg.get("enabled")
+        if enabled is None:
+            enabled = DEFAULT_MESSAGE_SPLIT_ENABLED
+        max_tokens = cfg.get("max_tokens")
+        try:
+            max_tokens = int(max_tokens)
+        except (TypeError, ValueError):
+            max_tokens = DEFAULT_MESSAGE_SPLIT_MAX_TOKENS
+        if max_tokens <= 0:
+            max_tokens = DEFAULT_MESSAGE_SPLIT_MAX_TOKENS
+        return bool(enabled), max_tokens
 
     @classmethod
     def allow_token_reservation_overflow(cls) -> bool:
@@ -845,9 +925,13 @@ class Config:
         return await CONFIG_STORE.list_providers_async()
 
     @classmethod
-    async def reload_from_db(cls) -> dict:
-        """强制从 DB 重灌渠道配置内存快照（对账循环 / 显式刷新用）。"""
-        return await CONFIG_STORE.list_providers_async()
+    async def reload_from_db(cls, *, write_cache: bool = True) -> dict:
+        """强制从 DB 重灌渠道配置内存快照（对账循环 / 显式刷新用）。
+
+        write_cache=False 供对账路径：对账只需读权威值刷新内存，不应把刚读到的
+        配置逐渠道回写 Redis（写路径自己会回写）。见 docs/sync-subsystem-design.md。
+        """
+        return await CONFIG_STORE.list_providers_async(write_cache=write_cache)
 
     @classmethod
     async def get_provider_accounts(cls, provider: str) -> list[dict]:
@@ -855,6 +939,28 @@ class Config:
         if provider_config:
             return provider_config.get("accounts", [])
         return []
+
+    # ==================== 渠道/账号显示名（备注优先） ====================
+    # 通知/推送的标题正文在发射点用渠道 id、原始 username 拼成（身份键），
+    # 直接展示给用户不可读。统一口径（同 admin._attach_provider_remark）：
+    #   渠道显示名 = 渠道备注(remark) 非空取备注，否则渠道 id；
+    #   账号显示名 = 账号备注(price_remark) 非空取备注，否则原 username。
+    # 只读内存快照，不查库；快照未就绪时回落原值。
+
+    @classmethod
+    def provider_display_name(cls, provider_name: str) -> str:
+        cfg = cls.get_providers_snapshot().get(provider_name) or {}
+        remark = str(cfg.get("remark") or "").strip()
+        return remark or provider_name
+
+    @classmethod
+    def account_display_name(cls, provider_name: str, username: str) -> str:
+        cfg = cls.get_providers_snapshot().get(provider_name) or {}
+        for acc in cfg.get("accounts") or []:
+            if isinstance(acc, dict) and str(acc.get("username") or "").strip() == str(username).strip():
+                remark = str(acc.get("price_remark") or "").strip()
+                return remark or username
+        return username
 
     @classmethod
     async def get_provider_rpm_limit(cls, provider: str) -> int:
@@ -868,6 +974,21 @@ class Config:
     def stream_incomplete_error_enabled(cls) -> bool:
         stream = cls._load().get("stream", {}) or {}
         return stream.get("incomplete_error_enabled", True) is not False
+
+    @classmethod
+    def api_docs_enabled(cls) -> bool:
+        """Swagger / ReDoc / OpenAPI 文档端点是否放行（``/docs``、``/redoc``、
+        ``/openapi.json``）。
+
+        **默认关闭**：FastAPI 把这几个端点挂在根路径上且不带任何鉴权，公网部署
+        （创空间等）时等于把整份接口面——当前约 798 个路径、207 个 schema——
+        原样公开。开关在管理端「系统设置 → 基础配置 → API 文档」，打开才放行。
+
+        关掉不影响离线导出：``scripts/export_openapi.py`` 走 ``app.openapi()``
+        在进程内直接生成，不经过 HTTP 层。
+        """
+        docs = cls._load().get("api_docs", {}) or {}
+        return docs.get("enabled") is True
 
     @classmethod
     def get_global_retry_count(cls) -> int:
@@ -916,9 +1037,29 @@ class Config:
 
     @classmethod
     async def get_provider_check_interval(cls, provider: str) -> int:
-        """渠道账号检测间隔（分钟）。custom 渠道取 health_check.interval_minutes，未设置则 30。"""
+        """渠道账号检测间隔（分钟）。custom 渠道取 health_check.interval_minutes，未设置则 30。
+
+        「定时任务」tab 的时间覆盖（``task_schedules.health_check``）优先：单位 minutes
+        直接用 frequency_value；hours/daily 换算成分钟近似（hours*60，daily=24h=1440）。
+        非法值回落 health_check.interval_minutes —— 覆盖坏一个字段不能停体检。
+        """
         provider_config = (await cls.get_providers()).get(provider) or {}
         health = provider_config.get("health_check") or {}
+        override = provider_config.get("task_schedules")
+        override = override.get("health_check") if isinstance(override, dict) else None
+        if isinstance(override, dict) and override.get("frequency_unit"):
+            unit = str(override.get("frequency_unit")).lower()
+            try:
+                value = int(override.get("frequency_value") or 0)
+            except (TypeError, ValueError):
+                value = 0
+            if value > 0:
+                if unit == "minutes":
+                    return value
+                if unit == "hours":
+                    return value * 60
+                if unit == "daily":
+                    return value * 1440 if value > 1 else 1440
         raw = health.get("interval_minutes")
         try:
             minutes = int(raw) if raw is not None else 30
@@ -928,10 +1069,34 @@ class Config:
 
     @classmethod
     async def get_provider_scheduled_test(cls, provider: str) -> dict:
-        """渠道定时测试配置（开关/频率/账号/测试类型等）。未配置返回 {}，调用方按未启用处理。"""
+        """渠道定时测试配置（开关/频率/账号/测试类型等）。未配置返回 {}，调用方按未启用处理。
+
+        「定时任务」tab 的时间覆盖（``task_schedules.scheduled_test``）叠在
+        scheduled_test 之上：只覆盖 frequency_unit/value/daily_time，开关与账号筛选仍归
+        scheduled_test 自身（用户只改时间）。
+        """
         provider_config = (await cls.get_providers()).get(provider) or {}
         scheduled = provider_config.get("scheduled_test")
-        return scheduled if isinstance(scheduled, dict) else {}
+        scheduled = dict(scheduled) if isinstance(scheduled, dict) else {}
+        schedules = provider_config.get("task_schedules")
+        override = schedules.get("scheduled_test") if isinstance(schedules, dict) else None
+        if isinstance(override, dict):
+            for key in ("frequency_unit", "frequency_value", "daily_time"):
+                if override.get(key) is not None:
+                    scheduled[key] = override[key]
+        return scheduled
+
+    @classmethod
+    async def get_provider_task_schedules(cls, provider: str) -> dict:
+        """渠道「定时任务」tab 的用户时间覆盖：``{task_id: {frequency_unit, frequency_value, daily_time}}``。
+
+        写入侧由 admin ``_normalize_task_schedules`` 校验；这里宽松读（非对象当没配）。
+        框架自有循环（check_account_loop 体检 / scheduled_test_loop 定时检测）到点判定前
+        叠上对应 task_id 的覆盖，保证「tab 显示的生效频率 = 循环真正跑的频率」。
+        """
+        provider_config = (await cls.get_providers()).get(provider) or {}
+        schedules = provider_config.get("task_schedules")
+        return schedules if isinstance(schedules, dict) else {}
 
     @classmethod
     async def get_rate_limit_status_codes(cls, provider: str | None = None) -> list[int]:
@@ -1057,21 +1222,10 @@ class Config:
         return mirror if mirror.startswith(("http://", "https://")) else DEFAULT_TOKENIZER_VOCAB_MIRROR
 
     # ==================== Chat Delete ====================
-    @classmethod
-    def message_delete_enabled(cls) -> bool:
-        return cls._load().get("message_delete", {}).get("enabled", False)
-
-    @classmethod
-    def message_delete_interval(cls) -> int:
-        return cls._load().get("message_delete", {}).get("interval_minutes", 30)
-
-    @classmethod
-    async def get_provider_clear_conversation_config(cls, provider: str) -> dict:
-        """获取提供商清除对话配置"""
-        provider_config = (await cls.get_providers()).get(provider)
-        if provider_config:
-            return provider_config.get("clear_conversation", {})
-        return {}
+    # 旧「会话清理」框架循环（message_delete 全局开关/间隔 + 渠道 clear_conversation 键 +
+    # Config.get_provider_clear_conversation_config）已退役：清理改由 spec 在
+    # SCHEDULED_TASKS 声明任务自管（任务注册表 = 唯一通路），config.json 里残留的
+    # message_delete 段不再被读取，渠道配置里残留的 clear_conversation 键同样忽略。
 
     # ==================== Logging ====================
     @classmethod
@@ -1125,19 +1279,27 @@ class Config:
         val = cls._load().get("data_retention", {}).get("log_days")
         return max(1, int(val)) if val is not None else 30
 
-    @classmethod
-    def get_cleanup_hour(cls) -> int:
-        """每日清理任务执行的本地小时（0-23），默认 2（凌晨 2 点）。
+    # 日志清理循环的默认检测间隔（小时）。间隔越短，log_retention.max_entries 的
+    # 超出量越小（上限只在清理那一刻成立）；调长只是省清理开销，不会拖垮正确性。
+    DEFAULT_CLEANUP_INTERVAL_HOURS = 1
 
-        控制 clean_response_loop：按日志保留天数清理主表旧行
-        统一在这个整点触发。超出 0-23 的值回退到 2。
+    @classmethod
+    def get_cleanup_interval_hours(cls) -> int:
+        """日志清理的检测间隔（小时，0 = 关闭定时清理），默认 1。
+
+        控制 clean_response_loop：每过这么多小时检测一次，并按「保留天数 + 条数上限」
+        清理主表旧行。旧配置里的 data_retention.cleanup_hour（每天固定整点跑一次）已
+        不再参与调度——日更一次会让 max_entries 只在那一个时刻成立，其余 23 小时无限
+        增长（设 5000 的实例白天能涨到一万多）。
+
+        取值范围 0-24：0 关闭定时清理（仍可手动「立即清理」），非法值回退默认 1。
         """
-        val = cls._load().get("data_retention", {}).get("cleanup_hour")
+        val = cls._load().get("data_retention", {}).get("cleanup_interval_hours")
         try:
-            h = int(val) if val is not None else 2
+            hours = int(val) if val is not None else cls.DEFAULT_CLEANUP_INTERVAL_HOURS
         except (TypeError, ValueError):
-            return 2
-        return h if 0 <= h <= 23 else 2
+            return cls.DEFAULT_CLEANUP_INTERVAL_HOURS
+        return hours if 0 <= hours <= 24 else cls.DEFAULT_CLEANUP_INTERVAL_HOURS
 
     # ==================== Security ====================
     @classmethod

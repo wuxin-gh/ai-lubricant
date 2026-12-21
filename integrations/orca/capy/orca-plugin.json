@@ -1,0 +1,68 @@
+{
+  "manifestVersion": 2,
+  "id": "orca-capy-device",
+  "name": "Capy Device",
+  "version": "0.1.0",
+  "description": "Connect this computer to Capy's device tunnel so Capy's cloud agent can run commands and edit files in a workspace here.",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "orca-capy-device",
+        "title": "Capy Device",
+        "icon": "plug",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "settings": [
+      {
+        "key": "workspaceRoot",
+        "title": "Worktree base",
+        "description": "Where Capy's per-jam workspaces live. Remote file and bash commands are confined to this folder.",
+        "type": "string",
+        "default": "~/.capy/worktrees"
+      },
+      {
+        "key": "deviceName",
+        "title": "Device name",
+        "description": "The name Capy shows for this device. Defaults to the machine hostname.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "capability",
+        "title": "Remote capability",
+        "description": "off: connect but refuse every command. files: allow file edits inside the workspace. full: also allow remote bash commands at your user's privileges.",
+        "type": "string",
+        "enum": ["off", "files", "full"],
+        "enumLabels": ["Off (chat only)", "Files only", "Full (files + bash)"],
+        "default": "files"
+      },
+      {
+        "key": "autoConnect",
+        "title": "Connect on start",
+        "description": "Reconnect to Capy whenever Orca starts and a device token is saved.",
+        "type": "boolean",
+        "default": true
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "capy-status",
+        "text": "Capy device: offline",
+        "tooltip": "Capy device tunnel status; open the Capy Device panel to pair or fix it"
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "secrets:own" },
+    { "kind": "settings:own" }
+  ]
+}

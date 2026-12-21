@@ -18,7 +18,14 @@ from user_platform.notify_core import _filter_matches, emit_notification
 
 
 class _FakeConn:
-    """Records every SQL call and returns scripted results per method."""
+    """Records every SQL call and returns scripted results per method.
+
+    Doubles as the Tortoise connection returned by ``Tortoise.get_connection``
+    (so it serves the emit-side ``execute_query`` call) and the asyncpg
+    connection handed out by ``PostgresClient.pool.acquire()`` (``execute`` /
+    ``fetch`` / ``fetchrow`` / ``fetchval``). Both reach the same recorder, so a
+    test observes every outbox write regardless of which path produced it.
+    """
 
     def __init__(self):
         self.fetches: list[tuple[str, tuple[Any, ...]]] = []
@@ -46,6 +53,12 @@ class _FakeConn:
         self.executes.append((sql, params))
         return "INSERT 0 1"
 
+    # Tortoise asyncpg backend: ``execute_query(sql, values)`` with the params
+    # as a single list. emit_notification writes the outbox row through this.
+    async def execute_query(self, sql: str, values: list[Any] | None = None):
+        self.executes.append((sql, tuple(values or ())))
+        return (1,)
+
 
 class _FakePool:
     def __init__(self, conn: _FakeConn):
@@ -68,6 +81,12 @@ def _install(monkeypatch, conn: _FakeConn) -> _FakeConn:
     import db
 
     monkeypatch.setattr(db.PostgresClient, "pool", _FakePool(conn))
+    # emit_notification now writes through the Tortoise ``user_platform``
+    # connection instead of PostgresClient.pool. Point it at the same fake so a
+    # test's recorder sees outbox writes from either path.
+    from tortoise import Tortoise
+
+    monkeypatch.setattr(Tortoise, "get_connection", lambda _name: conn)
     return conn
 
 
@@ -93,7 +112,7 @@ async def test_filter_matches_provider_list():
 @pytest.mark.asyncio
 async def test_render_uses_event_title_and_drops_empty():
     text = notify_core._render("account.frozen", {"provider_name": "p", "reason": "403", "extra": ""})
-    assert text.startswith("账号已冻结")
+    assert text.startswith("供应商账号已冻结")
     assert "provider_name：p" in text
     assert "reason：403" in text
     assert "extra" not in text, "empty values must not render"
@@ -247,7 +266,7 @@ async def test_notify_center_channel_writes_the_bell_row(monkeypatch):
     """A bound ``notify_center`` channel is what puts the event in the center."""
     conn = _install(monkeypatch, _FakeConn())
     outbox_id = uuid.uuid4()
-    envelope = {"title": "账号已冻结", "message": "m", "severity": "error"}
+    envelope = {"title": "供应商账号已冻结", "message": "m", "severity": "error"}
     row = _outbox_row(outbox_id)
     row["envelope"] = envelope
     conn.fetchrow_returns = [row]
@@ -270,7 +289,7 @@ async def test_notify_center_channel_writes_the_bell_row(monkeypatch):
 
     assert sent == [], "notify_center must not POST anywhere"
     assert len(written) == 1, "the bell row is written by the channel, not by emit"
-    assert written[0]["title"] == "账号已冻结"
+    assert written[0]["title"] == "供应商账号已冻结"
     assert written[0]["severity"] == "error"
     assert written[0]["event_type"] == "account.frozen"
     logs = [p for s, p in conn.executes if "INSERT INTO mc_notify_send_logs" in s]

@@ -14,3 +14,6 @@
 	path = device-control
 	url = ../ai-lubricant-device-control.git
 	branch = master
+[submodule "specs"]
+	path = specs
+	url = ../ai-lubricant-spec.git

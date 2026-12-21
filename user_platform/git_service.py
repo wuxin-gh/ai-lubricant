@@ -154,6 +154,73 @@ class GitService:
         rows = await query.order_by("-created_at")
         return [_identity_dict(r) for r in rows]
 
+    async def list_all_repositories(
+        self, user_id: str, *, role: str | None = None, keyword: str = "", flush: bool = False
+    ) -> dict:
+        """聚合用户名下所有 Git 身份能访问的仓库（「直接选仓库」场景）。
+
+        用户口径：使用面选的是**仓库**，身份只是它背后的凭据——创建智能体绑仓库
+        时不该让人先挑身份再翻仓库，这里一次把所有身份的仓库合起来给出去，每项
+        带上所属身份（选中仓库即同时选中凭据）。
+
+        **并发**逐身份拉取（各自吃 7 天缓存；page=0 走全量分支），整体超时
+        30s——一个慢平台不能把整页拖死；超时的身份按空仓库处理（不连累其余）。
+        同 URL 去重——多个身份都能访问同一仓库时取最近添加的身份（clone 效果
+        等价，凭据选谁都行）。keyword 在这里过滤（page=0 的上游分支不看 keyword）。
+        """
+        query = (
+            GitIdentity.all()
+            if self._is_privileged(role)
+            else GitIdentity.filter(user_id=uuid.UUID(user_id))
+        )
+        rows = await query.order_by("-created_at")
+        if not rows:
+            return {"repos": [], "identities": 0}
+
+        async def _one(row: GitIdentity) -> list[dict]:
+            label = row.remark or row.username or row.platform or "未命名身份"
+            try:
+                repo_page = await self._fetch_repositories(
+                    row, flush=flush, page=0, size=0, keyword=""
+                )
+            except Exception:  # noqa: BLE001 — 单身份炸了不连累聚合（内部已吞，这里防意外）
+                return []
+            return [
+                {
+                    "identity_id": str(row.id),
+                    "identity_label": label,
+                    "platform": row.platform,
+                    "full_name": r.full_name,
+                    "url": r.url,
+                    "description": r.description,
+                }
+                for r in repo_page.repositories
+            ]
+
+        try:
+            results = await asyncio.wait_for(
+                asyncio.gather(*(_one(row) for row in rows)), timeout=30
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "[user-platform] aggregate repos timed out (user_id={} identities={})",
+                user_id, len(rows),
+            )
+            results = []
+        kw = (keyword or "").strip().lower()
+        items: list[dict] = []
+        seen: set[str] = set()
+        for per_identity in results:
+            for item in per_identity:
+                dedupe_key = item["url"] or item["full_name"]
+                if dedupe_key in seen:
+                    continue
+                if kw and kw not in (item["full_name"] or "").lower():
+                    continue
+                seen.add(dedupe_key)
+                items.append(item)
+        return {"repos": items, "identities": len(rows)}
+
     async def _owned_identity(
         self, user_id: str, identity_id: str, role: str | None
     ) -> GitIdentity | None:
@@ -392,6 +459,84 @@ class GitService:
         await self._fill_identity_username(identity)
         self._prefetch_repositories(identity)
         return _identity_dict(identity)
+
+    async def verify_identity(
+        self, user_id: str, identity_id: str, *, role: str | None = None
+    ) -> dict:
+        """验证一份 Git 身份的凭据还能不能用：拿 token 向平台要一次账号信息。
+
+        平台不管 git 权限（能不能拉推送由远端仓库 ACL 决定），这里只回答一个
+        问题——**token 本身是否仍然有效**：过期/吊销/打错字都表现为拉不到账号。
+        结果不落库、不改任何状态；`username` 只在身份还没标账号时顺手回填
+        （与 add/update 的 `_fill_identity_username` 同口径）。
+
+        返回 ``{"ok": bool, "username": str, "platform": str, "message": str}``；
+        message 面向人（中文），失败时给出下一步提示。
+        """
+        identity = await self._owned_identity(user_id, identity_id, role)
+        if identity is None:
+            raise ValueError("identity_not_found")
+        platform = (identity.platform or "").lower()
+        if not git_clients.supports_platform(platform):
+            return {
+                "ok": False,
+                "username": "",
+                "platform": identity.platform,
+                "message": f"暂不支持的平台：{identity.platform}",
+            }
+        if not (identity.access_token or "").strip():
+            return {
+                "ok": False,
+                "username": "",
+                "platform": identity.platform,
+                "message": "该身份没有 Access Token，先编辑补上",
+            }
+        opts = git_clients.RepositoryOptions(
+            token=identity.access_token or "",
+            base_url=identity.base_url or "",
+            is_oauth=bool(identity.oauth_refresh_token),
+        )
+        try:
+            profile = await asyncio.wait_for(
+                git_clients.fetch_profile(platform, opts), timeout=_PROFILE_TIMEOUT * 2
+            )
+        except asyncio.TimeoutError:
+            return {
+                "ok": False,
+                "username": "",
+                "platform": identity.platform,
+                "message": "Git 平台响应超时，稍后重试",
+            }
+        except git_clients.GitClientError as exc:
+            # GitClientError 文本不含 token；原样透出状态码方便判断（401/403）。
+            text = str(exc) or "凭据无效"
+            return {
+                "ok": False,
+                "username": "",
+                "platform": identity.platform,
+                "message": f"验证失败：{text[:200]}",
+            }
+        if profile.is_empty:
+            # 平台通了但没吐账号：token 缺读权限（scope 不足）是典型原因。
+            return {
+                "ok": False,
+                "username": "",
+                "platform": identity.platform,
+                "message": "Token 能连上平台但拿不到账号信息，通常是 Token 的权限范围（scope）不够",
+            }
+        # 顺手回填缺失的账号名（display 用），失败不影响验证结论。
+        if not (identity.username or "").strip():
+            try:
+                identity.username = profile.username
+                await identity.save(update_fields=["username", "updated_at"])
+            except Exception:  # noqa: BLE001 — 回填是附带的，别盖掉验证结果
+                pass
+        return {
+            "ok": True,
+            "username": profile.username,
+            "platform": identity.platform,
+            "message": "凭据有效",
+        }
 
     async def _fill_identity_username(self, identity: GitIdentity) -> None:
         """Resolve the account name from the host and store it as ``username``.

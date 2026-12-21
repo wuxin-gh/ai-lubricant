@@ -1,0 +1,31 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8010,
+    "require_api_key": true,
+    "request_timeout": 120
+  },
+  "channels": {
+    "openai-compatible": {
+      "base_url": "https://api.example.com",
+      "protocol": "openai",
+      "models": [
+        "model-name"
+      ],
+      "accounts": [
+        {
+          "name": "primary",
+          "api_key": "env:UPSTREAM_API_KEY"
+        }
+      ]
+    }
+  },
+  "api_keys": [
+    {
+      "key": "env:GATEWAY_CLIENT_KEY",
+      "name": "default-client",
+      "allow_models": [],
+      "allow_channels": []
+    }
+  ]
+}

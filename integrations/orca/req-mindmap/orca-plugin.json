@@ -1,0 +1,81 @@
+{
+  "manifestVersion": 2,
+  "id": "req-mindmap",
+  "name": "需求用例导图",
+  "version": "0.1.0",
+  "description": "以 React Flow 思维导图查看 workbench.db 里的需求页（SPEC）、FR、AC、REQ 与测试用例：懒加载、搜索定位、详情抽屉，只读打开 SQLite。",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "req-mindmap",
+        "title": "需求用例导图",
+        "icon": "branch",
+        "entry": "src/web/panel.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "settings": [
+      {
+        "key": "dbPath",
+        "title": "工作台数据库路径（workbench.db）",
+        "description": "只读打开；支持 WAL 模式并始终读取最新已提交数据，不会写入或迁移数据库。",
+        "type": "string",
+        "default": "/Users/wuxin/Desktop/work/repos/dsh-qa/data/workbench.db",
+        "placeholder": "/path/to/workbench.db"
+      },
+      {
+        "key": "taxonomyPath",
+        "title": "taxonomy.json 路径",
+        "description": "用于把需求页挂到模块/子模块（domains → groups → match/matchFr）。留空或文件缺失时退回按需求页的 requirementIds 归组，仍未映射的放入「未映射」。",
+        "type": "string",
+        "default": "/Users/wuxin/Desktop/work/docs/requirements/taxonomy.json",
+        "placeholder": "/path/to/taxonomy.json"
+      }
+    ],
+    "commands": [
+      {
+        "id": "req-mindmap.openInEditor",
+        "title": "需求用例导图：在编辑区打开（全宽）"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "req-mindmap-editor",
+        "title": "需求用例导图",
+        "extensions": [
+          ".reqmap"
+        ],
+        "entry": "src/web/panel.html",
+        "frame": "any",
+        "priority": "default"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "req-mindmap-new",
+        "title": "需求用例导图（全宽）",
+        "extension": ".reqmap",
+        "template": "templates/new-file.reqmap"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    }
+  ]
+}

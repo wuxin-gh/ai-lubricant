@@ -426,3 +426,159 @@ def test_prompt_forbids_stating_intent_without_calling():
     assert "立刻发出调用" in prompt or "没有中间状态" in prompt
     # 禁止把调用推迟到下一轮
     assert "下一轮" in prompt
+
+
+# ---- GLM-4 chat-template 形态：训练惯性协议词，实测弱模型会吐 ----
+
+_GLM_BLOCK_OPEN = "<" + "tool_calls>"
+_GLM_BLOCK_CLOSE = "</" + "tool_calls>"
+_GLM_INVOKE_OPEN = "<" + "invoke name="
+
+
+def _glm(payload: str) -> str:
+    """包一个 GLM-4 ``<tool_calls><invoke>`` 块（payload 为 invoke 内容）。"""
+    return _GLM_BLOCK_OPEN + payload + _GLM_BLOCK_CLOSE
+
+
+def _glm_param(name: str, value: str) -> str:
+    return f'<parameter name="{name}">{value}</parameter>'
+
+
+def test_glm_tool_calls_parsed():
+    """GLM-4 形态被正确解析为 tool_call，XML 块从正文剥除。"""
+    inner = '<invoke name="Grep">' + _glm_param("path", "main.py") + _glm_param("-n", "true") + '</invoke>'
+    content = "好的，我来查。\n" + _glm(inner)
+    cleaned, tcs = parse_tool_calls_from_content(content)
+    assert _names(tcs) == ["Grep"]
+    args = json.loads(tcs[0]["function"]["arguments"])
+    assert args["path"] == "main.py"
+    assert args["-n"] is True
+    assert "tool_calls" not in cleaned
+    assert "invoke" not in cleaned
+    assert "好的，我来查" in cleaned
+
+
+def test_glm_multiple_invokes_in_one_block():
+    """单个 <tool_calls> 块内的多个 invoke 都被解析。"""
+    inv1 = '<invoke name="Glob">' + _glm_param("pattern", "**/*.py") + '</invoke>'
+    inv2 = '<invoke name="Read">' + _glm_param("path", "a.py") + '</invoke>'
+    content = _glm(inv1 + "\n" + inv2)
+    _, tcs = parse_tool_calls_from_content(content)
+    assert _names(tcs) == ["Glob", "Read"]
+
+
+def test_glm_streaming_extract():
+    """流式路径下，find_tool_call_start 和 extract_complete_tool_calls 正确切出 GLM 块。"""
+    inner = '<invoke name="Read">' + _glm_param("path", "main.py") + '</invoke>'
+    content = "前置文本。" + _glm(inner) + "尾部。"
+    assert find_tool_call_start(content) == len("前置文本。")
+    prefix, blocks, rest = extract_complete_tool_calls(content)
+    assert prefix == "前置文本。"
+    assert len(blocks) == 1
+    assert rest == "尾部。"
+    _, tcs = parse_tool_calls_from_content(blocks[0])
+    assert _names(tcs) == ["Read"]
+
+
+def test_glm_incomplete_block_held_in_buffer():
+    """未闭合的 GLM 块留在 buffer 中，不提前下发。"""
+    content = "前置。" + _GLM_BLOCK_OPEN + '<invoke name="Read">'
+    prefix, blocks, rest = extract_complete_tool_calls(content)
+    assert prefix == "前置。"
+    assert blocks == []
+    assert rest.startswith("<tool_calls")
+
+
+# ---- Claude / DeepSeek 形态：<function_calls><invoke ...> ----
+# 同一上游模型的统一行为：DeepSeek 网页网关没有原生 function calling，工具定义进
+# 提示词后模型按训练模板把调用写进正文（magpie orcaterm 2026-11-11、本平台 ch-48
+# 2026-11-18 实测，同为 deepseek-v4.1-flash）。开标签还带 DSML 特殊 token 前缀，
+# 外层收尾写成 <｜DSML｜ calls>（function_ 被吃掉）——先归一成普通标签再解析。
+
+_BAR = "\uff5c"
+_TOK = "<" + _BAR + _BAR + "DSML" + _BAR + _BAR        # magpie 实测的双全角竖线
+_TOK1 = "<" + _BAR + "DSML" + _BAR                     # 本平台实测的单全角竖线
+_FC_OPEN_TAG = "<" + "function_calls>"
+_FC_CLOSE_TAG = "</" + "function_calls>"
+_TOOL_PWSH = [{"type": "function", "function": {"name": "pwsh", "parameters": {"type": "object"}}}]
+
+
+def _fc_param(name: str, value: str, raw_type: str | None = None) -> str:
+    attr = f' string="{raw_type}"' if raw_type else ""
+    return f'<parameter name="{name}"{attr}>{value}</parameter>'
+
+
+def test_function_calls_parsed():
+    """纯 <function_calls> 外壳被解析成 tool_call，块从正文剥干净。"""
+    content = ("我来读。\n" + _FC_OPEN_TAG
+               + '<invoke name="Read">' + _fc_param("file_path", "a.py")
+               + _fc_param("offset", "1490", raw_type="false") + "</invoke>"
+               + _FC_CLOSE_TAG)
+    cleaned, tcs = parse_tool_calls_from_content(content)
+    assert _names(tcs) == ["Read"]
+    args = json.loads(tcs[0]["function"]["arguments"])
+    assert args == {"file_path": "a.py", "offset": 1490}  # string="false" 的数字推断成 int
+    assert "function_calls" not in cleaned and "invoke" not in cleaned
+
+
+def test_dsml_prefixed_function_calls_parsed():
+    """DSML 前缀（单竖线 + function_calls）归一后解析，整块不残留。"""
+    content = (_TOK1 + "function_calls>\n"
+               + _TOK1 + 'invoke name="Read">\n'
+               + _TOK1 + 'parameter name="file_path" string="true">a.py</parameter>\n'
+               + "</invoke>\n</function_calls>")
+    cleaned, tcs = parse_tool_calls_from_content(content)
+    assert _names(tcs) == ["Read"]
+    assert json.loads(tcs[0]["function"]["arguments"]) == {"file_path": "a.py"}
+    assert "DSML" not in cleaned and "invoke" not in cleaned
+
+
+def test_dsml_eaten_function_prefix_parsed():
+    """外层写成 <｜DSML｜ calls>（function_ 被吃掉，magpie 抓包原样）也要归一成 function_calls。"""
+    content = (_TOK + " calls>\n"
+               + _TOK + ' invoke name="pwsh">\n'
+               + _TOK + ' parameter name="command" string="true">Get-ChildItem</parameter>\n'
+               + _TOK + ' parameter name="description" string="true">List files</parameter>\n'
+               + "</" + _BAR + _BAR + "DSML" + _BAR + _BAR + " invoke>\n"
+               + "</" + _BAR + _BAR + "DSML" + _BAR + _BAR + " calls>")
+    cleaned, tcs = parse_tool_calls_from_content(content, _TOOL_PWSH)
+    assert _names(tcs) == ["pwsh"]
+    assert json.loads(tcs[0]["function"]["arguments"]) == {"command": "Get-ChildItem", "description": "List files"}
+    assert cleaned == ""
+
+
+def test_function_calls_undeclared_tool_not_a_call():
+    """给了 tools 时只认已声明的工具名（magpie 口径：这类标签在散文里也常见）。"""
+    content = _TOK1 + "function_calls>" + '<invoke name="ghost"><parameter name="x">1</parameter></invoke>' + "</function_calls>"
+    _, tcs = parse_tool_calls_from_content(content, _TOOL_PWSH)
+    assert tcs == []
+
+
+def test_function_calls_mention_without_block_untouched():
+    """正文只是「提到」function_calls 字样、没有闭合块时不当调用、不改写正文。"""
+    content = "模型有时会写 <function_calls> 这样的标签，但这里只是说明。"
+    cleaned, tcs = parse_tool_calls_from_content(content)
+    assert tcs == []
+    assert cleaned == content.strip()
+
+
+def test_dsml_partial_opener_held_back():
+    """半截 DSML opener（< / <｜ / <｜D / <｜DSML｜ / <｜DSML｜ calls）必须 hold，不漏成正文。"""
+    for tail in ("<", "<" + _BAR, "<" + _BAR + "D", _TOK1, _TOK1 + " calls", _TOK + " inv"):
+        prefix, blocks, rest = extract_complete_tool_calls("正文" + tail)
+        assert prefix == "正文", f"半截 opener 泄漏: {tail!r}"
+        assert blocks == []
+        assert rest
+
+
+def test_dsml_streaming_extract():
+    """流式：DSML 形态切块并解析，trace 与正文分离。"""
+    content = ("前置文本。" + _TOK1 + "function_calls>"
+               + _TOK1 + 'invoke name="Read">' + _fc_param("file_path", "a.py")
+               + "</invoke></function_calls>" + "尾部。")
+    prefix, blocks, rest = extract_complete_tool_calls(content)
+    assert prefix == "前置文本。"
+    assert len(blocks) == 1
+    assert rest == "尾部。"
+    _, tcs = parse_tool_calls_from_content(blocks[0])
+    assert _names(tcs) == ["Read"]

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
+from loguru import logger
+
 # 代理模式：network=传统 CONNECT/forward 网络代理（aiohttp proxy=）；
 # url_prefix=URL 前缀转发，把上游完整绝对 URL 拼到前缀后面（如 CF Workers 反代）；
 # direct=强制直连，显式表示“此绑定不走任何代理”（运行时 proxy 与 url_prefix 均为 None）。
@@ -178,6 +180,8 @@ def to_manager_config(proxy: dict) -> dict:
     raw_mode = str(proxy.get("mode") or "").strip().lower()
     if raw_mode == "node":
         mode = "node"
+    elif raw_mode == "browser":
+        mode = "browser"
     cfg: dict = {
         "id": str(proxy.get("id") or ""),
         "mode": mode,
@@ -188,6 +192,8 @@ def to_manager_config(proxy: dict) -> dict:
         cfg["url_prefix"] = canonical_url_prefix(proxy.get("url"))
     elif mode == "node":
         cfg["node_id"] = str(proxy.get("node_id") or "")
+    elif mode == "browser":
+        cfg["client_id"] = str(proxy.get("client_id") or "")
     return cfg
 
 
@@ -200,6 +206,60 @@ def runtime_accounts(accounts: list[dict], proxies: list[dict]) -> list[dict]:
         item["proxy_config_id"] = resolve_account_proxy_config_id(item, proxies)
         result.append(item)
     return result
+
+
+async def sync_proxy_manager_from_main_config() -> None:
+    """读取权威主配置的代理池并全量灌给共享 ProxyManager。
+
+    与 :func:`sync_proxy_manager_configs` 的差别只在数据来源：本函数自己去读
+    CONFIG_STORE（Redis 缓存优先、缺失回落 PG），供网关/main 之外的进程——典型是
+    独立 MCP runtime（``python -m mcp_runtime``）——在启动与 EVENT_PROXY 时收敛
+    ProxyManager。这些进程没有 admin._hot_update_proxy_pool 那套接线，不主动灌就
+    会让所有 proxy_id 绑定被 ``_current_config`` 静默降级直连（表现为「代理设置不
+    生效」）。
+    """
+    import config  # 局部导入避开循环依赖（config 是重模块）
+
+    main_cfg = await config.CONFIG_STORE.read_main_async()
+    await sync_proxy_manager_configs((main_cfg or {}).get("proxies", []) or [])
+
+
+async def ensure_proxy_pool_fresh() -> None:
+    """出站前主动回源刷新代理池：把「内存缓存」改回「按需查询」。
+
+    ProxyManager 的 ``_proxy_configs`` 是进程内内存副本，只在启动 / EVENT_PROXY /
+    60s 对账时被灌入。改了代理地址后，若本进程还没收到事件、也没到对账周期，出站
+    就会继续用旧副本——这正是「邮箱服务改了代理地址仍走旧代理」的成因。
+
+    mail 等内置工具在每次出站前调本函数，从权威主配置（CONFIG_STORE：Redis 缓存
+    优先、缺失回落 PG）重读代理池并灌给共享 ProxyManager，保证刚改的地址即时生效，
+    不再依赖内存里的旧副本。失败只告警、沿用现有副本，绝不阻断出站。
+    """
+    try:
+        await sync_proxy_manager_from_main_config()
+    except Exception as exc:  # noqa: BLE001 — 刷新失败不该让邮件查询整体失败
+        logger.warning(f"[proxy] 出站前回源刷新代理池失败（沿用内存副本）: {exc}")
+
+
+def marketplace_env_proxy_config() -> dict | None:
+    """MARKETPLACE_PROXY_URL 的合成 network 配置；未配置或市场模块不可用时返回 None。
+
+    该条目不属于数据库代理池，但同样要进 ProxyManager 才能让发行包下载走代理。
+    """
+    try:
+        from user_platform.marketplace.config import (
+            MARKETPLACE_ENV_PROXY_ID,
+            MARKETPLACE_ENV_PROXY_URL,
+        )
+    except Exception:  # noqa: BLE001 — 市场模块不可用不影响代理池收敛
+        return None
+    if not MARKETPLACE_ENV_PROXY_URL:
+        return None
+    return {
+        "id": MARKETPLACE_ENV_PROXY_ID,
+        "mode": "network",
+        "proxy_url": MARKETPLACE_ENV_PROXY_URL,
+    }
 
 
 async def sync_proxy_manager_configs(proxies: list[dict]) -> None:
@@ -224,6 +284,12 @@ async def sync_proxy_manager_configs(proxies: list[dict]) -> None:
         if cfg.get("id"):
             keep_ids.add(cfg["id"])
             manager.update_proxy_config(cfg)
+    # 环境变量合成代理不属于数据库代理池，但同样要收敛进 ProxyManager；计入 keep_ids
+    # 才不会在下一行被当成「已删除条目」剪掉。
+    env_proxy = marketplace_env_proxy_config()
+    if env_proxy:
+        keep_ids.add(env_proxy["id"])
+        manager.update_proxy_config(env_proxy)
     # 剪掉已被删除的代理条目：否则账号解绑后其旧 id 仍留在 _proxy_configs 里，
     # _current_config 会命中旧配置而非降级直连，导致「删了代理但出站仍走旧代理」。
     stale_ids = [pid for pid in list(manager._proxy_configs.keys()) if pid not in keep_ids]

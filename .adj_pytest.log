@@ -1,0 +1,47 @@
+D:\code\ai-lubricant\.venv\Lib\site-packages\requests\__init__.py:113: RequestsDependencyWarning: urllib3 (2.7.0) or chardet (7.6.0)/charset_normalizer (3.5.1) doesn't match a supported version!
+  warnings.warn(
+D:\code\ai-lubricant\.venv\Lib\site-packages\pytest_asyncio\plugin.py:299: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the "fixture" caching scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session"
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+F....................................................................... [ 50%]
+..............F.....................................................FFF  [100%]
+============================== warnings summary ===============================
+.venv\Lib\site-packages\tortoise\fields\data.py:831: 80 warnings
+tests/test_surface_writes.py: 7 warnings
+tests/test_system_work_task_flow.py: 23 warnings
+  D:\code\ai-lubricant\.venv\Lib\site-packages\tortoise\fields\data.py:831: DeprecationWarning: `pk` is deprecated, please use `primary_key` instead
+    super().__init__(**kwargs)
+
+.venv\Lib\site-packages\starlette\formparsers.py:12
+  D:\code\ai-lubricant\.venv\Lib\site-packages\starlette\formparsers.py:12: PendingDeprecationWarning: Please use `import python_multipart` instead.
+    import multipart
+
+tests/test_system_work_task_flow.py::test_writeback_issue_dispatch_error
+  D:\code\ai-lubricant\.venv\Lib\site-packages\tortoise\fields\data.py:237: DeprecationWarning: `pk` is deprecated, please use `primary_key` instead
+    super().__init__(**kwargs)
+
+tests/test_zcode_spec.py::test_stream_chat_end_to_end_api_key_mode
+tests/test_zcode_spec.py::test_non_stream_chat_end_to_end_api_key_mode
+tests/test_zcode_spec.py::test_stream_chat_jwt_mode_requires_captcha_solver
+  D:\code\ai-lubricant\.venv\Lib\site-packages\curl_cffi\aio.py:186: CurlCffiWarning: 
+      Proactor event loop does not implement add_reader family of methods required.
+      Registering an additional selector thread for add_reader support.
+      To avoid this warning use:
+          asyncio.set_event_loop_policy(WindowsSelectorEventLoopPolicy())
+      
+    self.loop = get_selector(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_agent_sop_sync.py::test_builtin_sop_synced_only_when_bound
+FAILED tests/test_zcode_spec.py::test_identity_headers_full_shape - Assertion...
+FAILED tests/test_zcode_spec.py::test_stream_chat_end_to_end_api_key_mode - f...
+FAILED tests/test_zcode_spec.py::test_non_stream_chat_end_to_end_api_key_mode
+FAILED tests/test_zcode_spec.py::test_stream_chat_jwt_mode_requires_captcha_solver
+5 failed, 138 passed, 115 warnings in 4.24s
+Unclosed client session
+client_session: <aiohttp.client.ClientSession object at 0x000001900AE99130>
+Unclosed connector
+connections: ['deque([(<aiohttp.client_proto.ResponseHandler object at 0x000001900C08A090>, 297490.984)])']
+connector: <aiohttp.connector.TCPConnector object at 0x000001900ADF5700>

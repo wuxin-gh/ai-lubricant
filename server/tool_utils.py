@@ -78,19 +78,115 @@ _XML_PARAM_RE = re.compile(
     r"<parameter=\s*([\w.\-]+)\s*>\s*([\s\S]*?)\s*</parameter\s*>", re.IGNORECASE
 )
 
+# GLM-4 chat-template 形态：``<tool_calls><invoke name="X"><parameter name="k">v</parameter></invoke></tool_calls>``。
+# 同为训练惯性协议词形态（mimo 等经 OpenCode Zen 的免费模型实测吐这种，opencode 现网 2026-09-28）：
+# ``tool_calls>`` / ``<invoke`` 在正常正文里几乎不出现，模型写出即明确表达调用意图。
+# 判据仍是协议词而非结构：``<assistant_tool_calls>`` 历史回填文本虽含 "tool_calls>" 子串，
+# 但块正则要求 ``<`` 紧贴 ``tool_calls``，不会误抓。
+_GLM_TC_OPEN = "<" + "tool_calls"
+_GLM_TC_CLOSE = "</" + "tool_calls>"
+_GLM_TC_BLOCK_RE = re.compile(
+    r"<tool_calls\s*>[\s\S]*?</tool_calls\s*>", re.IGNORECASE
+)
+_GLM_INVOKE_RE = re.compile(
+    r"<invoke\s+name\s*=\s*[\"']?([\w.\-]+)[\"']?\s*>([\s\S]*?)</invoke\s*>", re.IGNORECASE
+)
+_GLM_PARAM_RE = re.compile(
+    r"<parameter\s+name\s*=\s*[\"']?([\w.\-]+)[\"']?\s*>([\s\S]*?)</parameter\s*>", re.IGNORECASE
+)
+
+# Claude Code 训练模板形态：``<function_calls><invoke name="X">
+# <parameter name="k" string="true">v</parameter></invoke></function_calls>``。
+# DeepSeek 网页网关没有原生 function calling，工具定义进提示词后模型按训练模板把
+# 调用写进正文（magpie orcaterm 2026-11-11、本平台 ch-48 2026-11-18 实测，同为
+# deepseek-v4.1-flash）——**同一上游模型的统一行为**，故认在框架层，透传渠道共享。
+# 与 GLM 形态只差两处：外层壳是 function_calls；参数可带 string="true|false" 属性。
+_FC_OPEN = "<" + "function_calls"
+_FC_CLOSE = "</" + "function_calls>"
+_FC_BLOCK_RE = re.compile(r"<function_calls\s*>[\s\S]*?</function_calls\s*>", re.IGNORECASE)
+_FC_INVOKE_RE = _GLM_INVOKE_RE
+_FC_PARAM_RE = re.compile(
+    r"<parameter\s+name\s*=\s*[\"']?([\w.\-]+)[\"']?[^>]*>([\s\S]*?)</parameter\s*>", re.IGNORECASE
+)
+# DSML 特殊 token 前缀：DeepSeek 给每个开标签加 ``<｜DSML｜``（单/双、半角/全角竖线
+# 混用），外层收尾写成 ``<｜DSML｜ calls>``（function_ 被吃掉，magpie 原样抓包确认）。
+# 归一：剥 ``<（可选 /）＋竖线＋DSML＋竖线``，后面是 calls 时补回 function_ 前缀，
+# invoke/parameter 及其属性原样保留——归一后即上面的标准 <function_calls> 块。
+_DSML_TAG_RE = re.compile(
+    r"<(/?)\s*[|｜]{1,2}\s*DSML\s*[|｜]{1,2}\s*(function_)?(?=(calls|invoke|parameter)\b)",
+    re.IGNORECASE,
+)
+# 流式 holdback 用的 DSML opener 全集（单双/半角全角竖线、开闭两种形态）。
+_DSML_OPEN_MARKS = (
+    "<|DSML|", "<｜DSML｜", "<||DSML||", "<｜｜DSML｜｜",
+    "</|DSML|", "</｜DSML｜", "</||DSML||", "</｜｜DSML｜｜",
+)
+# opener 后面还在长出来的 tag 词（可带前导空格、function_ 可能被吃掉）。
+_DSML_TAG_WORDS = (
+    "function_calls>", "calls>", "invoke", "parameter",
+    "/function_calls>", "/calls>", "/invoke", "/parameter",
+)
+
+
+def _strip_dsml_tokens(text: str) -> str:
+    """把 ``<｜DSML｜invoke …>`` / ``<｜DSML｜ calls>`` 归一成 ``<invoke …>`` / ``<function_calls>``。
+
+    只改 tag 前缀与补 function_，其余字符（属性、正文）不动。
+    """
+    def _sub(m):
+        head = "<" + (m.group(1) or "") + (m.group(2) or "")
+        # 外层的 calls 丢了 function_ 前缀（DeepSeek 实际写 `` calls``），补回来；
+        # invoke / parameter 只剥前缀，属性原样留在后面。
+        if m.group(3).lower() == "calls" and not m.group(2):
+            head += "function_"
+        return head
+    return _DSML_TAG_RE.sub(_sub, text)
+
+
+def _maybe_normalized(content: str) -> str:
+    """条件归一：正文里有 DSML 特殊 token 才重写，普通对话零成本直通。"""
+    if "DSML" not in content.upper():
+        return content
+    return _strip_dsml_tokens(content)
+
+
+def _dsml_partial_hold(text: str) -> int:
+    """text 尾部若是「DSML opener 半截」或「opener 后 tag 词半截」，返回前缀起点；否则 -1。
+
+    opener 可能被流切成半截 delta（``<`` → ``<｜`` → ``<｜D`` …、``<｜DSML｜ calls`` …），
+    半截不暂扣就先漏成正文，补全后的块再也切不出来。完整 opener + 完整词的场合交
+    find_tool_call_start 走正常切块。opener 后面长出来的不是已知 tag 词 = 正文，放行。
+    """
+    at = text.rfind("<")
+    if at < 0:
+        return -1
+    tail = text[at:].lower()
+    for mark in _DSML_OPEN_MARKS:
+        mk = mark.lower()
+        if tail.startswith(mk):
+            rest = tail[len(mk):].lstrip()
+            return at if any(w.startswith(rest) for w in _DSML_TAG_WORDS) else -1
+        for size in range(1, len(mk)):
+            if tail == mk[:size]:
+                return at
+    return -1
+
 # 所有边界的开标记全集：流式切块 / 短路判定 / holdback 都按这个集合走，
 # 加新形态只改这里 + 对应的 close 映射。
 _TOOL_OPEN_MARKERS = (
-    _TOOL_FENCE_OPEN, _TOOL_XML_OPEN, _HERMES_OPEN, _XML_FUNC_OPEN,
+    _TOOL_FENCE_OPEN, _TOOL_XML_OPEN, _HERMES_OPEN, _XML_FUNC_OPEN, _GLM_TC_OPEN, _FC_OPEN,
 )
 _TOOL_CLOSE_BY_OPEN = {
     _TOOL_FENCE_OPEN: _TOOL_FENCE_CLOSE,
     _TOOL_XML_OPEN: _TOOL_XML_CLOSE,
     _HERMES_OPEN: _HERMES_CLOSE,
     _XML_FUNC_OPEN: _XML_FUNC_CLOSE,
+    _GLM_TC_OPEN: _GLM_TC_CLOSE,
+    _FC_OPEN: _FC_CLOSE,
 }
 # 快速短路用的协议词全集：正文里一个都没有 -> 一定没有工具调用，整条解析跳过。
-_TOOL_PROTOCOL_WORDS = ("tool_function", "tool_call>", "arg_key>", "<function=")
+_TOOL_PROTOCOL_WORDS = ("tool_function", "tool_call>", "tool_calls>", "arg_key>", "<function=", "<invoke",
+                        "function_calls>")
 
 # 提示词里「反面教材」用的错误形态字面量。集中一处，日后加新反例只改这里。
 _HERMES_OPEN_LITERAL = _HERMES_OPEN
@@ -400,17 +496,53 @@ def _parse_xml_function_blocks(content: str, tool_calls: list, seen: set) -> Non
         _add_tool_call(tool_calls, seen, _tool_call_from_name_args(name, args))
 
 
-def _parse_json_tool_calls(content: str, tool_calls: list) -> None:
+def _parse_glm_toolcalls_blocks(content: str, tool_calls: list, seen: set) -> None:
+    """解析 GLM-4 chat-template 形态：``<tool_calls><invoke name="X">...`` 块。
+
+    一个 ``<tool_calls>`` 块内可含多个 ``<invoke>``（并行调用）；参数值走
+    ``_infer_param_value`` 推断类型，与 ``<function=>`` 形态同口径。
+    """
+    for m in _GLM_TC_BLOCK_RE.finditer(content):
+        for inv in _GLM_INVOKE_RE.finditer(m.group(0)):
+            name = (inv.group(1) or "").strip()
+            args = {k.strip(): _infer_param_value(v)
+                    for k, v in _GLM_PARAM_RE.findall(inv.group(2))}
+            _add_tool_call(tool_calls, seen, _tool_call_from_name_args(name, args))
+
+
+def _parse_function_calls_blocks(content: str, tool_calls: list, seen: set, tools=None) -> None:
+    """解析 Claude/DeepSeek 形态：``<function_calls><invoke name="X">...`` 块。
+
+    内层与 GLM 形态同语法，但参数可带 string="true|false" 等属性（_FC_PARAM_RE 吸收）。
+    给了 tools 时只认**已声明的工具名**（对齐 magpie：这类标签在散文里也常见，
+    未声明的名字不当调用）；未给 tools 时不做名字校验（与其它形态同口径）。
+    """
+    declared = None
+    if tools is not None:
+        declared = {(t.get("function") or t).get("name") for t in tools if isinstance(t, dict)}
+    for m in _FC_BLOCK_RE.finditer(content):
+        for inv in _FC_INVOKE_RE.finditer(m.group(0)):
+            name = (inv.group(1) or "").strip()
+            if declared is not None and name not in declared:
+                continue
+            args = {k.strip(): _infer_param_value(v)
+                    for k, v in _FC_PARAM_RE.findall(inv.group(2))}
+            _add_tool_call(tool_calls, seen, _tool_call_from_name_args(name, args))
+
+
+def _parse_json_tool_calls(content: str, tool_calls: list, tools=None) -> None:
     """从 content 里抽出所有协议词边界内的工具调用，追加进 tool_calls。
 
-    认四种边界（都以专属**协议词**为判据，不是"结构长得像"）：
+    认六种边界（都以专属**协议词**为判据，不是"结构长得像"）：
     1. ``  tool_function ... ``` `` 围栏（推荐形态，提示词只教这个）
     2. ``<tool_function>...</tool_function>`` 尖括号变体
     3. ``<tool_call>...</tool_call>`` Hermes 块（内含 JSON 或 arg_key 参数对）
     4. ``<function=名称><parameter=键>值</parameter></function>`` XML 形态
+    5. ``<tool_calls><invoke name="X"><parameter name="k">v</parameter></invoke></tool_calls>`` GLM-4 形态
+    6. ``<function_calls><invoke name="X">...`` Claude/DeepSeek 形态（DSML 前缀已先归一）
 
-    后三种是弱模型（glm5.2 等）的训练惯性形态，提示词压不住；不解析的代价是模型
-    明明在调工具却被当正文漏给客户端、工具不执行、任务卡死。
+    后几种是弱模型（glm5.2 / GLM-4 系 / DeepSeek 网页网关等）的训练惯性形态，提示词压不住；
+    不解析的代价是模型明明在调工具却被当正文漏给客户端、工具不执行、任务卡死。
 
     **裸 JSON 与泛 ```json 围栏仍然不解析**——正文里贴 JSON 配置/代码示例极常见，
     那才是真正的误抓来源。用集合去重 (name, arguments) 避免同一调用计两次。
@@ -422,23 +554,29 @@ def _parse_json_tool_calls(content: str, tool_calls: list) -> None:
                 _add_tool_call(tool_calls, seen, _try_json_tool_call(obj_text))
     _parse_hermes_blocks(content, tool_calls, seen)
     _parse_xml_function_blocks(content, tool_calls, seen)
+    _parse_glm_toolcalls_blocks(content, tool_calls, seen)
+    _parse_function_calls_blocks(content, tool_calls, seen, tools)
 
 
 def _content_can_contain_tool_calls(content: str) -> bool:
     """快速判定 content 是否可能含工具调用形态，不可能则整条解析直接短路。
 
-    判据是**协议词**：``tool_function`` / ``tool_call>`` / ``arg_key>`` / ``<function=``。
+    判据是**协议词**：``tool_function`` / ``tool_call>`` / ``tool_calls>`` /
+    ``arg_key>`` / ``<function=`` / ``<invoke``。
     正文里一个都没有就一定没有工具调用，整条解析短路、原文返回。普通对话正文在此
     几次子串扫描即可返回，不再跑 JSON 平衡抽取与多形态正则。
     """
     return any(word in content for word in _TOOL_PROTOCOL_WORDS)
 
 
-def parse_tool_calls_from_content(content: str) -> tuple[str, list[dict]]:
+def parse_tool_calls_from_content(content: str, tools=None) -> tuple[str, list[dict]]:
     """从模型输出中解析工具调用（意图驱动：认协议词边界，不认「长得像」）。
 
-    认四种协议词边界（见 _parse_json_tool_calls）：``  tool_function`` 围栏（推荐）、
-    ``<tool_function>`` 尖括号变体、``<tool_call>`` Hermes 块、``<function=>`` XML 形态。
+    认六种协议词边界（见 _parse_json_tool_calls）：``  tool_function`` 围栏（推荐）、
+    ``<tool_function>`` 尖括号变体、``<tool_call>`` Hermes 块、``<function=>`` XML 形态、
+    GLM ``<tool_calls><invoke>`` 形态、Claude/DeepSeek ``<function_calls><invoke>`` 形态。
+    DeepSeek 的 DSML 特殊 token 前缀先归一成普通标签再解析；``tools`` 给出时只认已
+    声明的工具名（未给不校验，与其它形态同口径）。
     裸 JSON / ```json 代码块**不当工具调用**——正文里贴这些就是正文，不执行。
 
     返回:
@@ -446,13 +584,16 @@ def parse_tool_calls_from_content(content: str) -> tuple[str, list[dict]]:
     """
     tool_calls: list[dict] = []
 
+    # DSML 前缀让 ``<function_calls`` 字样不连续，必须在短路判定之前归一。
+    content = _maybe_normalized(content)
+
     # 快速短路：没有任何协议词时，整条解析跳过全部正则/平衡抽取，原文返回。非流式
     # 路径对每个请求的 full_content 都调本函数，绝大多数请求是无工具的普通对话，
     # 这条短路省掉的是最常见路径上的全部解析成本。
     if not _content_can_contain_tool_calls(content):
         return content.strip(), tool_calls
 
-    _parse_json_tool_calls(content, tool_calls)
+    _parse_json_tool_calls(content, tool_calls, tools)
 
     if tool_calls:
         logger.debug(f"[parse_tool_calls] total={len(tool_calls)}, "
@@ -461,7 +602,7 @@ def parse_tool_calls_from_content(content: str) -> tuple[str, list[dict]]:
             logger.debug(f"[parse_tool_calls.detail] name={tc['function']['name']}, "
                          f"arguments={tc['function']['arguments'][:200]}")
 
-    # 清理：剥掉四种协议词边界段，边界外的正文（含裸 JSON / ```json 等）原样保留
+    # 清理：剥掉六种协议词边界段，边界外的正文（含裸 JSON / ```json 等）原样保留
     # ——那些是给用户看的正文，不是工具调用残留。这一步保证客户端拿不到任何
     # 工具调用形态的残留文本（用户报的「调用还是被发给客户端」就是漏了这步的清理）。
     cleaned = re.sub(
@@ -472,6 +613,8 @@ def parse_tool_calls_from_content(content: str) -> tuple[str, list[dict]]:
     cleaned = _TOOL_XML_RE.sub('', cleaned)
     cleaned = _HERMES_BLOCK_RE.sub('', cleaned)
     cleaned = _XML_FUNC_BLOCK_RE.sub('', cleaned)
+    cleaned = _GLM_TC_BLOCK_RE.sub('', cleaned)
+    cleaned = _FC_BLOCK_RE.sub('', cleaned)
     return cleaned.strip(), tool_calls
 
 
@@ -541,9 +684,16 @@ def extract_complete_tool_calls(content: str) -> tuple[str, list[str], str]:
     切到当前块时按其开标记对应的 close 找闭合；闭合了整块切出交 parse 判断是否工具调用；
     未闭合留 buffer 等后续 delta 补全。围栏外的裸 JSON / XML <function> / Hermes
     标签不是工具调用，不在这里切块，原样当下发文本。
+
+    DeepSeek 的 DSML 前缀先归一成普通标签再切块（流式与非流式同一段解析）；
+    尾部半截 opener（``<｜D`` / ``<｜DSML｜ calls`` 跨 delta）留 buffer。
     """
+    content = _maybe_normalized(content)
     start = find_tool_call_start(content)
     if start < 0:
+        hold = _dsml_partial_hold(content)
+        if hold >= 0:
+            return content[:hold], [], content[hold:]
         return content, [], ""
 
     prefix = content[:start]
@@ -592,7 +742,7 @@ def check_tool_call_start(content: str) -> bool:
 # 绝不能当正文下发，否则客户端会看到半截标记垃圾、且后续补全的边界再也切不出来。
 # 两种开标记的前缀链都要 hold。顺序无关，取最靠前的命中点。代价：正文末尾恰好是
 # `` ` `` 或 `` < `` 时会被多 hold 一两字符，等下个 delta 到就放出——只是延迟，不丢字符。
-_PARTIAL_TOOL_MARKERS = (_TOOL_FENCE_OPEN, _TOOL_XML_OPEN)
+_PARTIAL_TOOL_MARKERS = (_TOOL_FENCE_OPEN, _TOOL_XML_OPEN, _GLM_TC_OPEN, _FC_OPEN)
 
 
 def hold_partial_tool_marker_index(text: str) -> int:

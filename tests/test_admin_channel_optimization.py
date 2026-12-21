@@ -605,7 +605,7 @@ def test_reload_account_new_account_passes_metadata_to_client(monkeypatch):
         channel=SimpleNamespace(enabled=False),
         client_class=FakeProvider,
     )
-    monkeypatch.setattr(admin, "_refresh_models_after_account_init", lambda *a, **k: None)
+    monkeypatch.setattr(admin, "_recheck_auth_after_account_change", lambda *a, **k: None)
     monkeypatch.setattr(admin.ModelClientPool, "get_provider_pool", lambda name: pool)
     monkeypatch.setattr(admin, "AccountClient", FakeAccountClient)
 
@@ -1073,6 +1073,40 @@ def test_provider_summary_uses_scanned_cooldown_keys_not_runtime_until(monkeypat
     )
 
     assert summary["cooldown_account_count"] == 2
+
+
+def test_provider_summary_cooldown_count_excludes_disabled_accounts(monkeypatch):
+    # 停用账号（switch=False）规范状态是 disabled（优先级高于 frozen），
+    # 不应再以冻结身份重复计入 cooldown_account_count（与停用计数并列出现双算）。
+    def fake_pool(name):
+        if name == "p1":
+            provider = SimpleNamespace(SUPPORTS_TOKEN_AUTO_REFRESH=False)
+            return SimpleNamespace(channel=None, clients=[
+                SimpleNamespace(username="frozen_active", provider=provider, _in_flight=0,
+                                disabled=False, is_frozen=True, _freeze_state={
+                                    "account": {"until": None, "reason": "frozen"},
+                                    "models": {},
+                                }),
+                SimpleNamespace(username="frozen_disabled", provider=provider, _in_flight=0,
+                                disabled=True, is_frozen=True, _freeze_state={
+                                    "account": {"until": None, "reason": "frozen"},
+                                    "models": {},
+                                }),
+            ])
+        return None
+
+    monkeypatch.setattr(admin.ModelClientPool, "get_provider_pool", fake_pool)
+
+    summary = admin._provider_summary_response(
+        "p1",
+        {"enabled": True, "accounts": [
+            {"username": "frozen_active"},
+            {"username": "frozen_disabled", "switch": False},
+        ]},
+    )
+
+    assert summary["cooldown_account_count"] == 1
+    assert summary["disabled_account_count"] == 1
 
 
 def test_provider_summary_no_longer_depends_on_runtime_cooldown_until():

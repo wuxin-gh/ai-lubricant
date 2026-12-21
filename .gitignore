@@ -41,14 +41,17 @@ _real_shot.png
 /dist/AiLubricant/
 
 # 代码渠道 spec 源料：粘贴进管理端「源码」Tab 的 CLI 逆向渠道实现。
-# 刻意不进 git、不进镜像——产品只发框架能力，spec 由使用者自行持有与分发。
+# 已独立成仓并以子模块挂回（路径 specs/，远端 ../ai-lubricant-spec.git），
+# 故此处不再整目录忽略；spec 的提交与推送一律在 specs 子模块内进行。
 # specs/fixtures/eaichat/ 是渠道回归测试的实抓帧夹具（tests/test_eaichat_fence_json_aware.py
-# 逐条重放），与 spec 同生命周期：同目录、同不入 git。
-specs/
+# 逐条重放），与 spec 同生命周期，随 specs 子模块一同入库。
+# 注意：docs/superpowers/specs/ 是 AI 工具本地设计文档缓存（bd5734f2 已移出跟踪），
+# 与渠道 spec 无关，单独忽略避免被上面的规则放开后浮动为未跟踪文件。
+docs/superpowers/specs/
 .claude/
 node_modules/
 archive/
-plans/
+/plans/
 dist/
 
 # 本地 AI 工具 / IDE / 索引产物（可重建，不入库）
@@ -72,6 +75,9 @@ skills-lock.json
 # init_compose_env.py 在 docker compose 首次启动前生成跨容器共享密钥，例外入库
 # server_updater.sh / server_upgrade_bootstrap.sh 是一键升级链路的宿主侧执行器
 # 与部署机安装脚本（见 deploy/systemd/），例外入库
+# docker_updater.sh 是 docker compose 形态的升级执行器（生产用），例外入库
+# publish_server_bundle.py 打升级包并上传 Release，publish_github.sh 调用，例外入库
+# check_spec_links.py/.sh 是文档链接校验器（Tessl check-spec-links 思路，进 CI），例外入库
 script/*
 !script/publish_github.sh
 !script/probe_apple_gsa.sh
@@ -79,13 +85,124 @@ script/*
 !script/init_compose_env.py
 !script/server_updater.sh
 !script/server_upgrade_bootstrap.sh
+!script/docker_updater.sh
+!script/check_spec_links.py
+!script/check_spec_links.sh
+# deploy_spec.py 是把 spec 下发到生产渠道的工具（走 /platform/v1），要跟代码一起进版本
+!script/deploy_spec.py
+!script/sync_specs.py
+# magpie_upstream_watch.py / spec_capability_audit.py 是巡检与体检工具，同样入库
+!script/magpie_upstream_watch.py
+!script/spec_capability_audit.py
+# build_marvis_exec_bundle.py 把 marvis_exec/ 内联进 spec（生产镜像没有仓库源码，
+# 内联包是唯一分发载体），marvis_exec_smoke.py 是执行器联调脚本（文档与 README 都引用），
+# 两个都是随仓库走的工具，例外入库
+!script/build_marvis_exec_bundle.py
+!script/marvis_exec_smoke.py
+# build_marvis_exec_binaries.sh 编译 marvis-exec 各平台二进制（CI/发布用）
+!script/build_marvis_exec_binaries.sh
+# dev_stack.py 是本地拆分模式的一键编排（多进程拉起/停止），例外入库
+!script/dev_stack.py
+# start_services.py 是各服务独立启动器（不经 main，每个进程自己起），例外入库
+!script/start_services.py
+!script/publish_server_bundle.py
 scripts/
 # data/ 全部为本地使用的数据（运行时记忆/技能归档/内置 SOP/市场转换缓存），不入库不上传
 data/
 # 本地虚拟环境与 Cloudflare Pages 本地状态（可重建，不入库）
 .venv/
+.venv-graphify/
+graphify-out/
 .wrangler/
 .claude_ch9.md
 .claude_chapter4.md
 .claude_async_call_scan.py
 .vite/
+
+# ── 2026-10-27 清理：scratch / 探针 / 误产物（可重建，不入库不上传）──
+.tmp_*
+.probe_*
+probe_*.py
+_run_wf.py
+_verify_*.py
+_pg_code_backup.py
+_headpkg/
+# 根目录散落 scratch / 调试副本 / 敏感临时凭据（2026-11-24 清理）
+at_token.tmp
+ch46_live_dump.py
+tmp_swagger_scan.py
+_ani_up.py
+_gsa_up.py
+_check_env.py
+_chg.md
+dumate_diff.txt
+req_doc.md
+req_doc_raw.json
+# 根目录散落 scratch（逆向/签名/UI 探针残骸）
+*.rs
+!nodes/**/*.rs
+s.html
+s.txt
+shot-*.png
+*-docs-check.png
+kb_e2e_result.txt
+tmp_refresh_probe.txt
+portal_bundle.js
+spike-src*.tgz
+spike-work/
+unamesim/
+# 其他项目混入的档案（非本仓产物）
+.agent.md
+.traecli.md
+.todo-state-reconcile.md
+.tsc*.txt
+# 第三方/外部大目录（本地参考用，不入库）
+opik/
+grai/
+# 本地独立应用实验与手动构建产物（不入库）
+apps/
+dist-manual/
+poc-flow-editor/
+devimages/
+.venv-dsh/
+.venv-test/
+.dsh-home/
+.dsh-extract/
+.deveco_ref/
+workspace/
+# 含凭据/密钥，永不入库
+_creds.json
+backup/
+selfIdentity.plist
+# 根目录误跑的 npm 产物（前端在 user-frontend/ 子模块）
+/package.json
+/package-lock.json
+/node_modules/
+.run_wf.py
+_probe_result.json
+_repro.txt
+_tmp_find.py
+head_ns.py
+hns_tmp/
+rendered-install.sh
+docker-install.sh
+*.bak
+ios-device-proxy/harness/*.exe
+agent_service_v2/temp/
+agent_service_v2/attachments/
+agent_service_v2/data/
+# 本地临时产物：拆分调试期的手工脚本/备份/截图（不属源码）
+.env.bak.*
+_marvis_*.py
+m12.log
+marvis_login_qr.png
+
+# 本地临时探针脚本（下划线前缀，不入库）
+_probe_*.py
+.atomcode/
+
+# Magpie 上游巡检基线（script/magpie_upstream_watch.py 的本地状态，可重建不入库）
+.magpie-watch/
+
+# 本地临时工作目录（Go 工具链、venv、探针脚本、e2e 沙箱；可重建，1.5G+ 不入库）
+tmp/

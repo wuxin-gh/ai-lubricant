@@ -104,7 +104,7 @@
 <figure class="shot" data-shot="cap-llm-server/freeze.png"><div class="frame"><div class="chrome"><i></i><i></i><i></i><span class="addr">多种冻结 + 双层限流重试</span></div><button class="shot-open" type="button" aria-label="放大截图：多种冻结 + 双层限流重试"><img src="assets/screenshots/cap-llm-server/freeze.png" alt="多种冻结 + 双层限流重试" loading="lazy"></button><div class="pending"><span class="tag">截图待补</span><br>把截图放到该路径，或把 <code>src</code> 改成实际图片地址<br><code>assets/screenshots/cap-llm-server/freeze.png</code></div></div></figure>
 <ul>
 <li><strong>四种冻结对象 × 多种周期：</strong>账号 / 账号+模型 / 渠道 / 渠道+模型四个对象维度，固定时长（含秒级 TTL）/ 当天 / 按周 / 按月 / 永久多种周期组合，可由状态码、响应头、错误码或模型匹配触发。</li>
-<li><strong>可配冻结策略（freeze_policy）：</strong>渠道级规则表，按状态码/响应头/错误码/模型自由组合匹配，还支持「失败时刷新冻结窗口」等开关——冻结方式不止九种预设，规则可自由扩展。</li>
+<li><strong>可配冻结策略（freeze_policy）：</strong>渠道级规则表，按状态码/响应头/错误码/错误语义/响应体字段自由组合匹配，还支持「失败时刷新冻结窗口」等开关——冻结方式不止九种预设，规则可自由扩展。响应体字段按点分路径取上游原文（<code>code</code> / <code>msg</code> / <code>error.code</code>），流式 SSE 错误帧同样生效。</li>
 <li><strong>非重试 4xx 也走冻结：</strong>403 命中规则当天冻结该账号，而不是每次请求都撞一次。</li>
 <li><strong>双层限流 + 8 种速率限制：</strong>Key 级 RPM / 每 5 小时请求数 / RPD / TPM / 每日 Token / 每周请求 / 每周 Token / 并发请求，外加 IP 个数上限与刷新窗口——维度比常见 RPM/TPM 两项多得多，能贴合各家上游的真实配额形态。</li>
 <li><strong>失败分类而非一律重试：</strong>参数错误原样透传不浪费候选；限流与 5xx 才切账号；已输出内容的流式不重推；账号级重试 + 模型组回退管线（visited 防环）。</li>

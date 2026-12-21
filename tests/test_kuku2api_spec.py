@@ -25,7 +25,7 @@ import pytest
 
 from providers.code_loader import load_code_provider_class, invalidate_cache
 
-_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "kuku2api.py"
+_SPEC_PATH = Path(__file__).resolve().parent.parent / "specs" / "channels" / "kuku2api.py"
 
 if not _SPEC_PATH.exists():
     pytest.skip("specs/kuku2api.py 不存在（使用者自持）", allow_module_level=True)
@@ -479,3 +479,82 @@ def test_stream_chat_refreshes_when_token_missing(channel_cls, monkeypatch):
     assert frames[0] == {}
     assert p.bdstoken == "bt"  # 刷新后写入
     assert any(c[0] == "GET" for c in session.calls)  # userreport 走 GET
+
+
+# ==================== 单飞换票（run_singleflight，2026-11-02 定版）====================
+
+
+@pytest.fixture(autouse=True)
+def _isolate_singleflight():
+    """单飞在飞表按用例隔离（providers.singleflight 模块级存活，同账号用例会串）。"""
+    from providers import singleflight as _sf
+    _sf._INFLIGHT.clear()
+    yield
+    _sf._INFLIGHT.clear()
+
+
+def test_concurrent_refresh_tokens_hits_upstream_once(channel_cls, monkeypatch):
+    """同账号两实例并发换三件套 → userreport 只打一次，两边拿到同一份 bdstoken。"""
+    from providers import singleflight as _sf
+    _sf._INFLIGHT.clear()
+    mints = {"n": 0}
+
+    class _SlowSession(_FakeJsonSession):
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        def get(self, url, headers=None, proxy=None, timeout=None):
+            self.calls.append(("GET", url, None))
+            return _SlowCtx()
+
+    class _SlowResponse(_FakeResponse):
+        async def text(self):
+            mints["n"] += 1
+            n = mints["n"]
+            await asyncio.sleep(0)      # 真挂起点：不 sleep 两路协程不会交错
+            await asyncio.sleep(0)
+            return json.dumps({"errno": 0, "data": {
+                "bdstoken": f"bt-{n}", "uinfo": f"ui-{n}", "uk": n}})
+
+    class _SlowCtx:
+        async def __aenter__(self):
+            return _SlowResponse(200, "")
+
+        async def __aexit__(self, *a):
+            return False
+
+    p1 = _make_provider(channel_cls, base_url="https://kuku.baidu.com")
+    p2 = _make_provider(channel_cls, base_url="https://kuku.baidu.com")
+    session1 = _SlowSession()
+    session2 = _SlowSession()
+    monkeypatch.setattr(p1, "_make_session", lambda timeout=None: session1)
+    monkeypatch.setattr(p2, "_make_session", lambda timeout=None: session2)
+
+    async def fake_persist(fields):
+        return True
+
+    monkeypatch.setattr(p1, "persist_account_fields", fake_persist)
+    monkeypatch.setattr(p2, "persist_account_fields", fake_persist)
+
+    async def both():
+        return await asyncio.gather(
+            channel_cls.spec._refresh_tokens(p1, "BDUSS=abc"),
+            channel_cls.spec._refresh_tokens(p2, "BDUSS=abc"),
+        )
+
+    assert asyncio.run(both()) == [True, True]
+    assert mints["n"] == 1, f"并发换票打了 {mints['n']} 次上游（后回的会把先回的顶掉）"
+    assert p1.bdstoken == p2.bdstoken == "bt-1"
+    assert p1.uk == p2.uk == 1
+    _sf._INFLIGHT.clear()
+
+
+def test_refresh_auth_stays_token_only_and_has_no_refresh_token_hook(channel_cls):
+    """kuku2api 的三件套不是「单次有效轮换 refresh_token」——Cookie 才是长期凭据，
+    userreport 每次回的是会话级三件套；故**不声明** refresh_token 钩子，只把
+    refresh_auth（纯三件套）单飞化（审计口径）。"""
+    assert "refresh_token" not in channel_cls._spec_hooks
+    assert "refresh_auth" in channel_cls._spec_hooks

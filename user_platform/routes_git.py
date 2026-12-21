@@ -74,7 +74,25 @@ class UpdateBotReq(BaseModel):
 # ---- Git identities -------------------------------------------------------
 @identity_router.get("")
 async def list_identities(user: User = Depends(get_current_user)) -> list[dict]:
+    """获取当前用户的 Git 身份列表（令牌已脱敏）。"""
     return await git_service.list_identities(str(user.id), role=user.role)
+
+
+@identity_router.get("/repos")
+async def list_all_identity_repos(
+    user: User = Depends(get_current_user),
+    flush: bool = Query(False, description="强制刷新（绕过 7 天仓库缓存）"),
+    keyword: str = Query("", description="按仓库 full_name 过滤"),
+) -> dict:
+    """聚合当前用户所有 Git 身份名下的仓库（「直接选仓库」场景）。
+
+    使用面（创建智能体绑仓库等）选的是**仓库**，不先挑身份——每项带所属身份，
+    选中仓库即同时选中凭据。**必须注册在 ``/{identity_id}`` 之前**：同为 GET，
+    注册在后会把 "repos" 当成身份 id 吞掉。
+    """
+    return await git_service.list_all_repositories(
+        str(user.id), role=user.role, keyword=keyword, flush=flush
+    )
 
 
 @identity_router.get("/{identity_id}")
@@ -86,6 +104,11 @@ async def get_identity(
     size: int = Query(0, ge=0, le=100, description="每页数量（默认 20，上限 100）"),
     keyword: str = Query("", description="按仓库名关键字过滤"),
 ) -> dict:
+    """获取单个 Git 身份的详情（含可访问仓库列表）。
+
+    ``flush`` 强制刷新缓存；``page``/``size``/``keyword`` 控制仓库分页与过滤
+    （目前 GitHub/GitLab 支持）。身份不存在或无权访问返回 404。
+    """
     identity = await git_service.get_identity(
         str(user.id),
         identity_id,
@@ -174,6 +197,10 @@ async def create_repository(
 async def add_identity(
     body: AddIdentityReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """新增 Git 身份（平台 + 访问令牌等凭据）。
+
+    令牌为机密只落库；缺少平台类型返回 400；写审计日志（密钥字段自动脱敏）。
+    """
     try:
         result = await git_service.add_identity(str(user.id), body.model_dump(exclude_none=True))
     except ValueError as exc:
@@ -185,10 +212,80 @@ async def add_identity(
     return result
 
 
+class VerifyIdentityReq(BaseModel):
+    """验证请求：新增/编辑表单里可以先验再存——token 直接带上，不落库。
+
+    ``identity_id`` 给空表示验一份还没保存的身份（用请求体里的明文 token）；
+    给了就按已存身份验（无权访问 404）。两者都缺 token 返回 400。
+    """
+
+    platform: str = ""
+    base_url: str | None = None
+    access_token: str | None = None
+    oauth_refresh_token: str | None = None
+    identity_id: str = ""
+
+
+@identity_router.post("/verify")
+async def verify_identity(body: VerifyIdentityReq, user: User = Depends(get_current_user)) -> dict:
+    """验证 Git 凭据是否有效：拿 token 向平台要一次账号信息（不落库、不改状态）。
+
+    平台不管 git 权限——能不能 clone/push 由远端仓库 ACL 决定；这里只回答
+    「token 本身还有效吗」。新增/编辑表单保存前验一次，别等 clone 失败才发现。
+    """
+    import asyncio
+
+    from . import git_clients
+
+    identity_id = (body.identity_id or "").strip()
+    if identity_id:
+        try:
+            return await git_service.verify_identity(str(user.id), identity_id, role=user.role)
+        except ValueError as exc:
+            if str(exc) == "identity_not_found":
+                raise HTTPException(status_code=404, detail="Git 身份不存在或无权访问") from exc
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    # 未保存的身份：直接用请求体里的明文凭据验一次（服务端内存中转，不落日志）。
+    platform = (body.platform or "").strip().lower()
+    if not platform:
+        raise HTTPException(status_code=400, detail="缺少 Git 平台类型")
+    token = (body.access_token or "").strip()
+    if not token:
+        raise HTTPException(status_code=400, detail="缺少 Access Token")
+    if not git_clients.supports_platform(platform):
+        return {"ok": False, "username": "", "platform": platform, "message": f"暂不支持的平台：{platform}"}
+    try:
+        profile = await asyncio.wait_for(
+            git_clients.fetch_profile(
+                platform,
+                git_clients.RepositoryOptions(
+                    token=token,
+                    base_url=body.base_url or "",
+                    is_oauth=bool(body.oauth_refresh_token),
+                ),
+            ),
+            timeout=10,
+        )
+    except asyncio.TimeoutError:
+        return {"ok": False, "username": "", "platform": platform, "message": "Git 平台响应超时，稍后重试"}
+    except git_clients.GitClientError as exc:
+        return {"ok": False, "username": "", "platform": platform, "message": f"验证失败：{str(exc)[:200]}"}
+    if profile.is_empty:
+        return {
+            "ok": False, "username": "", "platform": platform,
+            "message": "Token 能连上平台但拿不到账号信息，通常是 Token 的权限范围（scope）不够",
+        }
+    return {"ok": True, "username": profile.username, "platform": platform, "message": "凭据有效"}
+
+
 @identity_router.put("/{identity_id}")
 async def update_identity(
     identity_id: str, body: UpdateIdentityReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """更新 Git 身份（基础 URL/用户名/令牌等，部分字段）。
+
+    身份不存在或无权访问返回 404；写审计日志（密钥字段自动脱敏）。
+    """
     ok = await git_service.update_identity(
         str(user.id), identity_id, body.model_dump(exclude_none=True), role=user.role
     )
@@ -206,6 +303,10 @@ async def update_identity(
 async def delete_identity(
     identity_id: str, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """删除一个 Git 身份（连同其缓存）。
+
+    身份不存在或无权访问返回 404；写审计日志。
+    """
     ok = await git_service.delete_identity(str(user.id), identity_id, role=user.role)
     if not ok:
         raise HTTPException(status_code=404, detail="Git 身份不存在或无权访问")
@@ -219,6 +320,7 @@ async def delete_identity(
 # ---- Git bots -------------------------------------------------------------
 @bot_router.get("")
 async def list_bots(user: User = Depends(get_current_user)) -> list[dict]:
+    """获取当前用户的 Git Bot 列表（令牌已脱敏）。"""
     return await git_service.list_bots(str(user.id), role=user.role)
 
 
@@ -226,6 +328,10 @@ async def list_bots(user: User = Depends(get_current_user)) -> list[dict]:
 async def create_bot(
     body: CreateBotReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """创建 Git Bot（平台 + 宿主机 ID，可带 webhook 令牌）。
+
+    缺少平台类型或宿主机 ID 返回 400；令牌为机密只落库。
+    """
     try:
         result = await git_service.create_bot(str(user.id), body.model_dump(exclude_none=True))
     except ValueError as exc:
@@ -244,6 +350,10 @@ async def create_bot(
 async def update_bot(
     bot_id: str, body: UpdateBotReq, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """更新 Git Bot（名称/宿主机/令牌，部分字段）。
+
+    Bot 不存在或无权访问返回 404；写审计日志（密钥字段自动脱敏）。
+    """
     ok = await git_service.update_bot(
         str(user.id), bot_id, body.model_dump(exclude_none=True), role=user.role
     )
@@ -261,6 +371,10 @@ async def update_bot(
 async def delete_bot(
     bot_id: str, request: Request, user: User = Depends(get_current_user)
 ) -> dict:
+    """删除一个 Git Bot。
+
+    Bot 不存在或无权访问返回 404；写审计日志。
+    """
     ok = await git_service.delete_bot(str(user.id), bot_id, role=user.role)
     if not ok:
         raise HTTPException(status_code=404, detail="Git Bot 不存在或无权访问")

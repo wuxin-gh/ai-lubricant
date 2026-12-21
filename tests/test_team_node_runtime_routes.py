@@ -86,9 +86,11 @@ def test_team_runtime_routes_mounted(client):
         ("get", "/api/v1/teams/nodes/n-1"),
         ("get", "/api/v1/teams/nodes/n-1/upgrade-defaults"),
         ("post", "/api/v1/teams/nodes/n-1/upgrade"),
+        ("get", "/api/v1/teams/nodes/n-1/upgrade-status"),
         ("post", "/api/v1/teams/nodes/n-1/editors/claude/upgrade"),
         ("get", "/api/v1/teams/nodes/n-1/proxy-config"),
         ("put", "/api/v1/teams/nodes/n-1/proxy-config"),
+        ("post", "/api/v1/teams/nodes/n-1/credential/reset"),
         ("delete", "/api/v1/teams/nodes/n-1"),
     ]
 
@@ -129,8 +131,10 @@ def test_team_runtime_routes_mounted(client):
         ("delete", "/api/v1/teams/nodes/m-1"),
         ("post", "/api/v1/teams/nodes/m-1/upgrade"),
         ("get", "/api/v1/teams/nodes/m-1/upgrade-defaults"),
+        ("get", "/api/v1/teams/nodes/m-1/upgrade-status"),
         ("put", "/api/v1/teams/nodes/m-1/proxy-config"),
         ("post", "/api/v1/teams/nodes/m-1/editors/claude/upgrade"),
+        ("post", "/api/v1/teams/nodes/m-1/credential/reset"),
     ],
 )
 def test_management_node_rejected(client, method, path):
@@ -143,6 +147,7 @@ def test_management_node_rejected(client, method, path):
         ("delete", "/api/v1/teams/nodes/n-1"),
         ("post", "/api/v1/teams/nodes/n-1/upgrade"),
         ("get", "/api/v1/teams/nodes/n-1"),
+        ("get", "/api/v1/teams/nodes/n-1/upgrade-status"),
     ],
 )
 def test_no_grant_rejected(client, method, path):
@@ -154,6 +159,7 @@ def test_no_grant_rejected(client, method, path):
     [
         ("delete", "/api/v1/teams/nodes/n-1"),
         ("post", "/api/v1/teams/nodes/n-1/upgrade"),
+        ("get", "/api/v1/teams/nodes/n-1/upgrade-status"),
     ],
 )
 def test_granted_but_node_missing(client, method, path):
@@ -166,3 +172,44 @@ def test_upgrade_editor_whitelist(client):
         client, "post", "/api/v1/teams/nodes/n-1/editors/vim/upgrade",
         can_use="bind-ok", node_row=EXEC_NODE, expect_status=400,
     )
+
+
+def test_credential_reset_returns_secret_but_audits_redacted(client):
+    """重置密钥：响应带新 secret（一次性可见），审计只记脱敏信息。
+
+    控制面被 mock，这里验证的是路由契约本身——尤其「secret 绝不进审计表」。
+    """
+    from contextlib import ExitStack
+
+    async def fake_can_use(user_id, node_id):
+        return "bind-ok"
+
+    async def fake_get(node_id):
+        return EXEC_NODE
+
+    async def fake_reset(node_id, server_url=""):
+        assert node_id == "n-1"
+        return {"node_id": node_id, "secret": "NEWSECRETBASE32", "disconnected": True}
+
+    audited: list[dict] = []
+
+    async def fake_audit(user, node_id, operation, request_payload, response_payload):
+        audited.append({"operation": operation, "response": response_payload})
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(routes_nodes.nodes_service, "user_can_use_node", new=AsyncMock(side_effect=fake_can_use)))
+        stack.enter_context(patch.object(routes_nodes.nodes_service, "get_node_if_exists", new=AsyncMock(side_effect=fake_get)))
+        stack.enter_context(patch.object(routes_nodes.nodes_service, "reset_node_credential", new=AsyncMock(side_effect=fake_reset)))
+        stack.enter_context(patch.object(routes_nodes, "_audit_node_action", new=AsyncMock(side_effect=fake_audit)))
+        r = client.post("/api/v1/teams/nodes/n-1/credential/reset")
+
+    assert r.status_code == 200, r.text[:300]
+    body = r.json()
+    assert body["node_id"] == "n-1"
+    assert body["secret"] == "NEWSECRETBASE32"
+    assert body["disconnected"] is True
+    # 审计里绝不能出现 secret。
+    assert len(audited) == 1
+    assert audited[0]["operation"] == "node.credential.reset"
+    assert "secret" not in str(audited[0]["response"])
+    assert audited[0]["response"]["disconnected"] is True

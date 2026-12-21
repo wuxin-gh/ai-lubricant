@@ -24,6 +24,7 @@ _PAYLOAD_FIELDS = (
     "request_headers",
     "router_request_body",
     "router_request_headers",
+    "router_request_steps",
     "router_response_body",
     "response_body",
     "response_headers",

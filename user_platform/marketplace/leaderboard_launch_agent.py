@@ -233,7 +233,7 @@ async def recognize_item(item_id: int, agent_id: int | None = None, model: str =
     if is_mcp:
         await store.set_launch_spec(item_id, spec=item.get("launch_spec") or {}, status="pending")
 
-    from agent.agent_main import GenericAgent
+    from agent_service_v2.agent_main import GenericAgent
 
     try:
         agent = GenericAgent(agent_id=resolved_agent_id, model_override=model or "")

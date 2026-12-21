@@ -345,7 +345,9 @@ async def test_pair_redeems_code_and_returns_credentials(monkeypatch):
 
     async def fake_redeem(code):
         redeemed["code"] = code
-        return 42, "我的手机"
+        from mcp_builtin.device_control.store import PairingPayload
+
+        return PairingPayload("owner:42", "我的手机", {})
 
     async def fake_create(instance_id, label, device_info=None):
         return {"device_id": "dev_new", "token_hint": "dev_…"}, "dev_new", "tok_plain"
@@ -371,6 +373,47 @@ async def test_pair_redeems_code_and_returns_credentials(monkeypatch):
     assert resp["protocol_version"] == proto.VERSION
     assert redeemed["code"] == "ABCD-EFGH"
     assert driver.is_authorized("hash_new") is True
+
+
+@pytest.mark.asyncio
+async def test_pair_with_bind_writes_adb_block(monkeypatch):
+    """Android USB 认领：兑换成功即把 adb 绑定块原子写到新建行上。"""
+    from mcp_runtime import sse_gateway as gw
+    from mcp_builtin.device_control.store import PairingPayload
+
+    async def fake_redeem(code):
+        return PairingPayload("owner:42", "手机", {"node_id": "node-1", "serial": "SER1"})
+
+    async def fake_create(instance_id, label, device_info=None):
+        return {"id": 99, "device_id": "dev_new"}, "dev_new", "tok_plain"
+
+    patched = {}
+
+    async def fake_update(resource_id, patch, **kwargs):
+        patched["id"] = resource_id
+        patched["patch"] = patch
+        return {"id": resource_id, **patch}
+
+    async def fake_hashes():
+        return set()
+
+    monkeypatch.setattr("mcp_builtin.device_control.store.redeem_pairing_code", fake_redeem)
+    monkeypatch.setattr("builtin_tool_store.create_device", fake_create)
+    monkeypatch.setattr("builtin_tool_store.update_resource", fake_update)
+    monkeypatch.setattr("builtin_tool_store.device_authorized_hashes", fake_hashes)
+    monkeypatch.setattr(gw, "_device_driver", lambda: None)
+
+    class FakeReq:
+        async def json(self):
+            return {"code": "ABCD-EFGH"}
+
+    resp = await gw.device_pair(FakeReq())
+    assert resp["device_id"] == "dev_new"
+    assert patched["id"] == 99
+    adb = patched["patch"]["adb"]
+    assert adb["node_id"] == "node-1" and adb["serial"] == "SER1"
+    assert adb["init_state"] == "tcpip_ready"
+    assert patched["patch"]["platform"] == "android"
 
 
 @pytest.mark.asyncio

@@ -1,13 +1,15 @@
-"""消费侧 GitHub raw 读缓存（进程内存 + 定时后台刷新 + 写失效）。
+"""消费侧读缓存（进程内存 + 定时后台刷新 + 写失效）。
 
 与 :mod:`.channel_catalog` / ``server/node_release_catalog`` / ``server/mobile_release_catalog``
 同一套模式：内存快照 + ``sync_loop`` 定时刷新 + 管理端写操作立即失效 + 远端失败时
 保留最后一次成功快照（消费侧据此降级显示而不是空白）。
 
-覆盖对象是消费侧全部 raw 读（``/consumer/index``、``/consumer/item``、
-``/consumer/status`` 的 marketplace.json marker）。此前这些端点每个请求都现拉一次
-GitHub raw（经代理普遍 1-3s），市场页 / 历史版本弹窗 / ``useMarketplaceEnabled``
-探测都打在同一条链路上。改造后：
+**数据来源（统一源模型）**：每个路径按前缀推导所属模块，从该模块绑定的源读
+（模块→源矩阵与写侧共用一份配置，缺省 official=官方 GitHub 仓）；不再使用旧的
+consumer raw 坐标（``consumer_repo_url``/``consumer_platform`` 已废弃）。
+
+覆盖对象是消费侧全部读（``/consumer/index``、``/consumer/item``、
+``/consumer/status`` 的 marketplace.json marker）。
 
 - 索引文件与根 marker 由后台循环预热（每模块一个 index.json，约 7 个文件/轮），
   热路径读请求直接命中内存，零出网延迟；
@@ -92,33 +94,65 @@ def _put_entry(path: str, data: Any | None) -> None:
     _cache[path] = {"data": copy.deepcopy(data), "fetched_at": _now()}
 
 
-# ── 出网（与 routes._fetch_consumer_raw 同一条链路）─────────────────────────
+# ── 出网（统一源模型：path → 模块 → 模块绑定的源）────────────────────────────
+#
+# 消费读侧不再直读 consumer raw 坐标（consumer_repo_url/consumer_platform 已废弃，
+# 见 urls.consumer_raw_url 的 deprecated 标注），改为从「模块绑定的源」读——
+# 与写侧共用同一份配置（storage_config 模块→源矩阵，缺省 official=官方 GitHub 仓）。
+# 读严格不兜底：所选源读失败就是失败（404 语义照旧），不回落官方源。
 
 _FETCH_TIMEOUT_SECONDS = 15
 
+# kind 前缀 → 模块（与 R2 的 storage.MODULE_SOURCE_OF_KIND 同口径，此处本地
+# 冗余一份避免 server 上下文 import 依赖差异）。
+_SOURCE_OF_KIND = {
+    "node": "node-versions",
+    "mobile": "mobile-versions",
+    "device-control": "device-control-versions",
+    "server": "server-versions",
+}
+
+
+def _module_of_path(path: str) -> str:
+    """仓库相对路径 → 市场模块。``modules/<m>/…`` 取 m；``<kind>-releases/…`` 按
+    kind 映射；根 marker（marketplace.json）等未知路径返回 ""（回落官方源）。"""
+    if path.startswith("modules/"):
+        rest = path[len("modules/"):]
+        return rest.split("/", 1)[0]
+    for kind, module in _SOURCE_OF_KIND.items():
+        if path.startswith(f"{kind}-releases/"):
+            return module
+    return ""
+
+
+def _storage_for_path(path: str) -> tuple[Any, str]:
+    """路径 → (存储实例, 模块)。模块已知时走 R2 的 ``module_storage``（模块→源
+    矩阵，缺省 official）；未落地（storage 尚无该函数）或未知路径回落 meta zone
+    主源——行为与旧 consumer raw 完全一致（官方 GitHub 仓）。"""
+    from . import storage as mp_storage
+
+    module = _module_of_path(path)
+    factory = getattr(mp_storage, "module_storage", None)
+    if module and factory is not None:
+        try:
+            return factory(module), module
+        except Exception:  # noqa: BLE001 - 契约中间态/坏绑定：回落 zone 主源
+            logger.debug("[consumer-cache] module_storage({}) failed; fallback meta", module)
+    return mp_storage.meta_storage(), module
+
 
 async def _fetch_raw(path: str) -> Any:
-    """经 proxy_manager 按 consumer 坐标拉 raw JSON；404/失败抛 GitClientError。"""
-    import aiohttp
+    """按模块绑定的源读 JSON；404/失败抛 GitClientError（与旧 raw 口径一致）。"""
+    from .storage import StorageError
 
-    from providers.proxy_manager import get_proxy_manager
-    from .urls import consumer_raw_url
-
+    storage, _module = _storage_for_path(path)
     try:
-        resp = await get_proxy_manager().request(
-            url=consumer_raw_url(path),
-            method="GET",
-            headers={"User-Agent": "ai-lubricant-marketplace-consumer"},
-            timeout=aiohttp.ClientTimeout(total=_FETCH_TIMEOUT_SECONDS),
-            proxy_config_id=mp_config.settings.proxy_id or None,
-        )
-    except Exception as exc:  # proxy_manager 自身异常（非 HTTP 错误）
+        data, _sha = await storage.read_json(path, use_cache=False)
+    except StorageError as exc:
+        raise GitClientError(str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 - 网络/后端异常统一成 GitClientError 口径
         raise GitClientError(f"GET {path} failed: {exc}") from exc
-    if resp.status == 404:
-        raise GitClientError(f"GET {path} returned HTTP 404")
-    if resp.status >= 400:
-        raise GitClientError(f"GET {path} returned HTTP {resp.status}")
-    return await resp.json()
+    return data
 
 
 async def _fetch_and_store(path: str) -> Any:

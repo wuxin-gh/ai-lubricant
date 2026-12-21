@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Magpie catalogue",
+    "description": "A read-only section in Settings listing every Magpie plugin — official, third-party and GitHub-tagged — with icon, name, summary, stars, and whether this repository already has a matching channel spec.",
+    "detail": "docs/DETAIL.md"
+  }
+}

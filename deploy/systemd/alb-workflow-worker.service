@@ -1,0 +1,30 @@
+# alb-workflow-worker.service —— 独立工作流工作进程（可选）
+#
+# 方案 B 的独立执行腿：主服务（alb-main）只把 run 落进 PG 队列
+# （workflow_runs.status='queued'），本进程 FOR UPDATE SKIP LOCKED 声明并执行。
+# 主容器默认内嵌工作循环（WORKFLOW_WORKER_EMBEDDED=true，单机部署不需要本单元）；
+# 用本单元前把 .env 里 WORKFLOW_WORKER_EMBEDDED 设为 false，让主服务只入队。
+# 多副本安全（SKIP LOCKED 不重不漏），崩溃恢复靠心跳收割（reaper）。
+#
+# EnvironmentFile 是 shared/alb.env（与主服务同一份运行时配置）。
+[Unit]
+Description=灵枢 Workflow Worker (queue consumer)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/ai-lubricant/current
+EnvironmentFile=/opt/ai-lubricant/shared/alb.env
+# 队列消费者的容量/心跳/回收阈值都走环境变量（见 agent/workflow_service.py 常量区）：
+#   WORKFLOW_WORKER_CONCURRENCY=4 / WORKFLOW_WORKER_HEARTBEAT_INTERVAL=30 /
+#   WORKFLOW_WORKER_STALE_SECONDS=180
+ExecStart=/opt/ai-lubricant/current/venv/bin/python -m agent.workflow_worker
+Restart=on-failure
+RestartSec=5
+# 停机先停声明、再等在跑 run 收尾（run_worker_loop 的 drain），给足宽限；
+# 超时强杀——在跑 run 的心跳停摆后由 reaper 回收重排，不丢活。
+TimeoutStopSec=90
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

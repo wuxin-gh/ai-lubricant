@@ -77,8 +77,17 @@ class ProviderLimitState:
         account_client = self._account_client(context)
         if account_client is None:
             from .rules import LimitLease, LimitReservation, LimitSubject
-            if not await self.provider.check_message(model_id, messages):
-                return LimitReservation(None, LimitDecision(False, "provider_message_quota_exceeded"))
+            # 带 reason 的渠道放行判定：渠道带出 context_window_exceeded 时，
+            # 上层按 _REASON_TO_BUSINESS_CODE 收口成 context_too_large(400) 而非 quota(429)。
+            # getattr 兜底：不继承 BaseProvider 的 provider（测试桩）没有新方法时退回 check_message。
+            checker = getattr(self.provider, "check_message_with_reason", None)
+            if checker is not None:
+                allowed, reason = await checker(model_id, messages)
+            else:
+                allowed, reason = bool(await self.provider.check_message(model_id, messages)), ""
+            if not allowed:
+                return LimitReservation(None, LimitDecision(
+                    False, reason or "provider_message_quota_exceeded"))
             await self.provider.record_message(model_id, messages)
             return LimitReservation(LimitLease(LimitSubject(model=model_id), "provider-only"), LimitDecision(True))
         return await LimitManager.acquire_account(
@@ -142,6 +151,11 @@ class ProviderLimitState:
         except Exception:
             pool = None
         if pool is not None:
+            if scope == "account_state":
+                # 规则命中「账号状态」对象：置状态而非冻结，统一走 pool 的写入通道
+                # （条件态/禁用/永久冻结/强制可用的落库与广播都在 pool 内收口）。
+                pool._apply_target_state(username, matched.get("state") or "", freeze_reason)
+                return
             if scope == "channel_model":
                 for client in getattr(pool, "clients", None) or []:
                     pool._freeze_account_model(client.username, model_id, seconds, freeze_reason)
@@ -157,6 +171,10 @@ class ProviderLimitState:
             return
 
         # 池外兜底：仍尊重渠道「失败刷新冻结周期」——已冻结对象不覆盖 TTL。
+        # 账号状态对象的写入（条件态/禁用/永久冻结/强制可用）依赖 pool 的落库与广播通道，
+        # 池外没有这些设施，直写冻结会语义错乱（seconds=0 静默 no-op），故跳过。
+        if scope == "account_state":
+            return
         refresh = True
         try:
             if channel is not None and hasattr(channel, "freeze_refresh_on_failure"):

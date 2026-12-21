@@ -311,6 +311,7 @@ class RedisLimitBackend:
         cls,
         *,
         account_key: str,
+        model_provider: str,
         model_id: str,
         tokens: int,
         ttl_seconds: int,
@@ -319,14 +320,18 @@ class RedisLimitBackend:
         account_freeze_key: str,
         model_freeze_key: str,
     ) -> dict | None:
-        """原子累加账号/模型 TPM，并在触线时同时写冻结 Key。"""
+        """原子累加账号/模型 TPM，并在触线时同时写冻结 Key。
+
+        模型窗口按渠道隔离（``model:{provider}:{model}``）：渠道策略里的「每模型 TPM」
+        只约束该渠道自己对该模型的消耗，不与其他渠道共享。
+        """
         if tokens <= 0:
             return None
         redis = cls.redis()
         if redis is None:
             return None
         account_window = cls._key(f"limit:window:{account_key}:tpm")
-        model_window = cls._key(f"limit:window:model:{model_id}:tpm")
+        model_window = cls._key(f"limit:window:model:{model_provider}:{model_id}:tpm")
         account_freeze = cls._key(account_freeze_key)
         model_freeze = cls._key(model_freeze_key)
         script = """
@@ -375,12 +380,13 @@ class RedisLimitBackend:
     @classmethod
     async def record_model_tpm_window(
         cls,
+        provider_name: str,
         model_id: str,
         tokens: int,
         ttl_seconds: int = 60,
     ) -> tuple[int, int] | None:
-        """响应后原子累加模型固定窗口 token；TTL 从本窗口首次 token 回写开始计算。"""
-        return await cls.incrby_window(f"model:{model_id}:tpm", tokens, ttl_seconds)
+        """响应后原子累加（渠道隔离的）模型固定窗口 token；TTL 从本窗口首次 token 回写开始计算。"""
+        return await cls.incrby_window(f"model:{provider_name}:{model_id}:tpm", tokens, ttl_seconds)
 
     @classmethod
     async def get_api_key_block_until(cls, subject: str, field: str) -> float | None:
@@ -395,42 +401,57 @@ class RedisLimitBackend:
         return time.time() + float(ttl)
 
     @classmethod
-    async def get_model_tpm_cooldown_until(cls, model_id: str) -> float | None:
-        """从 Redis 模型 TPM 窗口的 TTL 推算冷却到期时间戳。"""
-        if not model_id:
+    async def get_model_tpm_cooldown_until(cls, provider_name: str, model_id: str) -> float | None:
+        """从 Redis 模型 TPM 冻结键的 TTL 推算冷却到期时间戳（冻结键由预占/结算 Lua 写入）。
+
+        之前读固定窗口 key，但预占/结算路径只写 ledger + 冻结键、不写固定窗口，
+        导致跨实例广播回源永远 None；改读冻结键后两种路径都覆盖。
+        """
+        if not provider_name or not model_id:
             return None
-        used, ttl = await cls.get_window(f"model:{model_id}:tpm")
-        if used <= 0 or ttl <= 0:
+        redis = cls.redis()
+        if redis is None:
+            return None
+        try:
+            ttl = int(await redis.ttl(cls._key(f"limit:model-tpm-freeze:{provider_name}:{model_id}")) or 0)
+        except Exception:
+            return None
+        if ttl <= 0:
             return None
         return time.time() + float(ttl)
 
     @classmethod
-    async def list_model_tpm_windows(cls) -> list[tuple[str, int, int]]:
-        """启动恢复用：返回仍存活的模型 TPM 窗口 (model_id, used, ttl)。不进请求热路径。"""
+    async def list_model_tpm_freezes(cls, *, strict: bool = False) -> list[tuple[str, str, int]]:
+        """启动恢复用：返回仍存活的 (provider, model, ttl) 模型 TPM 冻结节。不进请求热路径。
+
+        provider 名不含冒号，按第一个冒号切分（model_id 里可能出现冒号）。
+        strict=True（整表重建前用）：Redis 抖动时抛错而不是返回 [] ——调用方要按
+        本次扫描结果**整表替换**内存镜像，扫描失败的 [] 会把活冻结全部误清。
+        """
         redis = cls.redis()
         if redis is None:
             return []
-        prefix = cls._key("limit:window:model:")
-        suffix = ":tpm"
-        result: list[tuple[str, int, int]] = []
+        prefix = cls._key("limit:model-tpm-freeze:")
+        result: list[tuple[str, str, int]] = []
         try:
-            async for raw_key in redis.scan_iter(match=f"{prefix}*{suffix}", count=200):
+            async for raw_key in redis.scan_iter(match=f"{prefix}*", count=200):
                 if isinstance(raw_key, bytes):
                     raw_key = raw_key.decode("utf-8", errors="replace")
                 full_key = str(raw_key)
-                if not full_key.startswith(prefix) or not full_key.endswith(suffix):
+                if not full_key.startswith(prefix):
                     continue
-                model_id = full_key[len(prefix):-len(suffix)]
-                if not model_id:
+                subject = full_key[len(prefix):]
+                if ":" not in subject:
                     continue
-                bare_key = cls._bare_key(full_key)
-                raw_value = await redis.get(bare_key)
-                ttl = await redis.ttl(full_key)
-                used = int(raw_value or 0)
-                remaining = int(ttl or 0)
-                if used > 0 and remaining > 0:
-                    result.append((model_id, used, remaining))
+                provider_name, model_id = subject.split(":", 1)
+                if not provider_name or not model_id:
+                    continue
+                remaining = int(await redis.ttl(full_key) or 0)
+                if remaining > 0:
+                    result.append((provider_name, model_id, remaining))
         except Exception:
+            if strict:
+                raise
             return []
         return result
 
@@ -525,6 +546,7 @@ class RedisLimitBackend:
         rph_limit: int = 0,
         rph_ttl: int = 3600,
         model_id: str | None = None,
+        model_provider: str = "",
         token_amount: int = 0,
         tpm_limit: int = 0,
         tpm_ttl: int = 60,
@@ -536,6 +558,7 @@ class RedisLimitBackend:
         model_tpm_ttl: int = 60,
         allow_token_overflow: bool = True,
         window_ids: dict[str, str] | None = None,
+        skip_freeze_checks: bool = False,
     ) -> dict | None:
         """原子预占账号并发 + 请求数窗口 + token 窗口（可精确回滚的 per-reservation ledger）。
 
@@ -558,7 +581,7 @@ class RedisLimitBackend:
         acc = cls._account_ledger_keys(account_key, wids)
         # 无 model 时用占位 key：Lua 侧按 amount/limit<=0 跳过，不会写入。
         model_tpm_key = (
-            cls._model_ledger_key(model_id, wids["model_tpm"]) if model_id
+            cls._model_ledger_key(model_provider, model_id, wids["model_tpm"]) if model_id
             else cls._ledger_key("model", "model:__none__", "tpm", wids["model_tpm"])
         )
         reservation_index_key = cls._key(cls._RESERVATION_INDEX)
@@ -568,17 +591,21 @@ class RedisLimitBackend:
         account_model_freeze_redis_key = cls._key(account_model_freeze_key)
         token_amount = max(0, int(token_amount or 0))
         script = """
-        local freeze_ttl = redis.call('TTL', KEYS[4])
-        if freeze_ttl > 0 then
-            return {0, 'frozen', freeze_ttl, 0, 0}
-        end
-        local model_freeze_ttl = redis.call('TTL', KEYS[5])
-        if model_freeze_ttl > 0 then
-            return {0, 'model_frozen', model_freeze_ttl, 0, 0}
-        end
-        local account_model_freeze_ttl = redis.call('TTL', KEYS[6])
-        if account_model_freeze_ttl > 0 then
-            return {0, 'account_model_frozen', account_model_freeze_ttl, 0, 0}
+        -- 测试/探测预占（ARGV[32]=1）：不检查三个冻结键——测试的目的正是打到冻结账号；
+        -- 并发/计量照常原子占用。正常请求仍先查冻结（早于任何写入）。
+        if tonumber(ARGV[32]) ~= 1 then
+            local freeze_ttl = redis.call('TTL', KEYS[4])
+            if freeze_ttl > 0 then
+                return {0, 'frozen', freeze_ttl, 0, 0}
+            end
+            local model_freeze_ttl = redis.call('TTL', KEYS[5])
+            if model_freeze_ttl > 0 then
+                return {0, 'model_frozen', model_freeze_ttl, 0, 0}
+            end
+            local account_model_freeze_ttl = redis.call('TTL', KEYS[6])
+            if account_model_freeze_ttl > 0 then
+                return {0, 'account_model_frozen', account_model_freeze_ttl, 0, 0}
+            end
         end
 
         local concurrent_limit = tonumber(ARGV[2])
@@ -714,13 +741,18 @@ class RedisLimitBackend:
 
         -- 可恢复索引：只在预占真正写入后登记；meta 保存精确 rollback 所需上下文。
         -- TTL 覆盖最长（日）窗口 + grace，正常 reconcile/rollback 会主动摘除。
-        redis.call('SADD', KEYS[12], rid)
-        redis.call('HSET', KEYS[13],
-            'account_key', ARGV[27],
-            'model_id', ARGV[28],
-            'window_ids', ARGV[29],
-            'boot_id', ARGV[30])
-        redis.call('EXPIRE', KEYS[13], tonumber(ARGV[31]))
+        -- test_probe（测试/探测）只占并发，无账本可恢复，不登记（管理端活跃预占
+        -- 索引只反映真实流量）。
+        if tonumber(ARGV[32]) == 0 then
+            redis.call('SADD', KEYS[12], rid)
+            redis.call('HSET', KEYS[13],
+                'account_key', ARGV[27],
+                'model_id', ARGV[28],
+                'model_provider', ARGV[33],
+                'window_ids', ARGV[29],
+                'boot_id', ARGV[30])
+            redis.call('EXPIRE', KEYS[13], tonumber(ARGV[31]))
+        end
 
         local lease_expires_at = 0
         if concurrent_limit > 0 then
@@ -781,6 +813,8 @@ class RedisLimitBackend:
                     json.dumps(wids, separators=(",", ":")),
                     lease_id.split(":", 2)[1] if lease_id.startswith("lease:") and lease_id.count(":") >= 2 else "",
                     max(rpd_ttl, tpd_ttl, 86400) + cls._RESERVATION_GRACE,
+                    1 if skip_freeze_checks else 0,
+                    model_provider or "",
                 ],
             )
             reason = str(result[1] or "")
@@ -863,8 +897,9 @@ class RedisLimitBackend:
         }
 
     @classmethod
-    def _model_ledger_key(cls, model_id: str, window_id: str) -> str:
-        return cls._ledger_key("model", f"model:{model_id}", "tpm", window_id)
+    def _model_ledger_key(cls, provider_name: str, model_id: str, window_id: str) -> str:
+        """模型 TPM ledger 按渠道隔离：同模型在不同渠道各自记账、各自限额、各自冻结。"""
+        return cls._ledger_key("model", f"model:{provider_name}:{model_id}", "tpm", window_id)
 
     @classmethod
     async def rollback_account_reservation(
@@ -873,6 +908,7 @@ class RedisLimitBackend:
         model_id: str | None,
         reservation_id: str,
         *,
+        model_provider: str = "",
         window_ids: dict[str, str] | None = None,
     ) -> dict | None:
         """失败回退：按 reservation_id 精确删除本次在所有 ledger 里的预占量。
@@ -889,7 +925,7 @@ class RedisLimitBackend:
         acc = cls._account_ledger_keys(account_key, wids)
         keys = [acc["rpm"], acc["rph"], acc["rpd"], acc["tpm"], acc["tph"], acc["tpd"]]
         if model_id:
-            keys.append(cls._model_ledger_key(model_id, wids["model_tpm"]))
+            keys.append(cls._model_ledger_key(model_provider or "", model_id, wids["model_tpm"]))
         ledger_count = len(keys)
         keys.extend([
             cls._key(cls._RESERVATION_INDEX),
@@ -1009,13 +1045,15 @@ class RedisLimitBackend:
                     continue
                 account_key = _decode_meta_field(meta, "account_key")
                 model_id = _decode_meta_field(meta, "model_id")
+                model_provider = _decode_meta_field(meta, "model_provider")
                 window_ids_raw = _decode_meta_field(meta, "window_ids", "{}")
                 try:
                     wids = json.loads(window_ids_raw) if window_ids_raw else {}
                 except Exception:
                     wids = {}
                 result = await cls.rollback_account_reservation(
-                    account_key, model_id or None, reservation_id, window_ids=wids or None,
+                    account_key, model_id or None, reservation_id,
+                    model_provider=model_provider or "", window_ids=wids or None,
                 )
                 if result is None:
                     continue  # Redis 异常时保留索引/meta，下轮重试；不能把未回滚的孤儿标已处理。
@@ -1031,6 +1069,7 @@ class RedisLimitBackend:
         reservation_id: str,
         actual_tokens: int,
         *,
+        model_provider: str | None = None,
         account_tpm_limit: int = 0,
         account_tph_limit: int = 0,
         account_tpd_limit: int = 0,
@@ -1062,7 +1101,7 @@ class RedisLimitBackend:
         keys = [acc["tpm"], acc["tph"], acc["tpd"]]
         limits = [int(account_tpm_limit or 0), int(account_tph_limit or 0), int(account_tpd_limit or 0)]
         if model_id:
-            keys.append(cls._model_ledger_key(model_id, wids["model_tpm"]))
+            keys.append(cls._model_ledger_key(model_provider or "", model_id, wids["model_tpm"]))
             limits.append(int(model_tpm_limit or 0))
         account_freeze_redis = cls._key(account_freeze_key) if account_freeze_key else ""
         model_freeze_redis = cls._key(model_freeze_key) if model_freeze_key else ""
@@ -1286,29 +1325,49 @@ class RedisLimitBackend:
             return None
 
     @classmethod
-    async def set_account_cooldown(cls, provider: str, username: str, seconds: int | None, reason: str = "") -> None:
-        """记账号冻结到 Redis 兜底；seconds>0 临时带 TTL，seconds=None 永久无 TTL。"""
+    async def set_account_cooldown(cls, provider: str, username: str, seconds: int | None, reason: str = "", category: str = "") -> None:
+        """记账号冻结到 Redis 兜底；seconds>0 临时带 TTL，seconds=None 永久无 TTL。
+
+        category（凭证失效 credential / 额度耗尽 quota / 临时 temporary / 普通 ""）随
+        冻结落 Redis JSON value，供跨重启回灌与跨实例广播还原账号状态类别；
+        value 无 category 时保持旧纯字符串格式（向后兼容）。
+        """
         redis = cls.redis()
         if redis is None:
             return
         if seconds is not None and seconds <= 0:
             return
+        value = json.dumps({"reason": reason or "", "category": category or ""},
+                           ensure_ascii=False) if category else (reason or "")
         try:
             if seconds is None:
                 # 永久冻结：无 TTL key，value 存原因（空串也合法）。
                 await redis.set(
                     f"limit:cooldown:{provider}:{username}",
-                    reason or "",
+                    value,
                 )
             else:
                 await redis.set(
                     f"limit:cooldown:{provider}:{username}",
-                    reason or "",
+                    value,
                     ex=seconds,
                 )
             await cls._index_mark(provider, username, None)
         except Exception:
             pass
+
+    @staticmethod
+    def _legacy_limit_category(value: str, category: str) -> str:
+        """旧版纯字符串 value 没带 category：限额窗口冻结的 value 固定为预占 Lua 写的
+        ``reservation:<metric>``（rpm/rph/rpd/tpm/...）或 token 窗口 Lua 写的 ``tpm``，
+        按前缀识别成 ``limit``，回灌/跨实例同步后仍不会被成功路径清掉。
+        JSON value 自带 category 时原样返回。"""
+        if category:
+            return category
+        v = (value or "").strip()
+        if v.startswith("reservation:") or v == "tpm":
+            return "limit"
+        return ""
 
     @classmethod
     async def get_account_cooldown_info(cls, provider: str, username: str) -> dict | None:
@@ -1342,7 +1401,14 @@ class RedisLimitBackend:
                         reason = ""
                     except (TypeError, ValueError):
                         pass
-                return {"until": None, "remaining": None, "reason": reason, "permanent": True}
+                category = ""
+                if value.strip().startswith("{"):
+                    try:
+                        category = str(json.loads(value).get("category") or "")
+                    except Exception:
+                        category = ""
+                category = cls._legacy_limit_category(value, category)
+                return {"until": None, "remaining": None, "reason": reason, "category": category, "permanent": True}
             remaining = int(ttl) if isinstance(ttl, (int, float)) and ttl > 0 else 0
             if remaining <= 0:
                 return None
@@ -1363,7 +1429,14 @@ class RedisLimitBackend:
                     reason = ""
                 except (TypeError, ValueError):
                     pass
-            return {"until": time.time() + remaining, "remaining": remaining, "reason": reason, "permanent": False}
+            category = ""
+            if value.strip().startswith("{"):
+                try:
+                    category = str(json.loads(value).get("category") or "")
+                except Exception:
+                    category = ""
+            category = cls._legacy_limit_category(value, category)
+            return {"until": time.time() + remaining, "remaining": remaining, "reason": reason, "category": category, "permanent": False}
         except Exception:
             return None
 
@@ -1450,6 +1523,147 @@ class RedisLimitBackend:
         await cls._index_clear_provider(provider)
         return deleted
 
+    # ==================== 会话→线路记忆（跨 worker 共享） ====================
+    # 键：session:route:{session_id}:{model_id} → JSON {provider_name, username, routed_model, ts}。
+    # 同一会话的线路记忆必须跨 worker 一致，故存 Redis 而非进程内存；TTL 到期即退出。
+    # 索引：session:route:index:{session_id} 成员 = {provider}{username}{model}，
+    # 供按渠道/账号释放时定位，避免全库 SCAN。
+    SESSION_ROUTE_KEY_PREFIX = "session:route:"
+    SESSION_ROUTE_INDEX_PREFIX = "session:route:index:"
+    SESSION_ROUTE_SEP = "\x1f"
+
+    @classmethod
+    def _session_route_key(cls, session_id: str, model_id: str) -> str:
+        return f"{cls.SESSION_ROUTE_KEY_PREFIX}{session_id}:{model_id}"
+
+    @classmethod
+    def _session_route_index_key(cls, session_id: str) -> str:
+        return f"{cls.SESSION_ROUTE_INDEX_PREFIX}{session_id}"
+
+    @classmethod
+    def _session_route_member(cls, provider_name: str, username: str, model_id: str) -> str:
+        return f"{provider_name}{cls.SESSION_ROUTE_SEP}{username}{cls.SESSION_ROUTE_SEP}{model_id}"
+
+    @classmethod
+    async def remember_session_route(cls, session_id: str, provider_name: str, username: str, model_id: str, ttl_seconds: int, routed_model: str | None = None, upstream_model_id: str | None = None) -> bool:
+        """记录会话在某模型上命中的线路（渠道+账号+实际路由模型），TTL 续期。Redis 不可用返回 False。"""
+        if not session_id or not provider_name or not username or not model_id:
+            return False
+        redis = cls.redis()
+        if redis is None:
+            return False
+        data = {"provider_name": provider_name, "username": username, "ts": time.time()}
+        if routed_model:
+            data["routed_model"] = routed_model
+        if upstream_model_id:
+            data["upstream_model_id"] = upstream_model_id
+        payload = json.dumps(data, ensure_ascii=False)
+        try:
+            await redis.set(cls._session_route_key(session_id, model_id), payload, ex=int(ttl_seconds))
+            # 索引用原生 sadd，不经 RedisJdbc 加前缀，必须显式补前缀。
+            await redis.sadd(cls._key(cls._session_route_index_key(session_id)), [cls._session_route_member(provider_name, username, model_id)])
+            return True
+        except Exception as exc:
+            logger.warning(f"[RedisLimitBackend] 记录会话线路失败 {session_id}:{model_id}: {exc}")
+            return False
+
+    @classmethod
+    async def get_session_route(cls, session_id: str, model_id: str) -> dict | None:
+        """取会话在某模型上记住的线路；未记 / 已过期 / Redis 不可用 → None。"""
+        if not session_id or not model_id:
+            return None
+        redis = cls.redis()
+        if redis is None:
+            return None
+        try:
+            raw = await redis.get(cls._session_route_key(session_id, model_id))
+            if not raw:
+                return None
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    @classmethod
+    async def get_session_routes(cls, session_id: str) -> dict[str, dict]:
+        """取某会话所有模型的线路记忆（靠索引定位，避免全库 SCAN）。"""
+        if not session_id:
+            return {}
+        redis = cls.redis()
+        if redis is None:
+            return {}
+        try:
+            raw_members = await redis.smembers(cls._key(cls._session_route_index_key(session_id)))
+        except Exception:
+            return {}
+        routes: dict[str, dict] = {}
+        for raw in raw_members or []:
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", errors="replace")
+            parts = str(raw).split(cls.SESSION_ROUTE_SEP)
+            if len(parts) != 3:
+                continue
+            provider_name, username, model_id = parts
+            rec = await cls.get_session_route(session_id, model_id)
+            if rec is None:
+                continue  # 索引残留（TTL 已清）：自愈，不臆测
+            rec.setdefault("provider_name", provider_name)
+            rec.setdefault("username", username)
+            routes[model_id] = rec
+        return routes
+
+    @classmethod
+    async def release_session_route(cls, session_id: str, provider_name: str | None = None, username: str | None = None, model_id: str | None = None) -> int:
+        """解除会话线路记忆。model_id 精确删一条；只给 provider/username 删该线路上的所有模型。"""
+        if not session_id:
+            return 0
+        redis = cls.redis()
+        if redis is None:
+            return 0
+        deleted = 0
+        try:
+            if model_id:
+                rec = await cls.get_session_route(session_id, model_id)
+                if rec and (not provider_name or rec.get("provider_name") == provider_name) and (not username or rec.get("username") == username):
+                    await redis.delete(cls._session_route_key(session_id, model_id))
+                    await redis.srem(cls._key(cls._session_route_index_key(session_id)), [cls._session_route_member(rec.get("provider_name") or "", rec.get("username") or "", model_id)])
+                    deleted += 1
+            else:
+                for m, rec in (await cls.get_session_routes(session_id)).items():
+                    if provider_name and rec.get("provider_name") != provider_name:
+                        continue
+                    if username and rec.get("username") != username:
+                        continue
+                    await redis.delete(cls._session_route_key(session_id, m))
+                    await redis.srem(cls._key(cls._session_route_index_key(session_id)), [cls._session_route_member(rec.get("provider_name") or "", rec.get("username") or "", m)])
+                    deleted += 1
+            # 索引空了就清掉，避免残留
+            if await redis.scard(cls._key(cls._session_route_index_key(session_id))) == 0:
+                await redis.delete(cls._session_route_index_key(session_id))
+        except Exception as exc:
+            logger.warning(f"[RedisLimitBackend] 解除会话线路失败 {session_id}: {exc}")
+        return deleted
+
+    @classmethod
+    async def clear_session_routes(cls, session_id: str) -> int:
+        """清空该会话全部线路记忆（会话退出时调用）。"""
+        if not session_id:
+            return 0
+        redis = cls.redis()
+        if redis is None:
+            return 0
+        deleted = 0
+        try:
+            for m in (await cls.get_session_routes(session_id)).keys():
+                await redis.delete(cls._session_route_key(session_id, m))
+                deleted += 1
+            await redis.delete(cls._session_route_index_key(session_id))
+        except Exception as exc:
+            logger.warning(f"[RedisLimitBackend] 清空会话线路失败 {session_id}: {exc}")
+        return deleted
+
     @classmethod
     async def get_account_cooldown_remaining(cls, provider: str, username: str) -> int:
         """直接以 Redis TTL 作为剩余冷却秒数；非冷却或无 Redis 返回 0；永久冻结返回 -1。"""
@@ -1461,23 +1675,31 @@ class RedisLimitBackend:
         return int(info["remaining"])
 
     @classmethod
-    async def set_account_model_cooldown(cls, provider: str, username: str, model: str, seconds: int | None, reason: str = "") -> None:
-        """记账号+模型冻结到 Redis 兜底；seconds>0 临时带 TTL，seconds=None 永久无 TTL。"""
+    async def set_account_model_cooldown(cls, provider: str, username: str, model: str, seconds: int | None, reason: str = "", category: str = "") -> None:
+        """记账号+模型冻结到 Redis 兜底；seconds>0 临时带 TTL，seconds=None 永久无 TTL。
+
+        category（quota/credential/temporary/""）随 value 以 JSON 落盘（与账号级
+        set_account_cooldown 同构）：模型级 quota 冻结的恢复动作（签到/同步额度成功）
+        按类别精确清，value 只有 reason 时回灌后认不出类别、清不动
+        （2026-11-08 zcode 多套餐死锁三件套之二）。无 category 保持旧纯字符串格式。
+        """
         redis = cls.redis()
         if redis is None:
             return
         if seconds is not None and seconds <= 0:
             return
+        value = json.dumps({"reason": reason or "", "category": category or ""},
+                           ensure_ascii=False) if category else (reason or "")
         try:
             if seconds is None:
                 await redis.set(
                     f"limit:cooldown:{provider}:{username}:model:{model}",
-                    reason or "",
+                    value,
                 )
             else:
                 await redis.set(
                     f"limit:cooldown:{provider}:{username}:model:{model}",
-                    reason or "",
+                    value,
                     ex=seconds,
                 )
             await cls._index_mark(provider, username, model)
@@ -1485,8 +1707,20 @@ class RedisLimitBackend:
             pass
 
     @classmethod
+    def _parse_model_cooldown_value(cls, raw, reason: str) -> tuple[str, str]:
+        """模型级冻结 value → (reason, category)。兼容旧纯字符串格式。"""
+        value = str(raw or "")
+        if value.strip().startswith("{"):
+            try:
+                data = json.loads(value)
+                return (str(data.get("reason") or ""), str(data.get("category") or ""))
+            except Exception:
+                return (reason, "")
+        return (value, "")
+
+    @classmethod
     async def get_account_model_cooldown_info(cls, provider: str, username: str, model: str) -> dict | None:
-        """读取账号+模型冷却信息；TTL 是权威剩余时间，value 为原因。永久冻结 until=None。"""
+        """读取账号+模型冷却信息；TTL 是权威剩余时间，value 为原因（+category）。永久冻结 until=None。"""
         redis = cls.redis()
         if redis is None:
             return None
@@ -1497,13 +1731,17 @@ class RedisLimitBackend:
             if ttl == -1:
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8")
-                return {"until": None, "remaining": None, "reason": str(raw or ""), "permanent": True}
+                reason, category = cls._parse_model_cooldown_value(raw, str(raw or ""))
+                return {"until": None, "remaining": None, "reason": reason,
+                        "category": category, "permanent": True}
             remaining = int(ttl) if isinstance(ttl, (int, float)) and ttl > 0 else 0
             if remaining <= 0:
                 return None
             if isinstance(raw, bytes):
                 raw = raw.decode("utf-8")
-            return {"until": time.time() + remaining, "remaining": remaining, "reason": str(raw or ""), "permanent": False}
+            reason, category = cls._parse_model_cooldown_value(raw, str(raw or ""))
+            return {"until": time.time() + remaining, "remaining": remaining, "reason": reason,
+                    "category": category, "permanent": False}
         except Exception:
             return None
 
@@ -1580,12 +1818,13 @@ class RedisLimitBackend:
                     # 永久冻结：无 TTL
                     if isinstance(raw, bytes):
                         raw = raw.decode("utf-8", errors="replace")
-                    reason = str(raw or "")
+                    reason, category = cls._parse_model_cooldown_value(raw, str(raw or ""))
                     result.setdefault(username, []).append({
                         "model": model_id,
                         "remaining": None,
                         "until": None,
                         "reason": reason,
+                        "category": category,
                         "permanent": True,
                     })
                     continue
@@ -1595,12 +1834,13 @@ class RedisLimitBackend:
                     continue
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8", errors="replace")
-                reason = str(raw or "")
+                reason, category = cls._parse_model_cooldown_value(raw, str(raw or ""))
                 result.setdefault(username, []).append({
                     "model": model_id,
                     "remaining": remaining,
                     "until": int(now + remaining),
                     "reason": reason,
+                    "category": category,
                     "permanent": False,
                 })
 
@@ -1957,5 +2197,44 @@ class RedisLimitBackend:
             if isinstance(raw, bytes):
                 raw = raw.decode("utf-8")
             return json.loads(raw)
+        except Exception:
+            return None
+
+
+    # ── 账号认证状态（auth_ok / auth_error）跨进程同步 ─────────────────────
+    # 拆分部署后，账号在线认证只由 scheduler 进程执行（init_all → recheck_auth），
+    # 结果原本只落在该进程内存；gateway / main 只回灌冻结态，看不到「哪个账号
+    # 认证成功、哪个凭证失效」。这里把认证结果落 Redis，任何进程启动回灌。
+
+    @classmethod
+    async def set_account_auth_state(cls, provider: str, username: str, *,
+                                     ok: bool, error: str = "", checked_at: float | None = None) -> None:
+        """记账号最近一次认证结果（跨进程真源）。TTL 24h：过期后视为未知，等下次认证刷新。"""
+        redis = cls.redis()
+        if redis is None:
+            return
+        try:
+            payload = json.dumps(
+                {"ok": bool(ok), "error": error or "", "checked_at": checked_at or time.time()},
+                ensure_ascii=False,
+            )
+            await redis.set(f"limit:auth:{provider}:{username}", payload, ex=86400)
+        except Exception:
+            pass
+
+    @classmethod
+    async def get_account_auth_state(cls, provider: str, username: str) -> dict | None:
+        """读账号最近一次认证结果；无记录返回 None（= 未认证过/已过期）。"""
+        redis = cls.redis()
+        if redis is None:
+            return None
+        try:
+            raw = await redis.get(f"limit:auth:{provider}:{username}")
+            if not raw:
+                return None
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8")
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
         except Exception:
             return None

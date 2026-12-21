@@ -14,8 +14,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from agent import cdp_chat_service
-from agent import conversation_store as real_store
+from agent_service_v2 import cdp_chat_service
+from agent_service_v2 import conversation_store as real_store
 from user_platform.node_client.approvals import ApprovalRegistry
 
 

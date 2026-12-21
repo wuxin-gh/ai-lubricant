@@ -14,7 +14,11 @@
    和原版撞名是正常的。只有渠道配了生效规则时才重算已跟踪行，否则保留库里的
    手工改名。
 7. 只搜索规则（search_only=True）：纯过滤条件，按**全量名**（含 owner/ 前缀，
-   未切）匹配，命中即保留该模型，不参与改名。
+   未切）匹配，不参与改名。
+8. 过滤准入分层：列表层条目之间是**或**（改名/只搜索/倍率任一命中即保留）；
+   **模版内部**多条规则是**且**（模版是一个复合条件，引用它 = 全部命中才算这
+   一个条目命中）。倍率也是普通过滤条目，参与「或」；「区间」这类联合语义
+   配进模版表达。统一判定入口 model_matches_filter_rules。
 """
 import pytest
 
@@ -23,7 +27,7 @@ from channel import (
     apply_model_id_rewrite_rules,
     compile_model_id_rewrite_rules,
     expand_model_id_rewrite_rules,
-    model_id_matches_search_rules,
+    model_matches_filter_rules,
     normalize_model_id_rewrite_rules,
     set_model_rule_template_cache,
     strip_model_owner_prefix,
@@ -282,85 +286,93 @@ def test_has_rules_follows_template_content():
     assert ch.has_model_id_rewrite_rules() is True
 
 
-# ── 落库判定：规则搜到就改名保留，撞名不让位 ───────────────────────────────
-def _resolve(channel_cfg, upstream_id, raw_model_id, rows, monkeypatch):
-    """按渠道配置与 provider_models 现状算出目标 model_id。"""
+# ── 落库判定：已入库行两名字都=库内值，规则只作用于新行 ──────────────────
+def _row_names(channel_cfg, upstream_id, tracked_rows, monkeypatch):
+    """按渠道配置与 provider_models 现状，算出这行的 (model_id, regex_model_id)。"""
     from rate_limiter import ModelClientPool
 
     pool = type("_Pool", (), {"channel": Channel("prov", channel_cfg)})()
     monkeypatch.setattr(ModelClientPool, "get_provider_pool", classmethod(lambda cls, name: pool))
-    return ModelClientPool._resolve_target_model_id(
+    rows = ModelClientPool._build_upstream_model_rows(
         "prov",
-        upstream_id,
-        raw_model_id,
-        {r["upstream_model_id"]: r["model_id"] for r in rows},
+        [{"id": upstream_id}],
+        {r["upstream_model_id"]: r["model_id"] for r in tracked_rows},
     )
+    assert len(rows) == 1
+    return rows[0]["model_id"], rows[0]["regex_model_id"]
 
 
-def test_tracked_row_follows_rules(monkeypatch):
-    """核心诉求：改一版规则，已入库的 xxx:free 跟着变成真实名字。"""
-    target = _resolve(
+def test_tracked_row_ignores_rules(monkeypatch):
+    """已入库行不被规则追溯改名：两个名字都取库内现名。"""
+    model_id, regex_model_id = _row_names(
         {"model_id_rewrite_rules": [_rule(r":free$")]},
         "acme/glm:free",
-        "acme/glm:free",
-        [{"upstream_model_id": "acme/glm:free", "model_id": "glm:free"}],
+        [{"upstream_model_id": "acme/glm:free", "model_id": "custom-kept"}],
         monkeypatch,
     )
-    assert target == "glm"
+    assert (model_id, regex_model_id) == ("custom-kept", "custom-kept")
 
 
-def test_tracked_row_keeps_manual_rename_without_rules(monkeypatch):
-    """没配规则时不重算：切前缀是默认形态，不能把手工改名冲回去。"""
-    target = _resolve(
+def test_tracked_row_always_keeps_manual_rename(monkeypatch):
+    """已入库行无论配没配规则，两个名字都是库内名——手填名不会被覆盖。"""
+    with_rules = _row_names(
+        {"model_id_rewrite_rules": [_rule(r":free$")]},
+        "acme/glm:free",
+        [{"upstream_model_id": "acme/glm:free", "model_id": "custom-kept"}],
+        monkeypatch,
+    )
+    assert with_rules == ("custom-kept", "custom-kept")
+
+    no_rules = _row_names(
         {},
-        "acme/kept",
         "acme/kept",
         [{"upstream_model_id": "acme/kept", "model_id": "custom-kept"}],
         monkeypatch,
     )
-    assert target == "custom-kept"
+    assert no_rules == ("custom-kept", "custom-kept")
 
 
-def test_new_model_always_uses_rewritten_name(monkeypatch):
-    target = _resolve(
+def test_new_model_split_between_two_names(monkeypatch):
+    """新行 + 配了规则：model_id 只切前缀，regex_model_id 才是套规则后的名字。"""
+    model_id, regex_model_id = _row_names(
         {"model_id_rewrite_rules": [_rule(r":free$")]},
-        "acme/new:free",
         "acme/new:free",
         [],
         monkeypatch,
     )
-    assert target == "new"
+    assert model_id == "new:free"
+    assert regex_model_id == "new"
+
+
+def test_new_model_without_rules_has_identical_names(monkeypatch):
+    """新行 + 没配规则：regex_model_id 退化回 model_id 的取值（切前缀），两列同值。"""
+    model_id, regex_model_id = _row_names(
+        {},
+        "acme/new:free",
+        [],
+        monkeypatch,
+    )
+    assert model_id == "new:free"
+    assert regex_model_id == "new:free"
 
 
 def test_regex_hit_renames_even_when_target_name_collides(monkeypatch):
-    """规则搜到的行照样改名，目标名被别的上游模型占着也不让位。
+    """新模型命中规则就改名，目标名被别的上游模型占着也不让位。
 
     渠道 model_id 只有普通索引、允许多个同名；deepseek-v4-flash-free 改名成
     deepseek-v4-flash 后和原版撞名是正常的，两行 upstream_model_id 不同各管各的。
     """
-    target = _resolve(
+    model_id, regex_model_id = _row_names(
         {"model_id_rewrite_rules": [_rule(r":free$")]},
         "acme/glm:free",
-        "acme/glm:free",
         [
-            {"upstream_model_id": "acme/glm:free", "model_id": "glm:free"},
             {"upstream_model_id": "acme/glm", "model_id": "glm"},  # 已占用目标名
         ],
         monkeypatch,
     )
-    assert target == "glm"
+    assert regex_model_id == "glm"
+    assert model_id == "glm:free"
 
-
-def test_idempotent_when_target_equals_own_current(monkeypatch):
-    """目标名就是自己这行的值：照常返回。"""
-    target = _resolve(
-        {"model_id_rewrite_rules": [_rule(r":free$")]},
-        "acme/glm:free",
-        "acme/glm:free",
-        [{"upstream_model_id": "acme/glm:free", "model_id": "glm"}],
-        monkeypatch,
-    )
-    assert target == "glm"
 
 
 # ── 只搜索规则：按全量名匹配的纯过滤条件 ───────────────────────────────────
@@ -369,14 +381,14 @@ def test_idempotent_when_target_equals_own_current(monkeypatch):
 # 该模型，不参与改名——名字沿用默认形态（切前缀 + 其它改写规则）。
 def test_search_only_rule_matches_full_name_with_owner_prefix():
     rules = [_rule(r"^deepseek-ai/deepseek-v4$", "", search_only=True)]
-    assert model_id_matches_search_rules("deepseek-ai/deepseek-v4", rules) is True
-    assert model_id_matches_search_rules("openai/gpt-4o", rules) is False
+    assert model_matches_filter_rules("deepseek-ai/deepseek-v4", None, rules) is True
+    assert model_matches_filter_rules("openai/gpt-4o", None, rules) is False
 
 
 def test_search_only_rule_uses_re_search_semantics():
     """命中口径与 re.sub 一致：pattern 在名字里出现即命中，不要求锚定。"""
     rules = [_rule(r"deepseek-v4", "", search_only=True)]
-    assert model_id_matches_search_rules("deepseek-ai/deepseek-v4-chat", rules) is True
+    assert model_matches_filter_rules("deepseek-ai/deepseek-v4-chat", None, rules) is True
 
 
 def test_search_only_rule_never_rewrites():
@@ -391,19 +403,19 @@ def test_search_rule_runs_alongside_rewrite_rules():
         _rule(r"^deepseek-ai/", "", search_only=True),
         _rule(r"^deepseek-", "ds-"),
     ]
-    assert model_id_matches_search_rules("deepseek-ai/deepseek-v4", rules) is True
+    assert model_matches_filter_rules("deepseek-ai/deepseek-v4", None, rules) is True
     assert apply_model_id_rewrite_rules("deepseek-ai/deepseek-v4", rules) == "ds-v4"
 
 
 def test_disabled_search_rule_ignored():
     rules = [_rule(r"x", "", search_only=True, enabled=False)]
-    assert model_id_matches_search_rules("x-model", rules) is False
+    assert model_matches_filter_rules("x-model", None, rules) is False
 
 
 def test_bad_search_regex_skipped_not_raised():
     """坏正则跳过该条不炸，后面的规则照常生效——口径与改写侧一致。"""
     rules = [_rule(r"[", "", search_only=True), _rule(r"ok", "", search_only=True)]
-    assert model_id_matches_search_rules("an-ok-model", rules) is True
+    assert model_matches_filter_rules("an-ok-model", None, rules) is True
 
 
 def test_search_only_counts_as_having_rules():
@@ -412,10 +424,10 @@ def test_search_only_counts_as_having_rules():
     assert ch.has_model_id_rewrite_rules() is True
 
 
-def test_channel_matches_search_rules_helper():
+def test_channel_matches_filter_rules_helper():
     ch = Channel("demo", {"model_id_rewrite_rules": [_rule(r"^1111/", "", search_only=True)]})
-    assert ch.matches_search_rules("1111/glm-5.2") is True
-    assert ch.matches_search_rules("2222/glm-5.2") is False
+    assert ch.matches_filter_rules("1111/glm-5.2") is True
+    assert ch.matches_filter_rules("2222/glm-5.2") is False
 
 
 def test_normalize_carries_search_only():
@@ -427,5 +439,98 @@ def test_normalize_carries_search_only():
 def test_search_rule_inside_template_expands():
     """模版里的只搜索规则照样就地展开生效（活引用）。"""
     set_model_rule_template_cache([{"id": "tpl", "name": "t", "rules": [_rule(r"^acme/", "", search_only=True)]}])
-    assert model_id_matches_search_rules("acme/glm", [_ref("tpl")]) is True
-    assert model_id_matches_search_rules("other/glm", [_ref("tpl")]) is False
+    assert model_matches_filter_rules("acme/glm", None, [_ref("tpl")]) is True
+    assert model_matches_filter_rules("other/glm", None, [_ref("tpl")]) is False
+
+
+# ── 过滤准入是或：任一条生效规则命中即保留 ─────────────────────────────────
+def test_multiple_search_rules_are_or():
+    """多条只搜索规则之间是或：任一条命中就保留（几类模型各一条规则的写法）。"""
+    rules = [
+        _rule(r"^deepseek-ai/", "", search_only=True),
+        _rule(r"glm", "", search_only=True),
+    ]
+    assert model_matches_filter_rules("deepseek-ai/deepseek-v4", None, rules) is True  # 第一条命中
+    assert model_matches_filter_rules("acme/glm-5.2", None, rules) is True             # 第二条命中
+    assert model_matches_filter_rules("openai/gpt-4o", None, rules) is False           # 都不命中
+
+
+def test_template_rules_are_and_group_or_between_templates():
+    """模版内部多条规则是且（模版是一个复合条件）；列表层单元之间是或。
+
+    引用模版 = 要求模版内全部规则命中；两个模版引用并存时任一整体命中即保留。
+    """
+    set_model_rule_template_cache([
+        {"id": "tpl", "name": "t",
+         "rules": [_rule(r"^acme/", "", search_only=True), _rule(r"glm", "", search_only=True)]},
+        {"id": "tpl2", "name": "t2",
+         "rules": [_rule(r"deepseek", "", search_only=True)]},
+    ])
+    single = [_ref("tpl")]
+    assert model_matches_filter_rules("acme/glm-5.2", None, single) is True   # 组内两条都命中
+    assert model_matches_filter_rules("acme/other", None, single) is False    # 只命中组内一条
+    assert model_matches_filter_rules("other/glm", None, single) is False     # 只命中组内另一条
+    both = [_ref("tpl"), _ref("tpl2")]
+    assert model_matches_filter_rules("acme/other", None, both) is False      # 模版1整体不命中
+    assert model_matches_filter_rules("deepseek-ai/deepseek-v4", None, both) is True  # 模版2命中（OR）
+
+
+def test_disabled_rule_does_not_constrain_and():
+    """停用的规则不参与「且」判定——关掉的那条形同不存在，不挡别的规则。"""
+    rules = [
+        _rule(r"^impossible$", "", search_only=True, enabled=False),
+        _rule(r"glm", "", search_only=True),
+    ]
+    assert model_matches_filter_rules("acme/glm-5.2", None, rules) is True
+
+
+def test_bad_search_regex_skipped_not_blocking_and():
+    """坏正则跳过该条（视为不设这条条件），不让它把全部模型挡掉。"""
+    rules = [_rule(r"[", "", search_only=True), _rule(r"glm", "", search_only=True)]
+    assert model_matches_filter_rules("acme/glm-5.2", None, rules) is True
+
+
+def test_name_rules_inline_entries_are_or():
+    """列表层内联条目之间是或：改名规则命中或只搜索命中，任一即保留。"""
+    rules = [
+        _rule(r"^deepseek-", "ds-"),
+        _rule(r"v4", "", search_only=True),
+    ]
+    assert model_matches_filter_rules("deepseek-v4", None, rules) is True    # 改名命中（搜索也命中）
+    assert model_matches_filter_rules("deepseek-v3", None, rules) is True    # 改名命中即可
+    assert model_matches_filter_rules("other-v4", None, rules) is True       # 只搜索命中即可
+    assert model_matches_filter_rules("other-v3", None, rules) is False      # 都不命中
+
+
+def test_name_rules_multiple_renames_are_or():
+    """多条改名规则之间是或：任一条匹配到就保留，改写链仍按序叠加。"""
+    rules = [
+        _rule(r"^deepseek-", "ds-"),
+        _rule(r"v4$", "4"),
+    ]
+    assert model_matches_filter_rules("deepseek-v4", None, rules) is True   # 链上两条都命中
+    assert model_matches_filter_rules("deepseek-v3", None, rules) is True   # 第一条命中
+    assert model_matches_filter_rules("other-v4", None, rules) is True      # 第二条命中
+    assert model_matches_filter_rules("other-v3", None, rules) is False     # 都不命中
+
+
+def test_no_rules_no_hit():
+    """没配任何生效过滤条目时返回 False——调用方按「没配」放行过滤维度。"""
+    assert model_matches_filter_rules("glm-5.2", None, []) is False
+    # 只有倍率条目：倍率 None 不命中 → 整体不命中（名称维度没条目可救）
+    assert model_matches_filter_rules("glm-5.2", None, [{"kind": "multiplier", "op": ">=", "value": 1.0}]) is False
+
+
+def test_name_rules_disabled_rule_does_not_constrain():
+    """停用的名称规则不参与「且」判定。"""
+    rules = [
+        _rule(r"^impossible", "X", enabled=False),
+        _rule(r"glm", "G"),
+    ]
+    assert model_matches_filter_rules("acme/glm-5.2", None, rules) is True
+
+
+def test_name_rules_bad_regex_skipped_not_blocking():
+    """改名链上的坏正则跳过该条，不挡后面的规则。"""
+    rules = [_rule(r"[", "X"), _rule(r"glm", "G")]
+    assert model_matches_filter_rules("acme/glm-5.2", None, rules) is True

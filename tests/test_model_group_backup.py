@@ -6,6 +6,7 @@ from fastapi import HTTPException
 import config
 import admin
 import main
+from llm.gateway import endpoints as _gw
 import model_catalog
 from rate_limiter import NoAvailableAccountError
 from db import PostgresClient
@@ -47,7 +48,7 @@ def test_backup_resolves_fresh_one_hop_and_uses_canonical_visited(monkeypatch):
     monkeypatch.setattr(main.model_catalog, "current_snapshot", current_snapshot)
     monkeypatch.setattr(main.config.Config, "resolve_model_group", classmethod(resolve))
     monkeypatch.setattr(main.config.Config, "get_model_group_response_model", classmethod(response_model))
-    monkeypatch.setattr(main, "_chat_with_retry_for_model", exhausted)
+    monkeypatch.setattr(_gw, "_chat_with_retry_for_model", exhausted)
 
     async def collect():
         with pytest.raises(NoAvailableAccountError):
@@ -72,7 +73,7 @@ def test_backup_logs_primary_rejection_detail(monkeypatch):
     monkeypatch.setattr(main.model_catalog, "current_snapshot", lambda: snapshot)
     monkeypatch.setattr(main.config.Config, "resolve_model_group", classmethod(resolve))
     monkeypatch.setattr(main.config.Config, "get_model_group_response_model", classmethod(lambda cls, model, snapshot=None: _async_return("")))
-    monkeypatch.setattr(main, "_chat_with_retry_for_model", exhausted)
+    monkeypatch.setattr(_gw, "_chat_with_retry_for_model", exhausted)
     monkeypatch.setattr(main.logger, "warning", warnings.append)
 
     async def collect():
@@ -110,7 +111,7 @@ def test_retry_exhaustion_advances_to_backup_group(monkeypatch):
     monkeypatch.setattr(main.model_catalog, "current_snapshot", lambda: snapshot)
     monkeypatch.setattr(main.config.Config, "resolve_model_group", classmethod(resolve))
     monkeypatch.setattr(main.config.Config, "get_model_group_response_model", classmethod(response_model))
-    monkeypatch.setattr(main, "_chat_with_retry_for_model", run_group)
+    monkeypatch.setattr(_gw, "_chat_with_retry_for_model", run_group)
 
     async def collect():
         return [chunk async for chunk in main._chat_with_retry("primary", [], False)]
@@ -139,7 +140,7 @@ def test_explicit_client_error_does_not_advance_to_backup_group(monkeypatch):
     monkeypatch.setattr(main.model_catalog, "current_snapshot", lambda: snapshot)
     monkeypatch.setattr(main.config.Config, "resolve_model_group", classmethod(resolve))
     monkeypatch.setattr(main.config.Config, "get_model_group_response_model", classmethod(lambda cls, model, snapshot=None: _async_return("")))
-    monkeypatch.setattr(main, "_chat_with_retry_for_model", run_group)
+    monkeypatch.setattr(_gw, "_chat_with_retry_for_model", run_group)
 
     async def collect():
         with pytest.raises(HTTPException) as exc:

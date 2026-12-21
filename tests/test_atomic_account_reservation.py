@@ -20,7 +20,10 @@ class _Provider:
         self.limits = SimpleNamespace()
 
     async def reserve_limits_with_decision(self, model_id, messages, context=None):
-        return await LimitManager.acquire_account(context["account_client"], model_id, messages)
+        return await LimitManager.acquire_account(
+            context["account_client"], model_id, messages,
+            is_test=bool((context or {}).get("is_test")),
+        )
 
     async def reserve_limits(self, model_id, messages, context=None):
         result = await self.reserve_limits_with_decision(model_id, messages, context)
@@ -226,8 +229,9 @@ def test_atomic_account_lua_checks_freeze_before_increment(monkeypatch):
     result = asyncio.run(RedisLimitBackend.reserve_account_limits(
         "account:p1:u1", "lease-1",
         freeze_key="limit:cooldown:p1:u1",
-        model_freeze_key="limit:model-tpm-freeze:m1",
+        model_freeze_key="limit:model-tpm-freeze:p1:m1",
         account_model_freeze_key="limit:cooldown:p1:u1:model:m1",
+        model_provider="p1",
         concurrent_limit=2, rpm_limit=3, rpd_limit=10,
     ))
 
@@ -276,16 +280,17 @@ def test_reserve_ledger_keys_are_window_scoped_and_reservation_scoped(monkeypatc
     result = asyncio.run(RedisLimitBackend.reserve_account_limits(
         "account:p1:u1", "lease-abc",
         freeze_key="limit:cooldown:p1:u1",
-        model_freeze_key="limit:model-tpm-freeze:m1",
+        model_freeze_key="limit:model-tpm-freeze:p1:m1",
         account_model_freeze_key="limit:cooldown:p1:u1:model:m1",
+        model_provider="p1",
         rpm_limit=5, model_id="m1", token_amount=100, tpm_limit=1000,
     ))
     wids = result["window_ids"]
     keys = captured["keys"]
     assert keys[1] == f"limit:reservation:v1:account:account:p1:u1:rpm:{wids['rpm']}"
     assert keys[7] == f"limit:reservation:v1:account:account:p1:u1:tpm:{wids['tpm']}"
-    # 模型 TPM 是跨账号共享窗口，key 里不含账号。
-    assert keys[10] == f"limit:reservation:v1:model:model:m1:tpm:{wids['model_tpm']}"
+    # 模型 TPM 是渠道级共享窗口（同渠道各账号共享），key 里含渠道、不含账号。
+    assert keys[10] == f"limit:reservation:v1:model:model:p1:m1:tpm:{wids['model_tpm']}"
     # reservation_id 作为 HASH member 传入，回滚/补差按它精确匹配。
     assert captured["args"][3] == "lease-abc"
 
@@ -306,8 +311,9 @@ def test_reserve_denies_token_overflow_when_flag_disabled(monkeypatch):
     result = asyncio.run(RedisLimitBackend.reserve_account_limits(
         "account:p1:u1", "lease-1",
         freeze_key="limit:cooldown:p1:u1",
-        model_freeze_key="limit:model-tpm-freeze:m1",
+        model_freeze_key="limit:model-tpm-freeze:p1:m1",
         account_model_freeze_key="limit:cooldown:p1:u1:model:m1",
+        model_provider="p1",
         model_id="m1", token_amount=500, tpm_limit=1000,
         allow_token_overflow=False,
     ))
@@ -338,8 +344,9 @@ def test_reserve_allows_token_overflow_by_default(monkeypatch):
     result = asyncio.run(RedisLimitBackend.reserve_account_limits(
         "account:p1:u1", "lease-1",
         freeze_key="limit:cooldown:p1:u1",
-        model_freeze_key="limit:model-tpm-freeze:m1",
+        model_freeze_key="limit:model-tpm-freeze:p1:m1",
         account_model_freeze_key="limit:cooldown:p1:u1:model:m1",
+        model_provider="p1",
         model_id="m1", token_amount=500, tpm_limit=1000,
     ))
     assert captured["args"][24] == 1
@@ -364,13 +371,14 @@ class _LedgerRedis:
 
     async def eval(self, script, keys=None, args=None):
         keys = keys or []
-        # 用脚本首命令粗略分派到对应实现。
-        head = script.strip()
-        if head.startswith("local freeze_ttl"):
+        # 用脚本里的唯一子串分派（三个脚本首行都是注释/相同结构，不能靠 startswith）：
+        # reserve 独有 ZREMRANGEBYSCORE；rollback 独有 local removed；reconcile 写 committed。
+        head = script
+        if "ZREMRANGEBYSCORE" in head:
             return self._reserve(keys, args)
-        if head.startswith("local removed"):
+        if "local removed" in head:
             return self._rollback(keys, args)
-        if head.startswith("local rid"):
+        if "'committed'" in head:
             return self._reconcile(keys, args)
         return None
 
@@ -503,8 +511,9 @@ def _make_reservation(redis, allow_overflow=True, token_amount=100):
     return asyncio.run(RedisLimitBackend.reserve_account_limits(
         "account:p1:u1", "lease-x",
         freeze_key="limit:cooldown:p1:u1",
-        model_freeze_key="limit:model-tpm-freeze:m1",
+        model_freeze_key="limit:model-tpm-freeze:p1:m1",
         account_model_freeze_key="limit:cooldown:p1:u1:model:m1",
+        model_provider="p1",
         model_id="m1", token_amount=token_amount,
         tpm_limit=1000, tph_limit=0, tpd_limit=0, model_tpm_limit=5000,
         allow_token_overflow=allow_overflow,
@@ -518,6 +527,7 @@ def test_rollback_removes_request_and_token_together(monkeypatch):
     asyncio.run(RedisLimitBackend.reserve_account_limits(
         "account:p1:u1", "lease-x",
         freeze_key="f", model_freeze_key="mf", account_model_freeze_key="amf",
+        model_provider="p1",
         rpm_limit=10, model_id="m1", token_amount=100, tpm_limit=1000,
         allow_token_overflow=True,
     ))
@@ -526,7 +536,7 @@ def test_rollback_removes_request_and_token_together(monkeypatch):
     assert int(fake._hget(acc["tpm"], "__total")) == 100
 
     rollback = asyncio.run(RedisLimitBackend.rollback_account_reservation(
-        "account:p1:u1", "m1", "lease-x", window_ids=wids,
+        "account:p1:u1", "m1", "lease-x", model_provider="p1", window_ids=wids,
     ))
     # 请求数与 token 一并退回，且不为负。
     assert rollback["removed"] >= 2
@@ -541,11 +551,13 @@ def test_rollback_isolates_by_reservation_id(monkeypatch):
     asyncio.run(RedisLimitBackend.reserve_account_limits(
         "account:p1:u1", "A",
         freeze_key="f", model_freeze_key="mf", account_model_freeze_key="amf",
+        model_provider="p1",
         model_id="m1", token_amount=100, tpm_limit=1000, allow_token_overflow=True,
     ))
     asyncio.run(RedisLimitBackend.reserve_account_limits(
         "account:p1:u1", "B",
         freeze_key="f", model_freeze_key="mf", account_model_freeze_key="amf",
+        model_provider="p1",
         model_id="m1", token_amount=100, tpm_limit=1000, allow_token_overflow=True,
     ))
     wids = RedisLimitBackend._reservation_window_ids(time.time())
@@ -553,7 +565,7 @@ def test_rollback_isolates_by_reservation_id(monkeypatch):
     assert int(fake._hget(tpm_key, "__total")) == 200
 
     asyncio.run(RedisLimitBackend.rollback_account_reservation(
-        "account:p1:u1", "m1", "A", window_ids=wids,
+        "account:p1:u1", "m1", "A", model_provider="p1", window_ids=wids,
     ))
     # A 的 100 退掉，B 的 100 留下
     assert int(fake._hget(tpm_key, "__total")) == 100
@@ -567,7 +579,7 @@ def test_rollback_idempotent_and_missing_is_noop(monkeypatch):
     wids = RedisLimitBackend._reservation_window_ids(time.time())
     # 从未预占：回退 no-op，不产生负数。
     r = asyncio.run(RedisLimitBackend.rollback_account_reservation(
-        "account:p1:u1", "m1", "never", window_ids=wids,
+        "account:p1:u1", "m1", "never", model_provider="p1", window_ids=wids,
     ))
     assert r["removed"] == 0
     tpm_key = RedisLimitBackend._account_ledger_keys("account:p1:u1", wids)["tpm"]
@@ -581,17 +593,18 @@ def test_reconcile_replaces_reserved_with_actual(monkeypatch):
     asyncio.run(RedisLimitBackend.reserve_account_limits(
         "account:p1:u1", "R",
         freeze_key="f", model_freeze_key="mf", account_model_freeze_key="amf",
+        model_provider="p1",
         model_id="m1", token_amount=100, tpm_limit=1000, model_tpm_limit=5000,
         allow_token_overflow=True,
     ))
     # 实际只用了 30：补差退掉 70
     asyncio.run(RedisLimitBackend.reconcile_account_reservation(
         "account:p1:u1", "m1", "R", 30,
-        account_tpm_limit=1000, model_tpm_limit=5000,
+        model_provider="p1", account_tpm_limit=1000, model_tpm_limit=5000,
         account_freeze_key="f", model_freeze_key="mf", window_ids=wids,
     ))
     tpm_key = RedisLimitBackend._account_ledger_keys("account:p1:u1", wids)["tpm"]
-    model_key = RedisLimitBackend._model_ledger_key("m1", wids["model_tpm"])
+    model_key = RedisLimitBackend._model_ledger_key("p1", "m1", wids["model_tpm"])
     assert int(fake._hget(tpm_key, "__total")) == 30
     assert int(fake._hget(model_key, "__total")) == 30
     assert fake._hget(tpm_key, "R") == "30"
@@ -600,7 +613,7 @@ def test_reconcile_replaces_reserved_with_actual(monkeypatch):
     # 重复 reconcile 相同 actual：delta=0，幂等
     asyncio.run(RedisLimitBackend.reconcile_account_reservation(
         "account:p1:u1", "m1", "R", 30,
-        account_tpm_limit=1000, model_tpm_limit=5000,
+        model_provider="p1", account_tpm_limit=1000, model_tpm_limit=5000,
         account_freeze_key="f", model_freeze_key="mf", window_ids=wids,
     ))
     assert int(fake._hget(tpm_key, "__total")) == 30
@@ -613,11 +626,12 @@ def test_reconcile_actual_above_reserved_top_up(monkeypatch):
     asyncio.run(RedisLimitBackend.reserve_account_limits(
         "account:p1:u1", "R",
         freeze_key="f", model_freeze_key="mf", account_model_freeze_key="amf",
+        model_provider="p1",
         model_id="m1", token_amount=100, tpm_limit=10000, allow_token_overflow=True,
     ))
     # 实际用了 250：补差加 150
     asyncio.run(RedisLimitBackend.reconcile_account_reservation(
-        "account:p1:u1", "m1", "R", 250 , window_ids=wids,
+        "account:p1:u1", "m1", "R", 250, model_provider="p1", window_ids=wids,
     ))
     tpm_key = RedisLimitBackend._account_ledger_keys("account:p1:u1", wids)["tpm"]
     assert int(fake._hget(tpm_key, "__total")) == 250
@@ -631,13 +645,14 @@ def test_reconcile_freezes_when_actual_pushes_over_limit(monkeypatch):
     asyncio.run(RedisLimitBackend.reserve_account_limits(
         "account:p1:u1", "R",
         freeze_key="f", model_freeze_key="mf", account_model_freeze_key="amf",
+        model_provider="p1",
         model_id="m1", token_amount=100, tpm_limit=1000, model_tpm_limit=5000,
         allow_token_overflow=True,
     ))
     # 真实用量 1200 > tpm_limit 1000：补差写入，同时冻结账号后续请求。
     result = asyncio.run(RedisLimitBackend.reconcile_account_reservation(
         "account:p1:u1", "m1", "R", 1200,
-        account_tpm_limit=1000, model_tpm_limit=5000,
+        model_provider="p1", account_tpm_limit=1000, model_tpm_limit=5000,
         account_freeze_key="f", model_freeze_key="mf", window_ids=wids,
     ))
     assert result["used"]["account_tpm"] == 1200
@@ -659,13 +674,182 @@ def test_tpm_lua_writes_freeze_before_return(monkeypatch):
 
     monkeypatch.setattr(RedisLimitBackend, "redis", staticmethod(lambda: FakeRedis()))
     result = asyncio.run(RedisLimitBackend.record_tpm_and_freeze(
-        account_key="account:p1:u1", model_id="m1", tokens=50, ttl_seconds=60,
+        account_key="account:p1:u1", model_provider="p1", model_id="m1", tokens=50, ttl_seconds=60,
         account_limit=100, model_limit=200,
         account_freeze_key="limit:cooldown:p1:u1",
-        model_freeze_key="limit:model-tpm-freeze:m1",
+        model_freeze_key="limit:model-tpm-freeze:p1:m1",
     ))
 
     assert "redis.call('SET', KEYS[3], 'tpm', 'EX', account_ttl)" in captured["script"]
     assert "redis.call('SET', KEYS[4], 'tpm', 'EX', model_ttl)" in captured["script"]
     assert result["account_used"] == 100
     assert result["model_used"] == 200
+
+
+# ==================== 测试/探测同样占并发（is_test / is_probe）====================
+
+def test_test_probe_reserve_flag_skips_freeze_and_index(monkeypatch):
+    """skip_freeze_checks=True：ARGV[32]=1 下传；三个冻结键 TTL 检查与可恢复索引
+    登记都必须被该标志门控（测试要能打到冻结账号，且不污染活跃预占索引）。"""
+    captured = {}
+
+    class FakeRedis:
+        prefix_key = "test"
+
+        async def eval(self, script, keys=None, args=None):
+            captured["script"] = script
+            captured["args"] = args
+            return [1, "", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    monkeypatch.setattr(RedisLimitBackend, "redis", staticmethod(lambda: FakeRedis()))
+    result = asyncio.run(RedisLimitBackend.reserve_account_limits(
+        "account:p1:u1", "lease-tp",
+        freeze_key="limit:cooldown:p1:u1",
+        model_freeze_key="limit:model-tpm-freeze:m1",
+        account_model_freeze_key="limit:cooldown:p1:u1:model:m1",
+        concurrent_limit=2, rpm_limit=5,
+        skip_freeze_checks=True,
+    ))
+
+    assert captured["args"][31] == 1
+    script = captured["script"]
+    # 门控必须先于冻结检查出现。
+    assert script.index("ARGV[32]") < script.index("TTL', KEYS[4]")
+    # 索引登记（SADD）也在门控之内。
+    assert script.index("ARGV[32]") < script.index("SADD', KEYS[12]")
+    assert result["allowed"] is True
+
+    # 默认（正常请求）不带门控标志 → ARGV[32]=0。
+    result2 = asyncio.run(RedisLimitBackend.reserve_account_limits(
+        "account:p1:u1", "lease-n",
+        freeze_key="limit:cooldown:p1:u1",
+        model_freeze_key="limit:model-tpm-freeze:m1",
+        account_model_freeze_key="limit:cooldown:p1:u1:model:m1",
+        concurrent_limit=2, rpm_limit=5,
+    ))
+    assert captured["args"][31] == 0
+    assert result2["allowed"] is True
+
+
+@pytest.mark.asyncio
+async def test_test_probe_occupies_and_releases_concurrency(monkeypatch):
+    """测试请求同样占每账号并发槽：满位时第二个测试被拒（不再照发不误），
+    测试结束释放槽位；且测试不写 RPM/TPM ledger。"""
+    occupied: set[str] = set()
+    reserve_calls: list[dict] = []
+
+    async def _reserve(cls, account_key, lease_id, *, concurrent_limit=0, rpm_limit=0, rpd_limit=0, **kwargs):
+        now = time.time()
+        reserve_calls.append({
+            "concurrent_limit": concurrent_limit,
+            "rpm_limit": rpm_limit,
+            "skip_freeze_checks": kwargs.get("skip_freeze_checks"),
+            "token_amount": kwargs.get("token_amount", 0),
+        })
+        if concurrent_limit > 0:
+            if len(occupied) >= concurrent_limit:
+                return {
+                    "allowed": False, "reason": "concurrent", "ttl": 0, "retry_after": 1,
+                    "concurrent_used": len(occupied), "lease_expires_at": 0,
+                    "window_ids": RedisLimitBackend._reservation_window_ids(now),
+                }
+            occupied.add(lease_id)
+        return {
+            "allowed": True, "reason": "", "ttl": 0,
+            "lease_expires_at": now + 900,
+            "window_ids": RedisLimitBackend._reservation_window_ids(now),
+        }
+
+    async def _release(cls, account_key, lease_id):
+        occupied.discard(lease_id)
+        return True
+
+    monkeypatch.setattr(RedisLimitBackend, "reserve_account_limits", classmethod(_reserve))
+    monkeypatch.setattr(RedisLimitBackend, "release_account_reservation", classmethod(_release))
+    monkeypatch.setattr(LimitManager, "_start_lease_renewal", classmethod(lambda cls, lease: None))
+
+    from rate_limiter import ModelClientPool
+    account = AccountClient(_Provider(), rpm_limit=7, concurrent_limit=1)
+    candidate = {"provider_name": "p1", "account_client": account, "routed_model": "m1", "route_info": {}}
+
+    first, first_decision = await ModelClientPool._try_reserve(candidate, [], is_test=True)
+    assert first is not None
+    assert first_decision is not None and first_decision.allowed
+    assert account._in_flight == 1
+    assert len(occupied) == 1
+    # 测试口径：并发照占，但 RPM/token 不预占、冻结键不检查。
+    assert reserve_calls[0]["concurrent_limit"] == 1
+    assert reserve_calls[0]["rpm_limit"] == 0
+    assert reserve_calls[0]["token_amount"] == 0
+    assert reserve_calls[0]["skip_freeze_checks"] is True
+
+    second, second_decision = await ModelClientPool._try_reserve(candidate, [], is_test=True)
+    assert second is None
+    assert second_decision.reason == "concurrent_limit"
+    assert account._in_flight == 1
+
+    await account.release()
+    assert account._in_flight == 0
+    assert occupied == set()
+    assert LimitManager._active_leases == {}
+
+
+@pytest.mark.asyncio
+async def test_probe_reservation_keeps_normal_quota_ledger_disabled_for_tests(monkeypatch):
+    """探测（is_probe）经 _try_reserve 走同一测试口径：只占并发。"""
+    occupied: set[str] = set()
+    seen: dict = {}
+
+    async def _reserve(cls, account_key, lease_id, *, concurrent_limit=0, **kwargs):
+        seen["skip_freeze_checks"] = kwargs.get("skip_freeze_checks")
+        seen["rpm_limit"] = kwargs.get("rpm_limit")
+        occupied.add(lease_id)
+        return {
+            "allowed": True, "reason": "", "ttl": 0,
+            "lease_expires_at": time.time() + 900,
+            "window_ids": RedisLimitBackend._reservation_window_ids(time.time()),
+        }
+
+    async def _release(cls, account_key, lease_id):
+        occupied.discard(lease_id)
+        return True
+
+    monkeypatch.setattr(RedisLimitBackend, "reserve_account_limits", classmethod(_reserve))
+    monkeypatch.setattr(RedisLimitBackend, "release_account_reservation", classmethod(_release))
+    monkeypatch.setattr(LimitManager, "_start_lease_renewal", classmethod(lambda cls, lease: None))
+
+    from rate_limiter import ModelClientPool
+    account = AccountClient(_Provider(), rpm_limit=3, concurrent_limit=2)
+    candidate = {"provider_name": "p1", "account_client": account, "routed_model": "m1", "route_info": {}}
+    reserved, _ = await ModelClientPool._try_reserve(candidate, [], is_probe=True)
+    assert reserved is not None
+    assert seen["skip_freeze_checks"] is True
+    assert seen["rpm_limit"] == 0
+    await account.release()
+    assert occupied == set()
+
+
+@pytest.mark.asyncio
+async def test_test_probe_lease_skips_ledger_settlement(monkeypatch):
+    """测试/探测 lease 成功/失败都不碰 ledger：reconcile 绝不把真实 usage 写进 TPM
+    （否则测试消耗配额甚至触线冻结），rollback 无账可退。"""
+    calls: list[str] = []
+
+    async def _no_backend_call(*args, **kwargs):
+        calls.append("called")
+        return None
+
+    monkeypatch.setattr(RedisLimitBackend, "reconcile_account_reservation", _no_backend_call)
+    monkeypatch.setattr(RedisLimitBackend, "rollback_account_reservation", _no_backend_call)
+    monkeypatch.setattr(RedisLimitBackend, "finalize_reservation", _no_backend_call)
+
+    subject = LimitSubject(provider="p1", account="u1", model="m1")
+    lease = LimitLease(subject, "lease-tp-1", test_probe=True)
+    assert await LimitManager.reconcile_account_reservation(lease, 9999) is None
+    assert lease.settled is True
+
+    lease2 = LimitLease(subject, "lease-tp-2", test_probe=True)
+    assert await LimitManager.rollback_account_reservation(lease2) is None
+    assert lease2.rolled_back is True
+
+    assert calls == []

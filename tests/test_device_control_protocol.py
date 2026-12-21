@@ -47,9 +47,15 @@ def test_protocol_limits_match_spec():
     assert protocol.SERVER_GRACE_MS == 5000
 
 
-def test_command_vocabulary_is_the_16_spec_commands():
-    """spec §8 的命令表。工具定义从这里派生，所以少一个就等于少一个 MCP 工具。"""
-    assert len(protocol.COMMANDS) == 16
+def test_command_vocabulary_is_the_16_spec_commands_plus_extensions():
+    """spec §8 的命令表 + 2 条无特权扩展（get_foreground_app/open_url）+ 安装/卸载
+    （install_apk / install_status / uninstall_app）。adb 独占命令
+    （shell/set_device_setting/grant_permission/push_file）已随 Android 纯 App
+    直连改造删除。
+    工具定义从这里派生，所以少一个就等于少一个 MCP 工具；与两端设备实现
+    （Android Capabilities / iOS caps.All）同步——加命令一次改五处。"""
+    # 18 v0 核心 + 3 安装/卸载 + 4 adb 独占（uninstall_app 已在基础里）+ 3 录屏 = 28。
+    assert len(protocol.COMMANDS) == 18 + 3 + 4 + 3
     assert "get_screen_state" in protocol.COMMANDS
     assert "tap" in protocol.COMMANDS
     assert "list_apps" in protocol.COMMANDS
@@ -57,11 +63,27 @@ def test_command_vocabulary_is_the_16_spec_commands():
     # 单独做能力门禁（spec §8）。
     assert {"press_back", "press_home", "press_recents"} <= set(protocol.COMMANDS)
     assert "press_back" not in protocol.PRESS_KEYS
+    # 无特权扩展：读前台 App（不占串行锁）+ 打开 URL（占锁，属变更类）。
+    assert "get_foreground_app" in protocol.COMMANDS
+    assert "open_url" in protocol.COMMANDS
+    # 安装/卸载：线上命令名仍是 install_apk（MCP 工具名是 install_app，插件层翻译）；
+    # install_status 保留在协议词汇表供网页控制台轮询。
+    # adb 独占（2026-11 恢复）+ 录屏三件（screen_record_status 只读）。
+    for cmd in ("shell", "set_device_setting", "grant_permission", "push_file",
+                "screen_record_start", "screen_record_stop", "screen_record_status"):
+        assert cmd in protocol.COMMANDS
+    assert protocol.SHELL_WHITELIST == frozenset({"pm", "settings", "input", "wm", "svc", "dumpsys"})
+    assert {"install_apk", "install_status", "uninstall_app"} <= set(protocol.COMMANDS)
+    # adb 独占命令 2026-11 恢复（App 自连 adb 127.0.0.1:5555 就绪才声明）。
 
 
-def test_read_only_commands_are_the_two_concurrency_safe_ones():
-    """spec §5：除这两个以外的命令都会改 UI 状态，设备必须串行执行。"""
-    assert protocol.READ_ONLY_COMMANDS == frozenset({"get_screen_state", "list_apps"})
+def test_read_only_commands_are_the_concurrency_safe_ones():
+    """spec §5：除这几个以外的命令都会改 UI 状态，设备必须串行执行。
+    get_foreground_app 只读一个 volatile 字段；install_status 读安装任务态，
+    与两个 v0 只读命令同等安全。"""
+    assert protocol.READ_ONLY_COMMANDS == frozenset(
+        {"get_screen_state", "list_apps", "get_foreground_app", "install_status", "screen_record_status"}
+    )
 
 
 def test_clamp_call_timeout_applies_default_and_cap():
@@ -224,14 +246,39 @@ def fake_redis(monkeypatch):
     return redis
 
 
+def test_bind_payload_round_trip(fake_redis):
+    """Android USB 认领：node_id+serial 随码携带，兑换时原样回来。"""
+    code, _ = _run(
+        store.mint_pairing_code_for_owner(
+            "uid-1", "我的手机", bind={"node_id": "node-1", "serial": "ABC123"},
+        )
+    )
+    payload = _run(store.redeem_pairing_code(code))
+    assert payload.owner_part == "owner:uid-1"
+    assert payload.label == "我的手机"
+    assert payload.bind == {"node_id": "node-1", "serial": "ABC123"}
+
+
+def test_legacy_owner_code_stays_pipe_format(fake_redis):
+    """无 bind 的码保持旧 pipe 格式（iOS 与迁移前签出的码 byte 兼容）。"""
+    code, _ = _run(store.mint_pairing_code_for_owner("uid-2", "旧手机"))
+    stored = next(iter(fake_redis.data.values()))
+    assert not str(stored).startswith("{")
+    payload = _run(store.redeem_pairing_code(code))
+    assert payload.owner_part == "owner:uid-2"
+    assert payload.label == "旧手机"
+    assert payload.bind == {}
+
+
 def test_mint_then_redeem_round_trip(fake_redis):
     """写用裸 key（覆写 set 自动加前缀）、读用完整 key（原生 getdel），
     两边必须指向同一物理 key。这个测试就是那个对称性的回归点。"""
     code, ttl = _run(store.mint_pairing_code(instance_id=42, label="我的手机"))
     assert ttl == store.PAIRING_CODE_TTL_SECONDS
-    owner_payload, label = _run(store.redeem_pairing_code(code))
-    assert owner_payload == "owner:42"
-    assert label == "我的手机"
+    payload = _run(store.redeem_pairing_code(code))
+    assert payload.owner_part == "owner:42"
+    assert payload.label == "我的手机"
+    assert payload.bind == {}
 
 
 def test_pairing_code_is_single_use(fake_redis):
@@ -246,8 +293,8 @@ def test_redeem_accepts_user_typed_variants(fake_redis):
     """用户可能漏了横线或用小写；归一化后应命中同一个码。"""
     code, _ = _run(store.mint_pairing_code(instance_id=9))
     typed = code.replace("-", "").lower()
-    owner_payload, _ = _run(store.redeem_pairing_code(typed))
-    assert owner_payload == "owner:9"
+    payload = _run(store.redeem_pairing_code(typed))
+    assert payload.owner_part == "owner:9"
 
 
 def test_redeem_unknown_code_raises_unknown(fake_redis):
@@ -287,4 +334,4 @@ def test_works_without_key_prefix(monkeypatch):
     redis = _FakeRedis(prefix_key=None)
     monkeypatch.setattr(store, "_redis", lambda: redis)
     code, _ = _run(store.mint_pairing_code(instance_id=3))
-    assert _run(store.redeem_pairing_code(code))[0] == "owner:3"
+    assert _run(store.redeem_pairing_code(code)).owner_part == "owner:3"

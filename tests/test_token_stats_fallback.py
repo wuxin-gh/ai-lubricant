@@ -71,6 +71,27 @@ def test_extract_client_session_context_accepts_alternate_client_headers():
     }
 
 
+def test_extract_client_session_context_accepts_deepseek_harness_session_header():
+    # DeepSeek Harness（dsh 0.2.x）发 x-deepseek-harness-session-id 标识一次会话；
+    # 不认这个头时 request_logs.session_id 恒为空（2026-12-06 用户实测请求头）。
+    assert main._extract_client_session_context({
+        "x-deepseek-harness-session-id": "session-a78cc4ee-3f51-4315-8ee5-c69aff519ddf",
+        "x-client-request-id": "req-1",
+    }) == {
+        "client_session_id": "session-a78cc4ee-3f51-4315-8ee5-c69aff519ddf",
+        "client_session_source": "x-deepseek-harness-session-id",
+        "client_request_id": "req-1",
+    }
+    # 已有客户端头仍优先，不能被 dsh 头覆盖。
+    assert main._extract_client_session_context({
+        "x-claude-code-session-id": "claude-session",
+        "x-deepseek-harness-session-id": "session-dsh",
+    }) == {
+        "client_session_id": "claude-session",
+        "client_session_source": "x-claude-code-session-id",
+    }
+
+
 def test_model_output_modalities_prefers_runtime_model_info(monkeypatch):
     monkeypatch.setattr(main.ModelClientPool, "get_model_info", lambda model: {"output_modalities": ["text", "image"]})
     assert asyncio.run(main._model_output_modalities("m1")) == ["text", "image"]

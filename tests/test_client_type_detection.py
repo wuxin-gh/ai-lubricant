@@ -113,3 +113,20 @@ def test_detects_workbuddy_from_x_codebuddy_request_marker():
 def test_generic_openai_client_does_not_become_workbuddy():
     headers = {"user-agent": "openai-python/1.0.0"}
     assert main._detect_client_type({}, headers, "/v1/chat/completions") == "openai"
+
+
+# DeepSeek Harness（dsh 0.2.2-rc.5）真实请求头里的 UA（2026-12-06 用户实测）。
+DSH_HEADERS = {
+    "user-agent": "deepseek-harness/0.2.2-rc.5 (+https://github.com/deepseek-ai/deepseek-harness) dsh-profile/desktop",
+    "x-deepseek-harness-session-id": "session-a78cc4ee-3f51-4315-8ee5-c69aff519ddf",
+}
+
+
+def test_detects_deepseek_harness_from_user_agent():
+    assert main._detect_client_type({}, DSH_HEADERS, "/v1/messages") == "deepseek-harness"
+
+
+def test_deepseek_harness_is_not_swallowed_by_other_client_rules():
+    # dsh 的 UA 同时含 "dsh-profile"，不能被任何具名规则误判成别的客户端。
+    headers = {"user-agent": "deepseek-harness/0.2.2-rc.5 dsh-profile/desktop"}
+    assert main._detect_client_type({}, headers, "/v1/chat/completions") == "deepseek-harness"

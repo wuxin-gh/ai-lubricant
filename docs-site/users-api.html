@@ -141,6 +141,7 @@
 <tr><td>5xx</td><td>上游或平台错误（<code>server_error</code> / <code>api_error</code>）</td><td>指数退避重试；持续 5xx 联系管理员查看请求日志。</td></tr>
 </tbody></table>
 <p>错误体遵循请求协议：OpenAI 路径返回 <code>{"error":{"message","type","code"}}</code>，Anthropic 路径返回 <code>{"type":"error","error":{...}}</code>。上下文超限等不可重试错误会被归一化，便于客户端统一处理。</p>
+<p>当所有候选账号均不可用时，响应仍为 HTTP 429，但 <code>error.code="40011"</code>、<code>error.message="系统异常，请稍后重试（错误码：40011）"</code>；可按 <code>40011</code> 定位此类选路失败。<code>error.kind="no_available_account"</code> 为历史兼容字段；该错误不附带 <code>Retry-After</code>，不建议立即自动重试。具体选路原因仅保留在服务端诊断信息中。</p>
 <div class="note"><strong>幂等与重试</strong>平台对单次请求只做一次限流预占，内部渠道重试不会重复计数。客户端侧建议使用 <code>Idempotency-Key</code> 或请求指纹避免上游重试导致重复副作用。</div>
 
 <h2 id="sdk">10. SDK 示例</h2>

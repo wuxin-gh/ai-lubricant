@@ -1,0 +1,26 @@
+{
+  "name": "req-mindmap",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Orca 插件：需求用例导图（React Flow 思维导图）",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "export:preview": "node --experimental-strip-types scripts/export-preview.mjs",
+    "typecheck": "node ../node_modules/typescript/bin/tsc -p ."
+  },
+  "dependencies": {
+    "@xyflow/react": "^12.6.0",
+    "d3-hierarchy": "^3.1.2",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/d3-hierarchy": "^3.1.7",
+    "@types/node": "^22.10.0",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.2"
+  }
+}

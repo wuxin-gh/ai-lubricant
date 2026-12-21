@@ -7,12 +7,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 # Ensure the worktree root is on sys.path so that
-# ``from agent.llm_bridge import LLMBridge`` resolves.
+# ``from agent_service_v2.llm_bridge import LLMBridge`` resolves.
 _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-from agent.llm_bridge import LLMBridge, LLMResponse, _LLMHttpError  # noqa: E402
+from agent_service_v2.llm_bridge import LLMBridge, LLMResponse, _LLMHttpError  # noqa: E402
 
 
 def _run(coro):
@@ -61,7 +61,7 @@ def _patch_aiohttp_post(monkeypatch, response):
     session.__aenter__ = AsyncMock(return_value=session)
     session.__aexit__ = AsyncMock(return_value=None)
 
-    import agent.llm_bridge as llm_bridge
+    import agent_service_v2.llm_bridge as llm_bridge
     monkeypatch.setattr(llm_bridge.LLMBridge, "_make_session", MagicMock(return_value=session))
     return session, post_ctx
 
@@ -171,7 +171,7 @@ def _make_session_closing_on_first_call_then_success(monkeypatch, responses):
         return post_ctx_ok
 
     session.post = MagicMock(side_effect=_post)
-    import agent.llm_bridge as llm_bridge
+    import agent_service_v2.llm_bridge as llm_bridge
     monkeypatch.setattr(llm_bridge.LLMBridge, "_make_session", MagicMock(return_value=session))
     return session
 
@@ -197,7 +197,7 @@ def test_chat_retries_network_exception_then_succeeds(monkeypatch):
         return post_ctx_ok
 
     session.post = MagicMock(side_effect=_post)
-    import agent.llm_bridge as llm_bridge
+    import agent_service_v2.llm_bridge as llm_bridge
     monkeypatch.setattr(llm_bridge.LLMBridge, "_make_session", MagicMock(return_value=session))
 
     retried: list[dict] = []
@@ -233,7 +233,7 @@ def test_chat_exhausted_retries_raises(monkeypatch):
                          __aexit__=AsyncMock(return_value=None))
 
     session.post = MagicMock(side_effect=_post)
-    import agent.llm_bridge as llm_bridge
+    import agent_service_v2.llm_bridge as llm_bridge
     monkeypatch.setattr(llm_bridge.LLMBridge, "_make_session", MagicMock(return_value=session))
     monkeypatch.setattr(llm_bridge.asyncio, "sleep", AsyncMock(return_value=None))
 
@@ -262,7 +262,7 @@ def test_chat_max_retries_zero_no_retry(monkeypatch):
                          __aexit__=AsyncMock(return_value=None))
 
     session.post = MagicMock(side_effect=_post)
-    import agent.llm_bridge as llm_bridge
+    import agent_service_v2.llm_bridge as llm_bridge
     monkeypatch.setattr(llm_bridge.LLMBridge, "_make_session", MagicMock(return_value=session))
 
     bridge = LLMBridge(_llm_config(max_retries=0), "m")
@@ -288,7 +288,7 @@ def test_chat_non_200_not_retried_at_bridge(monkeypatch):
         return post_ctx
 
     session.post = MagicMock(side_effect=_post)
-    import agent.llm_bridge as llm_bridge
+    import agent_service_v2.llm_bridge as llm_bridge
     monkeypatch.setattr(llm_bridge.LLMBridge, "_make_session", MagicMock(return_value=session))
 
     bridge = LLMBridge(_llm_config(max_retries=3), "m")
@@ -336,7 +336,7 @@ async def test_stream_chat_does_not_retry_after_first_yield(monkeypatch):
     session.__aenter__ = AsyncMock(return_value=session)
     session.__aexit__ = AsyncMock(return_value=None)
     session.post = MagicMock(return_value=post_ctx)
-    import agent.llm_bridge as llm_bridge
+    import agent_service_v2.llm_bridge as llm_bridge
     monkeypatch.setattr(llm_bridge.LLMBridge, "_make_session", MagicMock(return_value=session))
     monkeypatch.setattr(llm_bridge.asyncio, "sleep", AsyncMock(return_value=None))
 
@@ -429,7 +429,7 @@ def test_chat_non_stream_parses_reasoning(monkeypatch):
 
 
 def test_gateway_bridge_stream_parses_reasoning(monkeypatch):
-    from agent.llm_bridge import GatewayLLMBridge
+    from agent_service_v2.llm_bridge import GatewayLLMBridge
 
     async def gen():
         yield f"data: {json.dumps({'choices': [{'delta': {'reasoning_content': 'why'}}]})}\n\n"
@@ -550,7 +550,7 @@ def _install_fake_main(monkeypatch, *, generator, stream: bool, non_stream_resul
 
 
 def test_gateway_bridge_stream_parses_sse_content_and_tool_calls(monkeypatch):
-    from agent.llm_bridge import GatewayLLMBridge
+    from agent_service_v2.llm_bridge import GatewayLLMBridge
 
     async def gen():
         # 路由信息 dict 应被跳过；SSE 字符串按 OpenAI 增量解析。
@@ -584,7 +584,7 @@ def test_gateway_bridge_stream_parses_sse_content_and_tool_calls(monkeypatch):
 
 
 def test_gateway_bridge_chat_non_stream(monkeypatch):
-    from agent.llm_bridge import GatewayLLMBridge
+    from agent_service_v2.llm_bridge import GatewayLLMBridge
 
     async def gen():
         yield {"_last_route_info": {"provider": "p"}}
@@ -602,7 +602,7 @@ def test_gateway_bridge_chat_non_stream(monkeypatch):
 
 
 def test_gateway_bridge_fork_keeps_key_changes_model(monkeypatch):
-    from agent.llm_bridge import GatewayLLMBridge
+    from agent_service_v2.llm_bridge import GatewayLLMBridge
 
     bridge = GatewayLLMBridge(
         api_key="sk-gw", api_key_name="k", model="main-model",

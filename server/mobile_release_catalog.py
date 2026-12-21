@@ -14,11 +14,9 @@ from __future__ import annotations
 import asyncio
 import copy
 import datetime as _dt
-import json
 import os
 from typing import Any
 
-import aiohttp
 from loguru import logger
 
 from db import PostgresClient
@@ -26,8 +24,6 @@ from user_platform.marketplace import config as mp_config
 from user_platform.marketplace.validator import validate_mobile_release
 
 SNAPSHOT_KEY = "mobile_release_snapshot"
-MAX_FILE_BYTES = 256 * 1024
-FETCH_TIMEOUT_SECONDS = 20
 DEFAULT_SYNC_SECONDS = 600
 
 _lock = asyncio.Lock()
@@ -82,12 +78,6 @@ async def apply_release(release: dict[str, Any], *, publish: bool = True) -> dic
         await runtime_sync.publish(runtime_sync.EVENT_MOBILE_RELEASE, "__all__")
     logger.info("[mobile-release] applied market release version={}", _snapshot.get("version") or "(empty)")
     return copy.deepcopy(_snapshot)
-
-
-def _raw_url() -> str:
-    from user_platform.marketplace import urls
-
-    return urls.consumer_raw_url("mobile-releases/version.json")
 
 
 def select_android_asset(latest: dict[str, Any]) -> dict[str, Any] | None:
@@ -150,21 +140,20 @@ async def refresh(*, publish: bool = True) -> dict[str, Any]:
         return {"ok": False, "error": "移动端版本源未启用", **await get_latest_release()}
     async with _lock:
         try:
-            from providers.proxy_manager import get_proxy_manager
+            # 统一源模型：从 mobile-versions 模块绑定的源读 version.json（读严格，
+            # 失败即本轮失败、保留旧快照；404 语义与旧 raw 相同）。
+            from user_platform.marketplace import storage as mp_storage
+            from user_platform.marketplace.storage import StorageError
 
-            resp = await get_proxy_manager().request(
-                url=_raw_url(),
-                method="GET",
-                headers={"User-Agent": "ai-lubricant-mobile-release"},
-                timeout=aiohttp.ClientTimeout(total=FETCH_TIMEOUT_SECONDS),
-                proxy_config_id=mp_config.settings.proxy_id or None,
-            )
-            if resp.status != 200:
-                raise RuntimeError(f"version.json returned HTTP {resp.status}")
-            raw = await resp.read()
-            if len(raw) > MAX_FILE_BYTES:
-                raise RuntimeError(f"version.json exceeds {MAX_FILE_BYTES} bytes")
-            data = json.loads(raw.decode("utf-8"))
+            path = "mobile-releases/version.json"
+            factory = getattr(mp_storage, "module_storage", None)
+            inst = factory("mobile-versions") if factory is not None else mp_storage.meta_storage()
+            try:
+                data, _sha = await inst.read_json(path, use_cache=False)
+            except StorageError as exc:
+                raise RuntimeError(str(exc)) from exc
+            if not isinstance(data, dict):
+                raise RuntimeError("version.json 不是对象")
             # 与节点侧同口径：入仓资产按消费侧平台渲染绝对 download_url 再校验落库。
             from user_platform.marketplace import urls
 

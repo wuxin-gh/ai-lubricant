@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+import proxy_runtime
 import runtime_handlers
 from rate_limiter import ModelClientPool
 
@@ -62,10 +63,21 @@ def test_register_all_is_idempotent(monkeypatch):
 
     assert all(len(items) == 1 for items in handlers.values())
     assert reconcilers == [
+        proxy_runtime.refresh,
         runtime_handlers._reconcile_catalog,
         runtime_handlers._reconcile_providers,
+        runtime_handlers._reconcile_cooldowns,
+        runtime_handlers._reconcile_provider_models,
+        runtime_handlers._reconcile_api_keys,
         runtime_handlers._reconcile_main_config,
         runtime_handlers._reconcile_header_templates,
+        runtime_handlers._reconcile_model_rule_templates,
+        runtime_handlers._reconcile_limit_policies,
+        runtime_handlers._reconcile_channel_catalog,
+        runtime_handlers._reconcile_node_release,
+        runtime_handlers._reconcile_mobile_release,
+        runtime_handlers._reconcile_device_control_release,
+        runtime_handlers._reconcile_tokenizer_vocabs,
     ]
 
 

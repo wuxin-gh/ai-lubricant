@@ -24,10 +24,14 @@ scan (or the 30s top-up sweep), never lost. A CAS ``pending → pushing`` update
 on consume makes a row safe to enqueue more than once (restart re-scan, top-up
 sweep, in-memory queue) — only one consumer pushes.
 
-Storage is raw SQL over ``db.PostgresClient.pool`` (not Tortoise): this process
-and the node-server process both init ``PostgresClient`` but register different
-Tortoise models, so raw SQL is what lets one dispatcher serve both — same
-reasoning as :mod:`notify_dispatch`.
+Storage split: the **enqueue** side (:func:`emit_notification` writing an
+``mc_notify_outbox`` row) goes over the Tortoise ``user_platform`` connection so
+any process that init'd it — the main service **and** the standalone
+tunnel_server — can emit. The **delivery** side (worker: ``_consume_one`` /
+``_drain_pending`` / :mod:`notify_dispatch`) keeps raw SQL over
+``db.PostgresClient.pool``: it only ever runs in the main service (the worker is
+started from ``main.py``), and node-server enqueues through its own
+``shared_store`` rather than importing this module.
 """
 from __future__ import annotations
 
@@ -48,36 +52,52 @@ from .notify_dispatch import (
 
 # Event type → human title. Drives both the in-app notification title and the
 # IM push body header. Kept here (not in notify_dispatch._EVENT_TITLES) so the
-# new typed catalogue is the single source for the core domain.
+# new typed catalogue is the single source for the core domain. 与
+# notify_service.NOTIFY_EVENT_TYPES 对齐：只收录真有发射点的事件。
 _EVENT_TITLES = {
-    # account
-    "account.frozen": "账号已冻结",
-    "account.unfrozen": "账号已解冻",
-    "account.created": "账号新增",
-    "account.init_failed": "账号初始化失败",
-    "account.logged_out": "账号已退登",
-    # channel
+    # ── 供应商账号 ──
+    "account.frozen": "供应商账号已冻结",
+    "account.credential_invalid": "供应商账号凭证已失效",
+    "account.quota_exhausted": "供应商账号额度已用尽",
+    "account.created": "供应商账号新增",
+    "account.init_failed": "供应商账号初始化失败",
+    "account.logged_out": "供应商账号已退登",
+    # ── 供应商 ──
     "channel.frozen": "渠道已冻结",
     "channel.created": "渠道已创建",
-    # api key
+    # ── 模型（自动拉取）──
+    "model.added": "模型已新增",
+    "model.removed": "模型已下线",
+    # ── 密钥 ──
     "api_key.created": "密钥已创建",
     "api_key.modified": "密钥已修改",
     "api_key.usage_threshold": "密钥用量已达阈值",
-    # model / node / security
-    "model.new": "发现新模型",
-    "node.new_version": "节点有新版本",
+    # ── 节点 ──
     "node.online": "节点已上线",
+    # ── 版本发布 ──
+    "node.new_version": "节点有新版本",
+    "server.new_version": "服务端有新版本",
+    "mobile.new_version": "移动端有新版本",
+    "device_control.new_version": "设备控制有新版本",
+    # ── iOS 设备与签名 ──
+    "ios.wda.auto_renew_failed": "iOS 签名自动续期失败",
+    "ios.wda.apple_session_expired": "Apple ID 会话已过期",
+    # ── 市场 ──
+    "marketplace.publish_failed": "市场发布失败",
+    # ── 安全 ──
     "security.warning": "安全告警",
-    # system
+    # ── 系统 ──
     "log.cleanup_done": "日志清理完成",
     "log.cleanup_failed": "日志清理失败",
-    # task (user-side)
+    # ── 任务（用户侧）──
     "task.created": "任务已创建",
     "task.ended": "任务已结束",
-    "task.failed": "任务失败",
-    "task.paused": "任务暂停",
-    "task.idle": "任务停留",
-    "task.deleted": "任务已删除",
+    "task.paused": "任务已暂停",
+    # ── 域名解析 ──
+    "ddns.changed": "DDNS 解析变更",
+    "ddns.failed": "DDNS 同步失败",
+    # ── 工作流 ──
+    "workflow.run_failed": "定时工作流运行失败",
 }
 
 _MAX_TEXT = 2000
@@ -88,6 +108,10 @@ _TOPUP_INTERVAL = 30  # seconds between pending re-scans (drain catch-up + crash
 # event binds a channel of this kind. Everything else is an outbound HTTP POST.
 NOTIFY_CENTER_KIND = "notify_center"
 MOBILE_PUSH_KIND = "mobile_push"
+# 平台 Bot（统一接收端）：target_id = mc_bots.id（微信/飞书/任意注册通道）。
+# 投递 = bots.framework.deliver_notification → 注册表通道 send_text；新增通道
+# 无需改动这里。
+BOT_KIND = "bot"
 
 _PENDING_BG: set[asyncio.Task] = set()
 
@@ -529,6 +553,30 @@ async def _consume_one(outbox_id: Any) -> None:
                 logs.append((channel_id, "failed", error))
                 logger.info("[notify] outbox {} mobile push failed: {}", outbox_id, error)
             continue
+        if kind == BOT_KIND:
+            # 平台 Bot 推送（统一接收端）：target_id = mc_bots.id；投递走 Bot 框架
+            # → 注册表通道 send_text。无对端/凭据失效 = skipped/failed——
+            # send-log 据实记录，其它渠道继续。
+            try:
+                from .models_bot import Bot
+                from .bots import framework as bot_framework
+
+                bot = await Bot.get_or_none(id=str(ch.get("target_id") or ""))
+                if bot is None:
+                    logs.append((channel_id, "failed", "bot not found (target_id 无效)"))
+                else:
+                    push_status, push_error = await bot_framework.deliver_notification(
+                        bot,
+                        title=str(envelope.get("title") or ""),
+                        message=text,
+                    )
+                    logs.append((channel_id, push_status, push_error))
+            except Exception as exc:  # noqa: BLE001
+                status = "failed"
+                error = str(exc) or exc.__class__.__name__
+                logs.append((channel_id, "failed", error))
+                logger.info("[notify] outbox {} bot push failed: {}", outbox_id, error)
+            continue
         if not webhook_url:
             logs.append((channel_id, "failed", "channel has no webhook_url"))
             continue
@@ -648,8 +696,6 @@ async def emit_notification(
     the push template variables. Returns the outbox id (or None if the DB is
     unreachable). Never raises.
     """
-    from db import PostgresClient
-
     params = dict(params or {})
     # Severity is part of the event envelope as well as the in-app row. Keeping
     # it in outbox params lets a configured ``trigger_condition.type=severity``
@@ -670,21 +716,36 @@ async def emit_notification(
 
     oid = uuid.uuid4()
     try:
-        if PostgresClient.pool is not None:
-            async with PostgresClient.pool.acquire() as conn:
-                await conn.execute(
-                    "INSERT INTO mc_notify_outbox "
-                    "(id, notification_id, event_type, params, envelope, owner_type, owner_id, status) "
-                    "VALUES ($1, NULL, $2, $3::jsonb, $4::jsonb, $5, $6, 'pending')",
-                    oid,
-                    event_type[:64],
-                    json.dumps(params, ensure_ascii=False),
-                    json.dumps(envelope, ensure_ascii=False),
-                    owner_type[:16],
-                    _maybe_uuid(owner_id),
-                )
-            if _initialized.is_set() and _queue is not None:
-                await _queue.put(str(oid))
+        # The outbox INSERT goes over the *Tortoise* `user_platform` connection
+        # rather than `db.PostgresClient.pool`. Both the main service and the
+        # standalone tunnel_server init that connection (the same one DDNS
+        # tables read/write), so `emit_notification` works in either process —
+        # tunnel_server has no `PostgresClient` pool at all, and the old
+        # `if pool is not None` guard silently dropped its outbox rows.
+        # `$n` placeholders + `::jsonb` are the asyncpg dialect Tortoise
+        # inherits (same style as `tunnel_notify.notify_tunnel_changed`), so the
+        # statement is byte-for-byte what the asyncpg pool executed.
+        # The *delivery* side (`_consume_one` / `_drain_pending` /
+        # `notify_dispatch`) still runs only in the main service worker and
+        # keeps `PostgresClient.pool`.
+        from tortoise import Tortoise
+
+        conn = Tortoise.get_connection("user_platform")
+        await conn.execute_query(
+            "INSERT INTO mc_notify_outbox "
+            "(id, notification_id, event_type, params, envelope, owner_type, owner_id, status) "
+            "VALUES ($1, NULL, $2, $3::jsonb, $4::jsonb, $5, $6, 'pending')",
+            [
+                oid,
+                event_type[:64],
+                json.dumps(params, ensure_ascii=False),
+                json.dumps(envelope, ensure_ascii=False),
+                owner_type[:16],
+                _maybe_uuid(owner_id),
+            ],
+        )
+        if _initialized.is_set() and _queue is not None:
+            await _queue.put(str(oid))
     except Exception:  # noqa: BLE001
         logger.exception("[notify] insert outbox failed for {}", event_type)
     return str(oid)
@@ -694,6 +755,36 @@ def emit_notification_background(*args: Any, **kwargs: Any) -> None:
     """Fire-and-forget :func:`emit_notification` for hook sites that must not block."""
     try:
         task = asyncio.ensure_future(emit_notification(*args, **kwargs))
+        _PENDING_BG.add(task)
+        task.add_done_callback(_PENDING_BG.discard)
+    except RuntimeError:
+        logger.debug("[notify] no running loop; skipped")
+
+
+async def emit_supplier_event(event_type: str, provider_name: str, **kwargs: Any) -> None:
+    """供应商事件双投递：平台一份（管理端铃铛）+ 渠道 owner 一份（用户控制台铃铛）。
+
+    这类事件（账号凭证失效/额度耗尽、模型增删）两端都要能配订阅（目录里
+    ``owner_scope='both'``），所以产生侧同时发两条 outbox：
+    - ``owner_type='platform'``：管理端通知中心 + webhook；
+    - ``owner_type='user', owner_id=渠道 owner_user_id``：用户控制台通知中心 + App 推送。
+    渠道无归属（管理员建/历史行 owner_user_id 为空）时只发平台那条，不报错。
+    """
+    await emit_notification(event_type, owner_type="platform", **kwargs)
+    try:
+        from db import PostgresClient
+
+        owner = await PostgresClient.get_provider_owner_user_id(provider_name)
+    except Exception:  # noqa: BLE001 — owner 查询失败不影响平台那条
+        owner = None
+    if owner:
+        await emit_notification(event_type, owner_type="user", owner_id=owner, **kwargs)
+
+
+def emit_supplier_event_background(event_type: str, provider_name: str, **kwargs: Any) -> None:
+    """Fire-and-forget :func:`emit_supplier_event`。无运行 loop 时静默跳过。"""
+    try:
+        task = asyncio.ensure_future(emit_supplier_event(event_type, provider_name, **kwargs))
         _PENDING_BG.add(task)
         task.add_done_callback(_PENDING_BG.discard)
     except RuntimeError:

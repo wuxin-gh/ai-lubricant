@@ -41,8 +41,10 @@ _MOBILE_RELEASE_SCHEMA_LEGACY = "model-api.mobile-release/v1"
 # 设备控制 App 发行：与 mobile 同骨架但独立模块与 schema（被控端 vs 控制端）
 _DEVICE_CONTROL_VERSION_SCHEMA = "ai-lubricant.device-control-version/v1"
 _DEVICE_CONTROL_RELEASE_SCHEMA = "ai-lubricant.device-control-release/v1"
-# 服务端自身发行：无二进制资产（一版 = 一个 git tag），manifest 只记 tag/备注。
+# 服务端自身发行：一个自包含升级包（主仓 + 两个子模块 + VERSION），
+# 放主仓 ai-lubricant 自己的 Release，不另建发行仓。
 _SERVER_VERSION_SCHEMA = "ai-lubricant.server-version/v1"
+_SERVER_RELEASE_SCHEMA = "ai-lubricant.server-release/v1"
 _CHANNEL_TEMPLATE_SCHEMA = "ai-lubricant.channel-template/v1"
 _CHANNEL_TEMPLATE_SCHEMA_LEGACY = "model-api.channel-template/v1"
 _CHANNEL_ICON_KEYS = {
@@ -178,6 +180,28 @@ def validate_repo_path(value: Any, *, prefix: str) -> str:
     return ""
 
 
+def has_storage_key(asset: Any) -> bool:
+    """asset 是否携带非 github 后端的存储寻址字段（``storage_key`` 非空）。"""
+    return bool(str((asset or {}).get("storage_key") or "").strip())
+
+
+def validate_storage_key(asset: Any, *, field: str = "storage_key") -> str:
+    """校验 ``storage_key`` 为安全相对路径，返回错误消息（空串 = 通过）。
+
+    与 repo_path 同级的存储真相（zone 内相对 key，如
+    ``node-releases/<版本>/files/<文件>``）：绝不允许绝对路径、``..`` 逃逸或
+    反斜杠（Windows 分隔符统一拒绝，后端按 POSIX key 寻址）。
+    """
+    path = str((asset or {}).get(field) or "").strip()
+    if not path:
+        return f"{field} 不能为空"
+    if path.startswith("/") or "\\" in path or ".." in path.split("/") or path != path.strip():
+        return f"{field} 必须是不含 .. 与反斜杠的相对路径"
+    if not _REPO_PATH_RE.match(path):
+        return f"{field} 只能包含字母、数字、点、下划线、连字符和斜杠"
+    return ""
+
+
 # 通用 Runtime 包：JS runtime 平台无关（节点用宿主 Node.js 跑 dist/cli.js），
 # 只打一份 node-runtime.tar.gz，不再按 (os, arch) 出 6 份重复归档。
 # 旧命名 agent-compose-runtime-<os>-<arch>.tar.gz 仍识别（存量市场仓库兼容），
@@ -237,13 +261,18 @@ def validate_node_assets(assets: Any) -> list[str]:
             if asset.get(key) != ident[key]:
                 errors.append(f"assets[{index}].{key} 与文件名不一致（应为 {ident[key]}）")
         # 入仓资产（repo_path）免 download_url 必填：绝对地址由消费侧按平台渲染。
-        # 旧资产（GitHub Release 直链时代）仍要求 download_url。
+        # 旧资产（GitHub Release 直链时代）仍要求 download_url；非 github 后端
+        # 资产（storage_key）同样免——消费地址由消费侧按中转/直链约定渲染。
         repo_path = str(asset.get("repo_path") or "").strip()
         if repo_path:
             path_error = validate_repo_path(repo_path, prefix="node-releases/")
             if path_error:
                 errors.append(f"assets[{index}].{path_error}")
-        if not repo_path and not is_https_url(asset.get("download_url")):
+        if has_storage_key(asset):
+            path_error = validate_storage_key(asset)
+            if path_error:
+                errors.append(f"assets[{index}].{path_error}")
+        if not repo_path and not has_storage_key(asset) and not is_https_url(asset.get("download_url")):
             errors.append(f"assets[{index}].download_url 必须是 HTTPS URL")
         elif is_https_url(asset.get("download_url")):
             query = _url_query(asset.get("download_url"))
@@ -345,13 +374,18 @@ def validate_mobile_assets(assets: Any) -> list[str]:
             errors.append(f"assets[{index}].platform 与文件名不一致（应为 {ident['platform']}）")
         if asset.get("format") != ident["format"]:
             errors.append(f"assets[{index}].format 与文件名不一致（应为 {ident['format']}）")
-        # 与节点侧同口径：入仓资产（repo_path）免 download_url 必填，旧资产仍要求。
+        # 与节点侧同口径：入仓资产（repo_path）免 download_url 必填，旧资产仍要求；
+        # 非 github 后端资产（storage_key）同样免。
         repo_path = str(asset.get("repo_path") or "").strip()
         if repo_path:
             path_error = validate_repo_path(repo_path, prefix="mobile-releases/")
             if path_error:
                 errors.append(f"assets[{index}].{path_error}")
-        if not repo_path and not is_https_url(asset.get("download_url")):
+        if has_storage_key(asset):
+            path_error = validate_storage_key(asset)
+            if path_error:
+                errors.append(f"assets[{index}].{path_error}")
+        if not repo_path and not has_storage_key(asset) and not is_https_url(asset.get("download_url")):
             errors.append(f"assets[{index}].download_url 必须是 HTTPS URL")
         elif is_https_url(asset.get("download_url")):
             query = _url_query(asset.get("download_url"))
@@ -476,7 +510,11 @@ def validate_device_control_assets(assets: Any) -> list[str]:
             path_error = validate_repo_path(repo_path, prefix="device-control-releases/")
             if path_error:
                 errors.append(f"assets[{index}].{path_error}")
-        if not repo_path and not is_https_url(asset.get("download_url")):
+        if has_storage_key(asset):
+            path_error = validate_storage_key(asset)
+            if path_error:
+                errors.append(f"assets[{index}].{path_error}")
+        if not repo_path and not has_storage_key(asset) and not is_https_url(asset.get("download_url")):
             errors.append(f"assets[{index}].download_url 必须是 HTTPS URL")
         elif is_https_url(asset.get("download_url")):
             query = _url_query(asset.get("download_url"))
@@ -500,6 +538,74 @@ def validate_device_control_assets(assets: Any) -> list[str]:
         if ident["platform"] in seen:
             errors.append(f"assets[{index}] 与其他资产重复（platform）")
         seen.add(ident["platform"])
+    return errors
+
+
+def validate_server_assets(assets: Any) -> list[str]:
+    """校验服务端升级包 assets。
+
+    与移动端/设备控制同构，但只有一个包（不分平台/架构），所以去重按 filename。
+    """
+    errors: list[str] = []
+    if not isinstance(assets, list) or not assets:
+        errors.append("assets 必须是非空数组")
+        return errors
+    seen: set[str] = set()
+    for index, asset in enumerate(assets):
+        if not isinstance(asset, dict):
+            errors.append(f"assets[{index}] 必须是对象")
+            continue
+        filename = _text(asset.get("filename"))
+        if not filename:
+            errors.append(f"assets[{index}].filename 必填")
+            continue
+        # 非 github 后端资产（storage_key）免 HTTPS download_url 必填。
+        if has_storage_key(asset):
+            path_error = validate_storage_key(asset)
+            if path_error:
+                errors.append(f"assets[{index}].{path_error}")
+        if not has_storage_key(asset) and not is_https_url(asset.get("download_url")):
+            errors.append(f"assets[{index}].download_url 必须是 HTTPS URL")
+        else:
+            query = _url_query(asset.get("download_url"))
+            if query:
+                leaked = [k for k in query if any(needle in k.lower() for needle in _FORBIDDEN_QUERY_KEYS)]
+                if leaked:
+                    errors.append(
+                        f"assets[{index}].download_url 不得携带可能含 token 的 query 字段: "
+                        f"{sorted(set(leaked))}"
+                    )
+        digest = asset.get("digest")
+        if not digest or not _DIGEST_RE.match(str(digest)):
+            errors.append(f"assets[{index}].digest 必须是 sha256: 加 64 位十六进制")
+        size = asset.get("size_bytes")
+        if not isinstance(size, int) or size <= 0:
+            errors.append(f"assets[{index}].size_bytes 必须是正整数")
+        if filename in seen:
+            errors.append(f"assets[{index}] 与其他资产重复（filename）")
+        seen.add(filename)
+    return errors
+
+
+def validate_server_release(data: Any) -> list[str]:
+    """校验 server-releases/version.json（消费侧读的那份）。"""
+    if not isinstance(data, dict):
+        return ["version.json 必须是一个对象"]
+    errors: list[str] = []
+    if data.get("schema") != _SERVER_RELEASE_SCHEMA:
+        errors.append(f'schema 必须为 "{_SERVER_RELEASE_SCHEMA}"')
+    version = _text(data.get("version"))
+    if not version:
+        errors.append("version 必填")
+    elif not _is_server_version(version):
+        errors.append("version 必须是日期串（如 v260912 / 260912）或 semver")
+    if not _text(data.get("version_notes")):
+        errors.append("version_notes 必填")
+    if not is_https_url(data.get("download_url")):
+        errors.append("download_url 必须是 HTTPS URL")
+    forbidden = _find_forbidden_key(data)
+    if forbidden:
+        errors.append(f"version.json 禁止携带敏感或本地字段: {forbidden}")
     return errors
 
 
@@ -748,9 +854,9 @@ def validate_manifest(module: str, manifest: Any) -> list[str]:
             errors.append(f"设备控制 App 版本禁止携带敏感或本地字段: {forbidden}")
 
     elif module == "server-versions":
-        # 服务端版本与另三条线的本质差异：没有二进制资产。一版 = 一个 git tag，
-        # 部署机 clone 该 tag 即得全套代码（前端 dist 已随库发布）。因此这里校验
-        # 的是「tag 指向的发布物」，不是文件清单。
+        # 与另三条发行线同构：一个升级包（tar.gz）挂 GitHub Release，manifest 记
+        # download_url + digest + size。包由 publish 脚本在打 tag 时产出（VERSION
+        # 在打包时就写进去），管理方像创建节点版本一样上传。
         if manifest.get("kind") != "server_app_version":
             errors.append('server-versions 模块的 kind 必须为 "server_app_version"')
         if manifest.get("schema") != _SERVER_VERSION_SCHEMA:
@@ -764,16 +870,20 @@ def validate_manifest(module: str, manifest: Any) -> list[str]:
             errors.append('status 必须为 "draft" 或 "published"')
         if not _text(manifest.get("version_notes")):
             errors.append("version_notes 必填")
-        # release_tag 是升级动作的实际输入（部署机 git checkout 它），必须显式给出
-        # 且与 version 同源——少了它升级链路无从下手，前端也不该靠 version 拼 tag。
-        release_tag = _text(manifest.get("release_tag"))
-        if not release_tag:
-            errors.append("release_tag 必填（升级时部署机 checkout 的 git 标签）")
-        elif not _RELEASE_TAG_RE.match(release_tag):
-            errors.append("release_tag 只能包含字母、数字、点、下划线、连字符和斜杠")
-        repo_url = _text(manifest.get("repo_url"))
-        if repo_url and not is_https_url(repo_url):
-            errors.append("repo_url 必须是 HTTPS URL")
+        errors.extend(validate_server_assets(manifest.get("assets")))
+        # 顶层 download_url 是升级卡片与宿主执行器的直接输入，必须给（URL 模式
+        # 与文件模式都会填）。与 assets 同口径：禁止带 token/sig 等凭据 query
+        # （会过期，且把凭据写进市场仓）。
+        if not is_https_url(manifest.get("download_url")):
+            errors.append("download_url 必须是 HTTPS URL（升级包下载地址）")
+        else:
+            query = _url_query(manifest.get("download_url"))
+            if query:
+                leaked = [k for k in query if any(needle in k.lower() for needle in _FORBIDDEN_QUERY_KEYS)]
+                if leaked:
+                    errors.append(
+                        f"download_url 不得携带可能含 token 的 query 字段: {sorted(set(leaked))}"
+                    )
         forbidden = _find_forbidden_key(manifest)
         if forbidden:
             errors.append(f"服务端版本禁止携带敏感或本地字段: {forbidden}")

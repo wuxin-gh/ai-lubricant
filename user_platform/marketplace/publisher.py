@@ -27,13 +27,14 @@ from typing import Any
 from loguru import logger
 
 from . import config as mp_config
-from .github import MarketplaceGitHub
+from .storage import MarketStorage
 from .render import (
     render_device_control_release,
     render_index,
     render_marker,
     render_mobile_release,
     render_node_release,
+    render_server_release,
 )
 from .validator import item_path, index_path, safe_item_id
 
@@ -42,6 +43,7 @@ MARKER_PATH = "marketplace.json"
 NODE_RELEASE_PATH = "node-releases/version.json"
 MOBILE_RELEASE_PATH = "mobile-releases/version.json"
 DEVICE_CONTROL_RELEASE_PATH = "device-control-releases/version.json"
+SERVER_RELEASE_PATH = "server-releases/version.json"
 
 _WAKE_POLL_SECONDS = 1.0        # enqueue 唤醒之外的兜底轮询
 _STALE_REQUEUE_SECONDS = 60.0   # stale pushing 检查周期
@@ -59,8 +61,11 @@ def _module_lock(module: str) -> asyncio.Lock:
     return lock
 
 
-def _client() -> MarketplaceGitHub:
-    return MarketplaceGitHub(mp_config.settings)
+def _client() -> MarketStorage:
+    """meta zone 主源（走存储注册表）。P0 绑定恒为 github，行为不变。"""
+    from . import storage as mp_storage
+
+    return mp_storage.meta_storage()
 
 
 async def worker_loop() -> None:
@@ -219,8 +224,15 @@ async def publish_module(module: str, jobs: list[dict]) -> tuple[str, str]:
                 await _release_jobs_to_pending(jobs)
                 return "requeued", ""
             try:
-                client = _client()
-                await _publish_module_locked(store, client, module, jobs)
+                # 统一源模型：按模块绑定的源发布，再用该源 id 驱动镜像复制。
+                # 模块级 _client() 保留给既有调用面；publish_module 直接走 module_storage。
+                from .storage import module_source_id, module_storage
+                from .storage_mirror import MirroringStorage
+
+                source_id = module_source_id(module)
+                client = module_storage(module)
+                client = MirroringStorage(client, source_id)
+                await _publish_module_locked(store, client, module, jobs, source_id=source_id)
                 return "ok", ""
             finally:
                 try:
@@ -243,8 +255,43 @@ async def _release_jobs_to_pending(jobs: list[dict]) -> None:
         await store.requeue_claimed(ids)
 
 
-async def _publish_module_locked(store, client: MarketplaceGitHub, module: str, jobs: list[dict]) -> None:
-    """单模块发布主体（已持 advisory lock）。任何一步失败抛异常整模块重试。"""
+async def _modules_for_source(store, source_id: str) -> list[str]:
+    """绑定到 ``source_id`` 的模块 ∩ store 已填充模块（marker 的按源集合）。
+
+    配置层不可用 / R1 未落地（get_sources_config_async 缺失）→ 退化为全部已填充
+    模块（单源部署语义，与旧行为逐字节一致）。
+    """
+    from . import storage_config
+
+    getter = getattr(storage_config, "get_sources_config_async", None)
+    modules = await store.populated_modules()
+    if getter is None:
+        return modules
+    try:
+        cfg = await getter()
+    except Exception:  # noqa: BLE001 - 配置不可用退化单源语义
+        return modules
+    module_map = cfg.get("modules") if isinstance(cfg, dict) else None
+    if not isinstance(module_map, dict):
+        return modules
+    # official / github 是同义内置源（新模型叫 official、旧口径叫 github）。
+    def _canon(sid: Any) -> str:
+        return "official" if str(sid or "") in ("", "official", "github") else str(sid)
+
+    target = _canon(source_id)
+    bound = [m for m in modules if _canon(module_map.get(m)) == target]
+    return bound
+
+
+async def _publish_module_locked(
+    store, client: MarketStorage, module: str, jobs: list[dict], *, source_id: str = "official"
+) -> None:
+    """单模块发布主体（已持 advisory lock）。任何一步失败抛异常整模块重试。
+
+    ``source_id`` 是本模块绑定的源 id（统一源模型）：marker 按源视角——每个源
+    有自己的 marketplace.json，modules 集合 = 绑定到该源的模块 ∩ store 已填充
+    模块；多源部署下互不覆盖对方源的 marker。
+    """
     # ① 条目文件：action=refresh 只重渲 index；其余按 store 当前行状态写/删。
     # 行在（哪怕 job 是 delete——delete 后 re-upsert 的竞态）→ 写当前 manifest；
     # 行不在 → 按 payload 删除文件（含 node/mobile 资产清理）。
@@ -303,7 +350,9 @@ async def _publish_module_locked(store, client: MarketplaceGitHub, module: str, 
         f"market({module}): index",
     )
 
-    # ③ marker：模块集合与仓库现有 marker 相同则跳过写（省 2 次 RTT）。
+    # ③ marker：按源视角比对模块集合（每个源一份 marketplace.json；多源互不覆盖）。
+    # 集合 = 绑定到本源的模块 ∩ store 已填充模块；配置层不可用时退化为已填充模块
+    # （单源部署与旧行为一致）。
     existing_marker = None
     try:
         got = await client.read_json_or_none(MARKER_PATH)
@@ -311,7 +360,7 @@ async def _publish_module_locked(store, client: MarketplaceGitHub, module: str, 
             existing_marker = got[0]
     except Exception:  # noqa: BLE001 - 读失败按「未知」处理，宁可多写一次
         pass
-    modules_present = await store.populated_modules()
+    modules_present = await _modules_for_source(store, source_id)
     existing_modules = set(existing_marker.get("modules") or []) if existing_marker else set()
     if existing_modules != set(modules_present):
         await client.write_json(
@@ -371,20 +420,23 @@ async def _publish_module_locked(store, client: MarketplaceGitHub, module: str, 
             except Exception:  # noqa: BLE001 - 缓存写失败不该让发布失败，下轮 sync 会补上
                 pass
     elif module == "server-versions":
-        # 服务端版本线不写仓库文件：没有资产要托管，一版 = 一个 git tag。登记即门槛
-        # ——published 条目才进本进程快照（升级卡片据此显示可升级），draft 不进。
-        # 空 payload 同样要 apply（撤回最新版时把快照清空，否则卡片一直推荐已撤的版本）。
-        from .render import render_server_release
-
+        # 与另三条发行线同构：渲染 server-releases/version.json 写进市场仓，
+        # 部署实例轮询这份文件比对版本。草稿不进（draft = 发了但不推给用户）。
         manifests = await store.list_manifests(module, include_hidden=True)
         payload, errors = render_server_release(manifests)
         if errors:
-            raise RuntimeError("服务端版本投影失败: " + "; ".join(errors))
-        try:
-            import server_release_catalog
-            await server_release_catalog.apply_release(payload)
-        except Exception:  # noqa: BLE001 - 缓存写失败不该让发布失败，下轮 sync 会补上
-            pass
+            raise RuntimeError("server version.json 渲染失败: " + "; ".join(errors))
+        await client.write_json(
+            SERVER_RELEASE_PATH, payload,
+            f"market(server-versions): version.json -> {payload.get('version') or 'empty'}",
+        )
+        # 本进程快照立即生效（与另三条线同款 apply）。
+        if payload.get("version"):
+            try:
+                import server_release_catalog
+                await server_release_catalog.apply_release(payload)
+            except Exception:  # noqa: BLE001 - 缓存写失败不该让发布失败，下轮 sync 会补上
+                pass
 
     # ⑤ 本进程消费缓存失效：写完立即可读（外部部署读仓库 raw 有 CDN 传播延迟，
     # 由各自 TTL 收敛，语义不变）。
@@ -395,7 +447,7 @@ async def _publish_module_locked(store, client: MarketplaceGitHub, module: str, 
         consumer_cache.invalidate_marker()
 
 
-async def _delete_item_files(client: MarketplaceGitHub, module: str, item_id: str, manifest: dict) -> None:
+async def _delete_item_files(client: MarketStorage, module: str, item_id: str, manifest: dict) -> None:
     """删条目文件；node/mobile 版本的入仓二进制与 release manifest 一并清理。
 
     Gitee 免费仓库容量 1GB，残留二进制会顶满镜像配额。旧 Release 时代的资产

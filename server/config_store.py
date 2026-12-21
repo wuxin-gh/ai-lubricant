@@ -408,10 +408,19 @@ class RedisConfigCache:
     def list_providers(self) -> dict[str, dict]:
         return self.store.list_providers()
 
-    async def list_providers_async(self) -> dict[str, dict]:
+    async def list_providers_async(self, *, write_cache: bool = True) -> dict[str, dict]:
+        """列出全部渠道配置。
+
+        ``write_cache=False`` 供**对账路径**使用：对账只需要「读权威值刷新内存」，
+        不需要把刚读出来的东西逐渠道序列化写回 Redis。回写是写路径的职责
+        （write_provider_async / upsert_provider_account_async 等已各自回写），
+        对账回写纯属重复劳动——渠道上百时每 60s 就是上百次 json.dumps + SET，
+        且每个网关 worker 各做一份（见 docs/sync-subsystem-design.md）。
+        """
         providers = await self.store.list_providers_async()
-        for name, data in providers.items():
-            await self.set_provider_cache(name, data)
+        if write_cache:
+            for name, data in providers.items():
+                await self.set_provider_cache(name, data)
         return providers
 
 

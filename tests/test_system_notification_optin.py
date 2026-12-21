@@ -130,6 +130,44 @@ async def test_init_failure_calls_emit_notification_background(monkeypatch):
 # ---- 账号退登：发 account.logged_out 事件，不直接写 notifications ----
 
 @pytest.mark.asyncio
+async def test_init_all_skips_credential_invalid_accounts():
+    """凭证失效态账号 init_all 直接跳过：不再拿死 refresh_token 换票（30s 超时纯浪费）。
+
+    直接置 auth_ok=False / auth_error 提示重新授权，且绝不调 provider.init_auth——
+    这里用 init_raises=True 的桩：若被调用会抛 RuntimeError 让整轮炸掉。
+    """
+    pool = _make_pool(FakeProvider("acct1", init_raises=True))
+    pool.clients[0].set_condition("credential", "refresh_token 已失效")
+
+    await pool.init_all()
+
+    c = pool.clients[0]
+    assert c.auth_ok is False
+    assert "认证已失效" in c.auth_error
+    # 条件态保持不动（清除只能靠重新授权/探测成功，跳过路径不能顺手动它）
+    assert c.condition_kind == "credential"
+
+
+@pytest.mark.asyncio
+async def test_init_all_credential_invalid_never_calls_init_auth():
+    """跳过路径不触达 provider：init_auth 被调用即视为回归。"""
+    calls: list[bool] = []
+
+    class _Probe(FakeProvider):
+        async def init_auth(self, refresh: bool = True):
+            calls.append(True)
+            return True
+
+    pool = _make_pool(_Probe("acct1"))
+    pool.clients[0].set_condition("credential", "refresh_token 已失效")
+
+    await pool.init_all()
+
+    assert calls == [], "凭证失效态账号不应再调 init_auth"
+    assert pool.clients[0].auth_ok is False
+
+
+@pytest.mark.asyncio
 async def test_logged_out_accounts_emit_event(monkeypatch):
     pool = _make_pool(FakeProvider("acct1", auth_ok=False))
     emits, upserts = _capture(monkeypatch)
@@ -155,6 +193,7 @@ async def test_log_cleanup_success_emits_done_event(monkeypatch):
     monkeypatch.setattr(rate_limiter.config.Config, "keep_response_hours", lambda: 24)
     monkeypatch.setattr(rate_limiter.config.Config, "get_log_retention_days", lambda: 7)
     monkeypatch.setattr(rate_limiter.config.Config, "get_log_retention_max_entries", lambda: 0)
+    monkeypatch.setattr(rate_limiter.config.Config, "get_cleanup_interval_hours", lambda: 1)
 
     async def _no_aggregate():
         return None
@@ -171,7 +210,7 @@ async def test_log_cleanup_success_emits_done_event(monkeypatch):
 
     monkeypatch.setattr(rate_limiter.PostgresClient, "cleanup_request_logs", _cleanup_logs)
 
-    archived = await ModelClientPool.clean_response_data("daily")
+    archived = await ModelClientPool.clean_response_data("scheduled")
 
     assert archived == 5
     assert len(upserts) == 0, "产生侧禁止直接 upsert_notification"
@@ -180,7 +219,7 @@ async def test_log_cleanup_success_emits_done_event(monkeypatch):
     assert call["event_type"] == "log.cleanup_done"
     assert call["severity"] == "info"
     assert call["source"] == "log_cleanup"
-    assert call["dedupe_key"] == "log_cleanup:daily"
+    assert call["dedupe_key"] == "log_cleanup:auto"
 
 
 @pytest.mark.asyncio
@@ -189,6 +228,7 @@ async def test_manual_log_cleanup_failure_emits_failed_event(monkeypatch):
     monkeypatch.setattr(rate_limiter.config.Config, "keep_response_hours", lambda: 24)
     monkeypatch.setattr(rate_limiter.config.Config, "get_log_retention_days", lambda: 7)
     monkeypatch.setattr(rate_limiter.config.Config, "get_log_retention_max_entries", lambda: 0)
+    monkeypatch.setattr(rate_limiter.config.Config, "get_cleanup_interval_hours", lambda: 1)
 
     async def _no_aggregate():
         return None

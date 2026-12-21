@@ -11,10 +11,14 @@ PAYLOAD_FIELDS = (
     "request_headers",
     "router_request_body",
     "router_request_headers",
+    "router_request_steps",
     "router_response_body",
     "response_body",
     "response_headers",
 )
+
+# 这些字段的「空」是列表而不是对象：详情页直接 .length / .map。
+LIST_PAYLOAD_FIELDS = frozenset({"router_request_steps"})
 
 
 async def fetch_payloads(attempt_keys: list[str]) -> tuple[dict[str, dict[str, Any]], str]:
@@ -39,6 +43,7 @@ async def fetch_payloads(attempt_keys: list[str]) -> tuple[dict[str, dict[str, A
 
 def hydrate(row: dict, payload: dict[str, Any] | None, status: str) -> dict:
     for field in PAYLOAD_FIELDS:
-        row[field] = (payload or {}).get(field, {})
+        default = [] if field in LIST_PAYLOAD_FIELDS else {}
+        row[field] = (payload or {}).get(field, default)
     row["payload_status"] = status if payload is None else "available"
     return row

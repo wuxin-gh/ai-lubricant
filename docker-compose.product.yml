@@ -1,0 +1,359 @@
+# docker-compose.product.yml — 生产（服务器单机全栈）：nginx 统一入口 + 全部业务服务
+#
+# 目标：服务器上把**所有服务都跑起来**，本地只改代码、推上去部署。
+# `docker compose -f docker-compose.product.yml up -d` 即拉起全部 9 个（不再需要 --profile）。
+#
+#   nginx         对外唯一入口（宿主 8001 → 容器 80），按路径转发 /v1 → gateway、
+#                 /mcp 管理端 REST → main、/mcp 运行期 SSE/WS → mcp、/ws/node → main 等。
+#                 自研 uvicorn 的吞吐/长连接处理不如 nginx，对外都走它。
+#   ai-lubricant  数据面 main（console/agent/admin）+ 内嵌节点控制面（/ws/node，.env.product 里
+#                 NODE_ENABLED/NODE_REMOTE 留空 = 节点控制面内嵌 main，没有独立 node 容器）
+#   llm-gateway   LLM 请求面 /v1（端口 8002，容器内）。单容器 3 worker，
+#                 不拆多副本——并发上限由 worker 数决定，副本只会成倍放大
+#                 账号池 bootstrap 与 PG/Redis 连接数。
+#   llm-scheduler LLM 定时任务（模型刷新/体检/签到/定时检测/小时聚合，无 HTTP）
+#   mcp-runtime   MCP 运行期（/mcp/{service}/sse|messages|rpc|ws、/mcp/admin、/mcp/node-hosted、
+#                 /mcp/device-control、/mcp/health；SSE 网关 + 插件 + 设备 WS，端口 8005，容器内）
+#   market-sync   市场同步循环（无 HTTP）
+#   device-sync   设备/节点对账循环（无 HTTP）
+#   workflow-worker 工作流执行（无 HTTP）
+#   tunnel-server 内网穿透 runtime（8004）
+#
+# 数据库不在本 compose（外置），连接信息在 .env.product 里填 POSTGRES_*/REDIS_*。
+#
+# 用法（服务器上）：
+#   cp .env.product .env        # 填数据库/密钥
+#   docker compose -f docker-compose.product.yml up -d --build   # 全部 9 个
+#   docker compose -f docker-compose.product.yml up -d nginx      # 只起 nginx（点谁起谁）
+#   访问：http://<服务器IP>:8001（/v1 与 /mcp 由 nginx 分流到内部容器）
+#
+# 对外只暴露 nginx 的 80。gateway(8002)/mcp(8005) 只对 compose 网络内可见
+# （nginx 转发用），不映射宿主端口；要节点直连网关时解开下面对应 ports。
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-app-image: &app-image
+  image: ai-lubricant:${TAG:-local}
+  restart: unless-stopped
+  init: true
+  env_file:
+    - .env.product
+  logging: *logging
+  networks:
+    - ai-lubricant-net
+    - pgnet
+    - redisnet
+    - chnet
+
+# 连接池：每进程独立连池，PG max_connections 有限，各自收紧。
+x-pool: &pool
+  POSTGRES_POOL_MIN_SIZE: "1"
+  POSTGRES_POOL_MAX_SIZE: "8"
+  COMPAT_POOL_MAX_SIZE: "4"
+
+services:
+  # ── 数据服务 main：console / agent / admin / 节点控制面（内嵌 8001）────────
+  # 跑 python main.py。.env.product 的开关全留空 = main 只内嵌 node-control，
+  # gateway/scheduler/mcp 由同 compose 的独立容器承载（main 通过 URL 指过去）。
+  ai-lubricant:
+    <<: *app-image
+    build:
+      context: .
+      # 宿主机只有 IPv6 出网 + 本地 DNS（127.0.0.1），bridge 构建容器两者皆无；
+      # 用 host 网络构建以复用宿主 DNS 与 IPv6 路由。
+      network: host
+      extra_hosts:
+        - "mirrors.tuna.tsinghua.edu.cn:101.6.15.130"
+        - "pypi.tuna.tsinghua.edu.cn:101.6.15.130"
+      args:
+        DOCKER_REGISTRY_PREFIX: "${DOCKER_REGISTRY_PREFIX:-}"
+        APP_VERSION: "${TAG:-local}"
+    container_name: ai-lubricant
+    command: ["python", "main.py"]
+    restart: unless-stopped
+    environment:
+      <<: *pool
+      TZ: Asia/Shanghai
+      # 数据库外置（本 compose 不含 postgres/redis）：连 .env.product 里的
+      # POSTGRES_HOST/REDIS_HOST（共享库）。若要连本机的 docker 数据容器，
+      # 在 .env.product 里把 host 填成对端地址即可，这里不覆盖。
+      # 数据面→控制面（内嵌，回环）；→ 网关/mcp 用服务名
+      AGENT_COMPOSE_BASE_URL: "http://127.0.0.1:8001"
+      # 这个地址是**单地址**（main 转发与进程内 agent 直调都只认它）。指向 nginx
+      # 而不是网关容器名：将来加减副本只动 nginx 的 LLM_GATEWAY_HOSTS，main 不用改。
+      # MAIN_PROXY=false，main 不挂 /v1，agent 是本进程内直调 nginx，不构成回环。
+      LLM_GATEWAY_URL: "http://nginx:80"
+      # 供应商/模型域管理接口（/admin/providers* 等）由 main 承载（main 持有全量
+      # 内存快照，写后经 runtime_sync 广播 Redis，其它进程订阅+对账保持一致）。
+      # 不再摘除这些路由：历史上一度拆到 llm-scheduler 进程，但该进程与定时循环共用
+      # 事件循环，同步阻塞会冻住管理端（/admin/providers/* 偶发几十秒超时）。
+      MCP_RUNTIME_URL: "http://mcp-runtime:8005"
+      CDP_CHAT_INPROC: "0"
+      AGENT_INTERNAL_BASE_URL: "http://ai-lubricant:8001"
+    # 只 expose 给 compose 网络（nginx 转发用）；对外唯一入口是 nginx 的
+    # AI_LUBRICANT_HOST_PORT → 容器 80。main 不直接占宿主 8001（否则与 nginx 抢端口）。
+    expose:
+      - "8001"
+    volumes:
+      - ./.env.product:/app/.env
+      - ./data/ai_data:/app/data
+      - ./data/ai_attachments:/app/agent/attachments
+      - ./data/ai_deleted_backups:/app/deleted_backups
+      - ./data/ai_resource_mirrors:/app/static/resource_mirrors
+      - ./data/ai_logs:/app/logs
+    healthcheck:
+      # 多容器形态下 main 的 /mcp/health 会 500（mcp 域由独立容器承载），用 /health。
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8001/health',timeout=3).status==200 else 1)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+    networks:
+      - ai-lubricant-net
+      - pgnet
+      - redisnet
+      - chnet
+
+  # ── 对外统一入口 ──────────────────────────────────────────────────────
+  # nginx 官方镜像对 /etc/nginx/templates/*.template 自动 envsubst，
+  # 把 ${LLM_GATEWAY_HOST} / ${MCP_RUNTIME_HOST} 注入路由表。
+  nginx:
+    image: ${DOCKER_REGISTRY_PREFIX:-}nginx:1.27-alpine
+    container_name: ai-lubricant-nginx
+    restart: unless-stopped
+    logging: *logging
+    ports:
+      # 对外端口 8001（宿主）→ nginx 容器 80。客户端（agent/节点/扩展）
+      # 仍访问 http://<服务器IP>:8001，/v1 与 /mcp 由 nginx 分流，地址不用改。
+      - "${AI_LUBRICANT_HOST_PORT:-8001}:80"
+    environment:
+      # 同 compose 内用容器名；main/网关在别的机器（如本地调试机）时填对端局域网 IP。
+      # *_HOSTS（逗号分隔多地址）优先，用于多副本负载均衡；单地址用 *_HOST。
+      MAIN_HOST: "${MAIN_HOST:-ai-lubricant:8001}"
+      LLM_GATEWAY_HOST: "${LLM_GATEWAY_HOST:-llm-gateway:8002}"
+      MCP_RUNTIME_HOST: "${MCP_RUNTIME_HOST:-mcp-runtime:8005}"
+      MAIN_HOSTS: "${MAIN_HOSTS:-}"
+      # 单副本：一个地址。要加副本时改这里为逗号列表 + 在下面加 llm-gateway-N 服务块，
+      # 40-gen-upstreams.sh 会把逗号列表展开成多条 server 交给 nginx 轮询。
+      LLM_GATEWAY_HOSTS: "${LLM_GATEWAY_HOSTS:-llm-gateway:8002}"
+      MCP_RUNTIME_HOSTS: "${MCP_RUNTIME_HOSTS:-}"
+    volumes:
+      - ./deploy/nginx/ai-lubricant.llm.conf:/etc/nginx/templates/default.conf.template:ro
+      # 逗号列表 → upstream server 指令的展开脚本（nginx 官方镜像自动执行 /docker-entrypoint.d/*.sh）
+      - ./deploy/nginx/40-gen-upstreams.sh:/docker-entrypoint.d/40-gen-upstreams.sh:ro
+    # depends_on 必须保留：nginx 对 upstream 容器名只在启动时解析一次并缓存，
+    # 后端容器被重建换 IP 后不重启 nginx 就会 502。声明依赖后，后端被
+    # compose 重建时会连带重建 nginx，重新解析最新 IP。
+    depends_on:
+      ai-lubricant:
+        condition: service_healthy
+      llm-gateway:
+        condition: service_healthy
+      mcp-runtime:
+        condition: service_healthy
+    healthcheck:
+      # 探 nginx 自身（1.27-alpine 自带 wget），不探后端——后端可能在别的机器。
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/__nginx_health | grep -q ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      - ai-lubricant-net
+      - pgnet
+      - redisnet
+      - chnet
+
+  # ── LLM 请求面 /v1 ────────────────────────────────────────────────────
+  llm-gateway:
+    <<: *app-image
+    build:
+      context: .
+      # 宿主机只有 IPv6 出网 + 本地 DNS（127.0.0.1），bridge 构建容器两者皆无；
+      # 用 host 网络构建以复用宿主 DNS 与 IPv6 路由。
+      network: host
+      extra_hosts:
+        - "mirrors.tuna.tsinghua.edu.cn:101.6.15.130"
+        - "pypi.tuna.tsinghua.edu.cn:101.6.15.130"
+      args:
+        DOCKER_REGISTRY_PREFIX: "${DOCKER_REGISTRY_PREFIX:-}"
+        APP_VERSION: "${TAG:-local}"
+    container_name: ai-lubricant-llm-gateway
+    command: ["python", "-m", "uvicorn", "llm.gateway.app:app",
+              "--host", "0.0.0.0", "--port", "8002",
+              "--workers", "${LLM_GATEWAY_WORKERS:-3}",
+              "--timeout-graceful-shutdown", "30"]
+    stop_grace_period: 30s
+    environment:
+      <<: *pool
+      TZ: Asia/Shanghai
+    # 只在 compose 网络内可见（nginx 转发用）；不映射宿主端口。
+    expose:
+      - "8002"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8002/mcp/health',timeout=3).status==200 else 1)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+
+  # ── LLM 定时任务（纯循环进程）─────────────────────────────────────────
+  # 单副本——多副本会双跑打上游。
+  # 本进程**只跑定时循环，不挂任何 HTTP**：供应商/模型域管理接口由 main 承载。
+  # 原因：本进程的循环里有同步阻塞调用（time.sleep/同步 HTTP/浏览器驱动），会冻住
+  # 整个事件循环；若把管理 HTTP 挂这里，管理端会被连带卡几十秒。
+  llm-scheduler:
+    <<: *app-image
+    container_name: ai-lubricant-llm-scheduler
+    command: ["python", "-m", "llm.scheduler"]
+    stop_grace_period: 30s
+    environment:
+      <<: *pool
+      TZ: Asia/Shanghai
+    healthcheck:
+      # 纯循环进程无 HTTP 可探：确认主进程（PID 1）存活即可。不强求事件循环空闲——
+      # 循环短暂阻塞是正常的，重启反而会打断进行中的定时任务。
+      test: ["CMD-SHELL", "python -c \"import os; os.kill(1,0)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+    depends_on:
+      llm-gateway:
+        condition: service_healthy
+
+  # ── MCP runtime（/mcp/*）────────────────────────────────────────────
+  mcp-runtime:
+    <<: *app-image
+    container_name: ai-lubricant-mcp-runtime
+    command: ["python", "-m", "mcp_runtime"]
+    environment:
+      <<: *pool
+      TZ: Asia/Shanghai
+      MCP_RUNTIME_PORT: "8005"
+      # 独立进程不 import main：CDP 网页对话代理走回环 HTTP。
+      # 回环指向数据服务（main）——若 main 在本地，填本地机局域网地址；
+      # 同机同 compose 内才可用 127.0.0.1。纯 MCP 工具/SSE 不受影响。
+      CDP_CHAT_INPROC: "0"
+      AGENT_INTERNAL_BASE_URL: "${AGENT_INTERNAL_BASE_URL:-}"
+      POSTGRES_POOL_MAX_SIZE: "4"
+      COMPAT_POOL_MAX_SIZE: "2"
+    # 只在 compose 网络内可见（nginx 转发用）。
+    expose:
+      - "8005"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8005/mcp/health',timeout=3).status==200 else 1)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+    networks:
+      - ai-lubricant-net
+      - pgnet
+      - redisnet
+      - chnet
+
+  # ── 市场同步域（渠道目录/版本目录/内容源/发布，14 循环）─────────────────
+  # 2026-12-18 网关化：默认不启动（全功能形态用 --profile full 拉起）。
+  market-sync:
+    <<: *app-image
+    profiles: ["full"]
+    container_name: ai-lubricant-market-sync
+    pull_policy: never
+    command: ["python", "-m", "services.market_sync"]
+    stop_grace_period: 30s
+    environment:
+      <<: *pool
+      TZ: Asia/Shanghai
+      POSTGRES_POOL_MAX_SIZE: "4"
+      COMPAT_POOL_MAX_SIZE: "2"
+    depends_on:
+      ai-lubricant:
+        condition: service_started
+
+  # ── 设备/节点对账域（iOS/Android 对账/认领/WDA/会话同步，12 循环）──────
+  device-sync:
+    <<: *app-image
+    profiles: ["full"]
+    container_name: ai-lubricant-device-sync
+    pull_policy: never
+    command: ["python", "-m", "services.device_sync"]
+    stop_grace_period: 30s
+    environment:
+      <<: *pool
+      TZ: Asia/Shanghai
+      POSTGRES_POOL_MAX_SIZE: "4"
+      COMPAT_POOL_MAX_SIZE: "2"
+      # 数据面→控制面（节点控制面内嵌在 main 的 8001）
+      AGENT_COMPOSE_BASE_URL: "http://ai-lubricant:8001"
+    depends_on:
+      ai-lubricant:
+        condition: service_started
+
+  # ── 工作流执行（无会话类 run；多副本安全 SKIP LOCKED）─────────────────
+  workflow-worker:
+    <<: *app-image
+    profiles: ["full"]
+    container_name: ai-lubricant-workflow-worker
+    pull_policy: never
+    command: ["python", "-m", "agent_service_v2.workflow_worker"]
+    stop_grace_period: 60s
+    environment:
+      <<: *pool
+      TZ: Asia/Shanghai
+      # 主容器不内嵌 worker（下面 .env.product 设 WORKFLOW_REMOTE=true），
+      # 定向 run（runtime_target='main'）由本进程全权执行。
+      WORKFLOW_WORKER_TARGET: "main"
+    volumes:
+      # 工作流 workspace 与 main 共享同一宿主目录，跨进程续跑不丢
+      - ./data/ai_data:/app/data
+    depends_on:
+      ai-lubricant:
+        condition: service_started
+
+  # ── 内网穿透 runtime（隧道客户端宿主，DB 租约互斥，单副本）────────────
+  tunnel-server:
+    <<: *app-image
+    profiles: ["full"]
+    container_name: ai-lubricant-tunnel-server
+    pull_policy: never
+    command: ["python", "-m", "tunnel_server"]
+    stop_grace_period: 30s
+    environment:
+      <<: *pool
+      TZ: Asia/Shanghai
+      TUNNEL_RUNTIME_PORT: "8004"
+      # 与控制面/数据面共享 PG（mc_tunnel_* 表），同一份 .env.product 已配
+      AGENT_COMPOSE_BASE_URL: "http://ai-lubricant:8001"
+      POSTGRES_POOL_MAX_SIZE: "4"
+      COMPAT_POOL_MAX_SIZE: "2"
+    expose:
+      - "8004"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8004/ready',timeout=3).status==200 else 1)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    depends_on:
+      ai-lubricant:
+        condition: service_started
+
+networks:
+  ai-lubricant-net:
+    driver: bridge
+  # 本机 docker 数据容器（pgvector/redis/clickhouse compose 创建的外部网络），
+  # 应用直接用容器名互连，不再依赖宿主机 IP（10.31.2.56 曾不可达导致启动失败）。
+  pgnet:
+    external: true
+    name: pgvector_pgvector_net
+  redisnet:
+    external: true
+    name: redis_model_api_default
+  chnet:
+    external: true
+    name: clickhouse_default

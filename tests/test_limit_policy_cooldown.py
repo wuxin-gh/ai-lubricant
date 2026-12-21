@@ -535,6 +535,65 @@ def test_validate_freeze_policy_body_requires_key():
         }]})
 
 
+# ---- 响应体规则的真实收口链路（上游原文 / SSE 帧 / 多候选体）----
+# 2026-12-08：管理端给「响应体」条件配了 code==11128，实网不生效。根因是
+# apply_freeze_policy / _record_attempt_failure_to_pool 压根没把上游响应体传下去，
+# 且 _resolve_body_field 只认整段 JSON，SSE 帧形态的错误体一律解析失败。
+
+
+def test_match_freeze_rules_body_condition_matches_sse_framed_error_body():
+    """流式上游把错误信封放在 SSE 帧里：整段 parse 失败时按 data: 行取最后一帧。"""
+    sse_body = (
+        'event: message\ndata: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+        'event: error\ndata: {"code":11128,"msg":"Illegal API invocation from an unapproved channel"}\n\n'
+    )
+    policy = {"enabled": True, "rules": [{
+        "condition": "body", "key": "code", "operator": "==", "value": "11128",
+        "freeze_object": "account", "freeze_period": "today", "freeze_value": 0,
+    }]}
+    result = match_freeze_rules(policy, body=sse_body)
+
+    assert result is not None
+    assert result["freeze_mode"] == "account_today"
+
+
+def test_match_freeze_rules_body_condition_accepts_candidate_list():
+    """多个候选体逐个尝试：第一个候选没有该字段时继续下一个，不会被饿死。"""
+    policy = {"enabled": True, "rules": [{
+        "condition": "body", "key": "error.code", "operator": "==", "value": "insufficient_quota",
+        "freeze_object": "account", "freeze_period": "disabled", "freeze_value": 0,
+    }]}
+    result = match_freeze_rules(
+        policy,
+        body=['{"code":11128,"msg":"Illegal API invocation"}', ALIYUN_QUOTA_BODY],
+    )
+
+    assert result is not None
+    assert result["disable"] is True
+
+
+def test_apply_freeze_policy_forwards_body_to_validator(monkeypatch):
+    """body 必须一路传到 match_freeze：这正是「响应体规则配了不生效」的断点。"""
+    pool = ProviderPool("test-provider", object)
+    provider = SimpleNamespace(PROVIDER_NAME="test-provider", username="acct1", quotas=None)
+    client = AccountClient(provider, rpm_limit=0)
+    pool.clients = [client]
+    seen = {}
+
+    def _match(**kwargs):
+        seen.update(kwargs)
+        return {"scope": "account", "seconds": 60, "permanent": False, "disable": False,
+                "freeze_mode": "account_seconds"}
+
+    monkeypatch.setattr(pool.channel, "match_freeze", _match)
+    monkeypatch.setattr(pool, "_broadcast_cooldown", lambda *a, **k: None)
+    monkeypatch.setattr("rate_limiter.asyncio.create_task", lambda coro: coro.close())
+
+    body = '{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}'
+    assert pool.apply_freeze_policy("acct1", status_code=400, body=body) == "freeze"
+    assert seen["body"] == body
+
+
 # ---- 旧 freeze_mode → 新二维模型数据库迁移 ----
 
 def test_legacy_freeze_mode_database_migration():
@@ -631,3 +690,127 @@ def test_match_freeze_rules_channel_model_scope():
     assert result["scope"] == "channel_model"
     assert result["seconds"] == 7200
     assert result["permanent"] is False
+
+
+# ---- 账号状态对象（freeze_object="account_state"）----
+# 命中后不冻结，把账号置为 freeze_period 承载的目标状态（AccountState 六态中可写的五个）。
+
+
+def test_normalize_account_state_rule_accepts_valid_targets():
+    from limit_policy_store import normalize_freeze_rule
+    for target in ("disabled", "credential_invalid", "quota_exhausted", "frozen", "available"):
+        rule = normalize_freeze_rule({
+            "condition": "status_code", "key": "", "operator": "==", "value": "3012",
+            "freeze_object": "account_state", "freeze_period": target, "freeze_value": 0,
+        })
+        assert rule is not None, target
+        assert rule["freeze_object"] == "account_state"
+        assert rule["freeze_period"] == target
+        assert rule["freeze_value"] == 0
+
+
+def test_normalize_account_state_rule_rejects_invalid_targets():
+    from limit_policy_store import normalize_freeze_rule
+    # checking 是体检瞬时态，不允许被规则强制写入；时长周期名也不是合法目标。
+    for bad in ("checking", "seconds", "minutes", "bogus", ""):
+        rule = normalize_freeze_rule({
+            "condition": "status_code", "key": "", "operator": "==", "value": "3012",
+            "freeze_object": "account_state", "freeze_period": bad, "freeze_value": 60,
+        })
+        assert rule is None, bad
+
+
+def test_validate_account_state_rule_message():
+    from limit_policy_store import validate_freeze_policy
+    with pytest.raises(ValueError, match="账号状态"):
+        validate_freeze_policy({"enabled": True, "rules": [{
+            "condition": "status_code", "key": "", "operator": "==", "value": "3012",
+            "freeze_object": "account_state", "freeze_period": "bogus", "freeze_value": 0,
+        }]})
+
+
+def test_match_freeze_rules_account_state_returns_state():
+    policy = {"enabled": True, "rules": [{
+        "condition": "status_code", "key": "", "operator": "==", "value": "3012",
+        "freeze_object": "account_state", "freeze_period": "credential_invalid", "freeze_value": 0,
+    }]}
+    result = match_freeze_rules(policy, status_code=3012)
+    assert result is not None
+    assert result["scope"] == "account_state"
+    assert result["state"] == "credential_invalid"
+    assert result["freeze_mode"] == "account_state_credential_invalid"
+    assert result["seconds"] == 0
+
+
+def _state_pool(monkeypatch):
+    """构造「账号状态」规则命中的池；match_freeze 固定返回目标状态动作。"""
+    pool = ProviderPool("test-provider", object)
+    provider = SimpleNamespace(PROVIDER_NAME="test-provider", username="acct1", quotas=None, is_init=lambda: True)
+    client = AccountClient(provider, rpm_limit=0)
+    pool.clients = [client]
+    return pool, client
+
+
+def test_apply_freeze_policy_sets_target_state(monkeypatch):
+    for target, check in (
+        ("frozen", lambda c: c.is_frozen and c.state().value == "frozen"),
+        ("credential_invalid", lambda c: c.state().value == "credential_invalid"),
+        ("quota_exhausted", lambda c: c.state().value == "quota_exhausted"),
+        ("disabled", lambda c: c.disabled and c.state().value == "disabled"),
+    ):
+        pool, client = _state_pool(monkeypatch)
+
+        def _match(_t=target):
+            return {
+                "scope": "account_state", "seconds": 0, "permanent": False, "disable": False,
+                "state": _t, "freeze_mode": f"account_state_{_t}",
+            }
+
+        monkeypatch.setattr(pool.channel, "match_freeze", lambda **_kw: _match())
+        monkeypatch.setattr(pool, "_notify_freeze", lambda *a, **k: None)
+        assert pool.apply_freeze_policy("acct1", status_code=429) == "freeze", target
+        assert check(client), target
+
+
+def test_apply_freeze_policy_available_clears_freeze_and_condition(monkeypatch):
+    pool, client = _state_pool(monkeypatch)
+    client.auth_ok = True  # 已体检过，清完才落 available（否则 auth_ok=None 派生 checking）
+    client.freeze(seconds=None, reason="stuck")
+    client.set_condition("quota", "exhausted")
+    monkeypatch.setattr(pool.channel, "match_freeze", lambda **_kw: {
+        "scope": "account_state", "seconds": 0, "permanent": False, "disable": False,
+        "state": "available", "freeze_mode": "account_state_available",
+    })
+    assert pool.apply_freeze_policy("acct1", status_code=429) == "freeze"
+    assert client.is_frozen is False
+    assert client.condition_kind == ""
+    assert client.state().value == "available"
+
+
+def test_apply_freeze_policy_available_noop_when_already_clean(monkeypatch):
+    pool, client = _state_pool(monkeypatch)
+    monkeypatch.setattr(pool.channel, "match_freeze", lambda **_kw: {
+        "scope": "account_state", "seconds": 0, "permanent": False, "disable": False,
+        "state": "available", "freeze_mode": "account_state_available",
+    })
+    # 无冻结无条件态：没有可清的，返回 no_freeze
+    assert pool.apply_freeze_policy("acct1", status_code=429) == "no_freeze"
+
+
+def test_apply_target_state_rejects_checking(monkeypatch):
+    pool, _client = _state_pool(monkeypatch)
+    assert pool._apply_target_state("acct1", "checking", "rule") == ""
+    assert pool._apply_target_state("acct1", "", "rule") == ""
+
+
+def test_apply_channel_error_account_state_rule(monkeypatch):
+    """error_kind 规则配「账号状态」对象：语义异常命中后写目标状态而非冻结。"""
+    pool, client = _state_pool(monkeypatch)
+    monkeypatch.setattr(pool, "_match_error_kind", lambda kind: {
+        "freeze_object": "account_state", "freeze_period": "quota_exhausted",
+        "freeze_value": 0,
+    } if kind == "quota_exhausted" else None)
+    from providers.base import QuotaExhausted
+    exc = QuotaExhausted("额度用完")
+    assert pool.apply_channel_error("acct1", exc) == "freeze"
+    assert client.state().value == "quota_exhausted"

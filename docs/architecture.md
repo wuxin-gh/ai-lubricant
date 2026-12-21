@@ -64,6 +64,8 @@ flowchart LR
 | `GET /v1/dashboard/billing/usage`、`GET /dashboard/billing/usage` | OpenAI-like | 从请求日志中统计用量。 |
 | `POST /v1/token/count`、`POST /token/count` | 工具接口 | 根据消息字符数估算 Token。 |
 | `POST /v1/images/generations`、`POST /images/generations` | OpenAI Images | 转发到支持 `generate_image` 的渠道。 |
+| `POST /v1/tools/search`、`POST /tools/search` | DeepSeek Search API | 网页搜索，供 DSH 的 `web_search` 使用。后端可插拔（bing / searxng / deepseek / channel；channel 走平台内的「搜索模型」，模型元数据 `auto_search=true` 且渠道实现 `web_search`），详见 [web-tools-api.md](./web-tools-api.md)。 |
+| `POST /v1/tools/fetch`、`POST /tools/fetch` | DeepSeek Fetch API | 网页抓取转纯文本，带 SSRF 守卫。同上。 |
 
 鉴权逻辑：
 
@@ -110,6 +112,8 @@ flowchart LR
 
 - `fetch_upstream_model_list()`：管理端查看完整上游模型。
 - `clear_conversations(max_age_hours)`：清理上游 Web 会话。
+- 渠道原始配置可启用请求中间件：`param_override`、`system_prompt`、`sensitive_words`、`required_array`；统一在 `CustomProvider._build_protocol_payload()` 的最终协议体上执行，代码渠道 spec 的 `payload` 钩子返回值也会再次经过中间件。
+- `think_tags` 可剥离上游响应中的 think/thinking/thought 块；流式用跨 chunk 缓冲器，非流式在统一聚合出口处理。
 - `generate_image`、`generate_video`、`synthesize_speech`：多媒体能力。
 - `check_message`、`record_message`：渠道级配额检查。
 - `update_quota_from_headers`：从上游响应头同步配额。
@@ -274,6 +278,26 @@ Redis 用途：
 - 配置缓存。
 - 部分渠道的认证、配额或运行态缓存。
 
+### 9.1 代理配置的跨进程同步
+
+代理池（`app_config.main.proxies`）是唯一真相源；账号只存 `proxy_id` 引用，出站时
+由 `ProxyManager` 按 `proxy_config_id` 解析成 network / url_prefix / direct / node。
+`ProxyManager` 是**进程内单例**，每个进程各持一份副本，因此统一由
+`server/proxy_runtime.py` 接线，所有出站进程只调同一个入口：
+
+| 入口 | 调用方式 |
+| --- | --- |
+| main / llm-gateway / llm-scheduler | `runtime_handlers.register_all()` → `proxy_runtime.register()` |
+| mcp-runtime | `mcp_runtime.proxy_runtime.start()`（转发到公共实现） |
+| market-sync | `services.market_sync.loops.startup_init()` → `proxy_runtime.start()` |
+| workflow-worker（agent / agent_service_v2） | `_bootstrap()` → `proxy_runtime.start()` |
+
+同步语义：启动灌一次 → 订阅 `runtime_sync.EVENT_PROXY`（Redis pub/sub 推送）→
+注册 60s 对账兜底。事件与对账都只做「回源主配置 + 重灌 ProxyManager + 刷新运行中
+账号的 `proxy / url_prefix / proxy_config_id`」，幂等且不重建账号池。`reconciler`
+在 `sync_proxy_manager_configs` 里保留 `MARKETPLACE_PROXY_URL` 合成条目，避免全量
+对账把环境变量代理剪掉。
+
 ## 10. 定时任务
 
 后台任务由 `ModelClientPool.initialize()` 启动。
@@ -283,13 +307,14 @@ Redis 用途：
 | 账号健康检查 | `check_account_loop` | 每 30 分钟 | 固定 | 检查账号认证状态。 |
 | 模型列表刷新 | `refresh_models_loop` | `model_refresh.interval_minutes` | `model_refresh.enabled` | 重建模型注册表。 |
 | 会话清理 | `delete_message_loop` | `message_delete.interval_minutes` | `message_delete.enabled` | 调用各 Provider 的 `clear_conversations`。 |
-| 响应和日志清理 | `clean_response_loop` | 每小时检查，本地时间 2 点执行一次 | `data_retention` | 清理旧响应体和旧成功日志。 |
+| 响应和日志清理 | `clean_response_loop` | 每 60s 检查一次「到点没有」，到点按 `data_retention.cleanup_interval_hours`（默认 1 小时，0=关闭）执行 | `data_retention` | 按保留天数清理旧日志，并在设了 `log_retention.max_entries` 时裁到最新 N 条（受小时聚合水位护栏约束，水位之上的行留到下一轮）。 |
 
 启动时还会执行：
 
 - 初始化所有账号。
 - 首次刷新模型列表。
 - 立即执行一次会话清理。
+- 启动 1 分钟后补跑一次日志清理（`_last_response_clean_at` 在内存里，重启即到点），之后按 `cleanup_interval_hours` 间隔检测。
 
 ## 11. 日志和可观测性
 
@@ -363,3 +388,51 @@ Redis 用途：
 |-- script/                  # 手工工具和测试脚本
 `-- wispbyte/                # 独立 CDP/遥测探索资产
 ```
+
+
+## 14. 服务边界（拆分部署）
+
+拆分部署（`docker-compose.product.yml`）下有三个常驻角色：**main**（数据/控制面，
+收管理端 HTTP）、**llm-gateway**（请求面，/v1，多 worker 各持一份池）、
+**llm-scheduler**（只跑时间驱动的循环）。每个进程各有一份内存池与类缓存，
+跨进程一致性靠 Redis pub/sub + 60s 对账兜底，不是强一致。
+
+### 14.1 归属判据
+
+**一件事的执行权只归一个进程**，按「它是不是时间驱动的」判定：
+
+| 类别 | 归属 | 页面「立即执行」 |
+| --- | --- | --- |
+| 用户点击的普通操作（刷新模型 / 获取上游列表 / 重新认证 / 授权全过程 / 账号行刷新、签到） | **main** 从头做到尾 | 不适用 |
+| 时间驱动的任务（任务注册表：refresh_token、签到、sync_quota、渠道 SCHEDULED_TASKS、health_check、scheduled_test） | **scheduler** 执行 | main 只发触发（`scheduler_ipc` Redis Stream），执行仍在 scheduler |
+| 系统循环（模型同步、清理、统计、体检） | scheduler | 无 |
+
+### 14.2 已收口的两个点
+
+- **授权扫描器归 main**：一次授权 = 页面点「授权」（main 收 HTTP）+ 后台轮询拿到
+  token，是同一个操作。轮询状态存 PG（`account_auth_states`），main 重启可续；
+  scheduler 不再启动 `_auth_scanner_loop`（见 `main.py` lifespan 与
+  `llm/scheduler/loops.py`）。
+- **账号换票跨进程互斥**：进程内 `providers/singleflight` 在拆分部署下互相看不见，
+  同一账号的手动刷新 / 定时刷新 / 初始化探测可能并发。统一走
+  `providers/dist_lock`（Redis `SET NX EX 120s` + 每 40s 续期 + Lua 校验释放；
+  TTL 只决定「持有者崩了多久自动解锁」，最长续期 600s 防卡死进程无限占锁），
+  接入 `admin._run_account_action_once`（refresh 分支）与
+  `ProviderPool.recheck_auth`。拿不到锁：定时/队列路径跳过本轮，手动端点返回 409。
+
+### 14.3 浏览器门（CDP）跨进程
+
+CDP 连接只活在 mcp-runtime 进程（driver 的唯一初始化点在该进程的 cdp-bridge 插件）。
+渠道实例上的 `p.list_clients() / p.run_js()` 等门因此做成双模：本进程是 MCP 宿主
+就直接调 `SiteServer`，否则 POST `/mcp/admin/cdp/rpc`（内部 token）由 MCP
+runtime 执行；选路约束（owner / 允许池 / 账号绑定）由调用方给，在线判定、tab 托管、
+JS 执行归 MCP。详见 `docs/cdp-door-cross-process.md`。
+
+### 14.4 生效延迟
+
+- 渠道代码/配置、账号、模型行的写入都会发 `EVENT_CHANNEL` / `EVENT_ACCOUNT` /
+  `EVENT_MODEL`，其他进程毫秒级收敛；Redis 丢消息时等 60s 渠道对账、5 分钟模型行对账。
+- `refresh_models`（手动「刷新模型」与定时同步共用）在检测到模型行增删时广播
+  `EVENT_MODEL`；**没有变化不广播**，避免全量同步时的广播风暴。
+- 直接改库（不经管理端）不会发事件：最长等一轮对账才换类/重灌模型。
+

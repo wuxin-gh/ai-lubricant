@@ -60,6 +60,29 @@ Anthropic 协议：
 - 解析 Anthropic SSE 或 JSON。
 - 转回 OpenAI response。
 
+## 请求/响应中间件（渠道级）
+
+渠道配置（原始配置 JSON）里加下面任意键即启用；不加 = 零开销、行为不变。
+
+- `param_override`：New API 同款参数覆盖。扁平表逐个 `set`；`{"operations": [...]}` 顺序执行，
+  支持 `path`（gjson 精简路径：`a.b.0`、`messages.-1`、`tools.*.name`；反斜杠转义点号）、
+  `mode`（set/delete/move/copy/prepend/append/trim_prefix/trim_suffix/ensure_prefix/
+  `ensure_suffix/trim_space/to_lower/to_upper/replace/regex_replace/return_error`）、
+  `conditions`（full/prefix/suffix/contains/gt/gte/lt/lte + invert，`logic` OR/AND）。
+  条件里的 `model`/`protocol`/`stream`/`request_path` 取本次请求上下文。
+- `system_prompt`：字符串，或 `{"text": "...", "override": true, "position": "append|prepend"}`。
+  按出站协议落到 system/developer 消息、Anthropic `system`、Responses `instructions`、
+  Gemini `systemInstruction`。已有提示词且 `override=false` 时不动。
+- `sensitive_words`：`{"words": [...], "patterns": ["正则"], "action": "reject|mask"}`。
+  只检查请求体里的 content/text/instructions/system/input/prompt 文本字段；reject 回 400，
+  mask 打码后继续发。
+- `required_array`：`true` 时为工具参数 schema 补显式 `required: []`（部分中转缺它直接 400）。
+- `think_tags`：`true` 或 `{"mode": "strip"}`，剥离回复里的 `think`/`thinking`/`thought` 块；
+  流式跨 chunk 安全（半截标签会缓冲到闭合），非流式在统一聚合出口处理。
+
+实现：`providers/channel_middleware.py`；请求侧接入 `CustomProvider._build_protocol_payload()`，
+代码渠道 spec 的 `payload` 钩子返回体同样会经过一次，响应侧接入 `BaseProvider.chat()`。
+
 ## 余额检查
 
 `check_balance()` 根据配置访问余额接口，并通过 `response_path` 从 JSON 中提取余额，低于 `min_balance` 时禁用账号。

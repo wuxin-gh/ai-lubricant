@@ -1,4 +1,4 @@
-# Ai Lubricant 桌面版（Windows exe）
+# 灵枢 桌面版（Windows exe）
 
 把现有服务端 + React 前端打包成一个双击即用的 Windows 应用。用的是**同一套服务端代码**——`main.py` / `db.py` / `node_server` / `tunnel_server` 均未改动，桌面特有逻辑全在本目录。
 

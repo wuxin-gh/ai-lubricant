@@ -41,7 +41,9 @@ from __future__ import annotations
 
 import hashlib
 
-from providers.base import BaseProvider, make_insecure_connector
+from providers.base import BaseProvider, make_insecure_connector, ChannelError
+from providers.base import CredentialInvalid, QuotaExhausted, TemporaryFreeze
+from providers.base import UpstreamTransient, RateLimited, InvalidRequest
 from providers.custom import CustomProvider
 from providers.code_spec import (
     CodeSpecError,
@@ -71,6 +73,9 @@ def _build_namespace() -> dict:
 
     from rd import JdbcClient
     from message_utils import generate_completion_id
+    # 并发单飞：同 (group, ident) 并发只跑一次、其余等结果共享——单次有效 refresh_token
+    # 的渠道防「多路并发各拿同一把旧 token 打上游，后到的 has been used 烧号」。
+    from providers.singleflight import run_singleflight
     # 渠道 / 账号 / 限流 / 出站代理：贴的 provider 要读渠道配置、走统一出口、
     # 或自管登录态时直接用这些类（语义与框架一致，避免各写各的）。
     from channel import Channel
@@ -98,6 +103,17 @@ def _build_namespace() -> dict:
         "make_insecure_connector": make_insecure_connector,
         "JdbcClient": JdbcClient,
         "HTTPException": HTTPException,
+        # 渠道语义异常：错误 → 账号状态的统一入口（docs/channel-error-semantics-design.md）。
+        # 改状态：CredentialInvalid（凭证失效）/ QuotaExhausted（额度耗尽）/
+        #         TemporaryFreeze（临时冻结，时长可参数指定）；特殊处理（不改状态）：
+        #         UpstreamTransient / RateLimited / InvalidRequest。基类 ChannelError 一般不用。
+        "ChannelError": ChannelError,
+        "CredentialInvalid": CredentialInvalid,
+        "QuotaExhausted": QuotaExhausted,
+        "TemporaryFreeze": TemporaryFreeze,
+        "UpstreamTransient": UpstreamTransient,
+        "RateLimited": RateLimited,
+        "InvalidRequest": InvalidRequest,
         # 渠道 / 账号 / 限流 / 出口（授权类与回调类）
         "Channel": Channel,                 # 渠道领域对象；self._channel 即此类型
         "ModelClientPool": ModelClientPool, # 渠道池单例（读兄弟渠道、查路由等）
@@ -106,6 +122,8 @@ def _build_namespace() -> dict:
         "get_proxy_manager": get_proxy_manager,    # 统一出站代理出口（鉴权/分流）
         # 建响应体用的 completion id 生成器（chatcmpl-xxx）；建 OpenAI 响应体时当 id 传入。
         "generate_completion_id": generate_completion_id,
+        # 并发单飞（spec 刷新 token 用）：run_singleflight(渠道名, 账号名, 协程工厂)。
+        "run_singleflight": run_singleflight,
         # 文本转工具调用：见上方 import 注释
         "parse_tool_calls_from_content": parse_tool_calls_from_content,
         "generate_tools_prompt": generate_tools_prompt,
@@ -245,6 +263,15 @@ def load_code_provider_class(name: str, source: str) -> type:
         cls = build_adapter_class(name, spec)
     except CodeSpecError as exc:
         raise CodeChannelError(str(exc)) from exc
+
+    # 把「这份类编译自哪一版源码」烙在类对象上。运行池持有的是**类对象本身**，
+    # 据此可在不信任 _CLASS_CACHE 的前提下判定「池里的类是否与 DB 最新源码一致」——
+    # _CLASS_CACHE 会被任何一次 _get_provider_class 解析刷新成新哈希，但池里的旧类
+    # 并未跟着换，只比对缓存会误判「已是最新」而永不重建池（跨进程换类失灵的真因）。
+    try:
+        cls.__code_source_hash__ = source_hash
+    except (AttributeError, TypeError):
+        pass
 
     _CLASS_CACHE[name] = (source_hash, cls)
     return cls

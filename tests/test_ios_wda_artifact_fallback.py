@@ -53,7 +53,8 @@ def test_builtin_url_matches_goios_default():
 @pytest.mark.asyncio
 async def test_falls_back_to_builtin_when_market_empty(monkeypatch):
     """市场没有 iOS 产物 → 回退内置，而不是 412。"""
-    from server import device_control_release_catalog as dcrc
+    # 顶层模块名：生产代码与发布链路都在顶层实例上（server. 前缀会造出第二实例）。
+    import device_control_release_catalog as dcrc
 
     async def _empty():
         return {"version": "", "assets": []}
@@ -73,7 +74,8 @@ async def test_falls_back_to_builtin_when_market_empty(monkeypatch):
 @pytest.mark.asyncio
 async def test_market_asset_wins_when_published(monkeypatch):
     """市场发布了 iOS 产物时优先用它（运营方自己的签名产物/新版 runner）。"""
-    from server import device_control_release_catalog as dcrc
+    # 顶层模块名：生产代码与发布链路都在顶层实例上（server. 前缀会造出第二实例）。
+    import device_control_release_catalog as dcrc
 
     async def _with_ios():
         return {
@@ -99,7 +101,8 @@ async def test_market_asset_wins_when_published(monkeypatch):
 @pytest.mark.asyncio
 async def test_incomplete_market_asset_falls_back(monkeypatch):
     """市场有 iOS 条目但缺 digest/url → 回退内置，不让初始化硬失败。"""
-    from server import device_control_release_catalog as dcrc
+    # 顶层模块名：生产代码与发布链路都在顶层实例上（server. 前缀会造出第二实例）。
+    import device_control_release_catalog as dcrc
 
     async def _incomplete():
         return {"version": "9.9", "assets": [{"platform": "ios", "download_url": ""}]}
@@ -114,7 +117,8 @@ async def test_incomplete_market_asset_falls_back(monkeypatch):
 @pytest.mark.asyncio
 async def test_market_unavailable_falls_back(monkeypatch):
     """市场 catalog 抛异常（网络/未启用）→ 回退内置，不把异常抛给用户。"""
-    from server import device_control_release_catalog as dcrc
+    # 顶层模块名：生产代码与发布链路都在顶层实例上（server. 前缀会造出第二实例）。
+    import device_control_release_catalog as dcrc
 
     async def _boom():
         raise RuntimeError("catalog down")

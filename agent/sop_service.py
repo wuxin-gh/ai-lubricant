@@ -66,12 +66,41 @@ def _present(row: AgentSop) -> dict[str, Any]:
         "name": row.name,
         "description": row.description or "",
         "filename": row.file_ref,
+        "category": getattr(row, "category", "") or "",
         "enabled": bool(row.enabled),
         "is_builtin": bool(row.is_builtin),
         "revision": int(row.revision or 1),
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
         "exists": path.is_file(),
     }
+
+
+# 内置技能元数据：文件名 stem → (分类, 展示名, 备注)。
+# 展示名用中文（不暴露内部 "sop" 命名）；能力面板按分类分组、显示备注。
+# README 是索引不是技能，ensure_builtin_sops 跳过它。
+_BUILTIN_META: dict[str, tuple[str, str, str]] = {
+    "browser_sop": ("browser", "网页操作", "网页读取、抓包、截图、点击填写的操作规范（按「想知道什么」选工具）"),
+    "web_setup_sop": ("browser", "浏览器环境准备", "首次使用浏览器能力前的环境准备（扩展/代理/登录态）"),
+    "memory_management_sop": ("memory", "记忆管理", "长期记忆的写入、检索、索引规则（写记忆前先读本技能）"),
+    "memory_cleanup_sop": ("memory", "记忆清理", "记忆索引膨胀或过期条目的清理"),
+    "mcp_usage_sop": ("mcp", "MCP 服务调用", "外部能力（MCP 服务）的发现与调用方式"),
+    "skill_search_sop": ("mcp", "技能检索", "没有现成流程时，如何检索可复用技能"),
+    "code_review_principles": ("review", "代码评审原则", "代码质量的评判原则（可读性/边界/一致性）"),
+    "review_sop": ("review", "代码评审", "对抗式代码评审：先证伪再给结论，带误报闸门"),
+    "deliverable_audit_sop": ("review", "交付物验收", "交付物验收：必须实跑验证，不能只看代码"),
+    "subagent_sop": ("delegation", "子智能体委派", "什么时候把独立调查/构建任务派给子智能体"),
+    "supervisor_sop": ("delegation", "子智能体监管", "监管子智能体进度，不抢它的活"),
+    "plan_sop": ("planning", "多步计划", "有依赖关系的多步骤计划怎么拆"),
+    "goal_mode_sop": ("planning", "目标模式", "开放目标 + 时间预算模式"),
+    "autonomous_operation_sop": ("planning", "自主推进", "空闲时按 TODO 队列自主推进"),
+    "reflect_mode_sop": ("planning", "反思模式", "定时检查后派发下一轮"),
+    "scheduled_task_sop": ("automation", "定时任务", "定时/周期任务的创建与管理"),
+    "workflow_sop": ("automation", "工作流", "管理工作流 / 触发自动化图（写操作需审批）"),
+    "site_service_sop": ("automation", "站点封装", "把网站封装成 API/站点定义"),
+    "keychain_sop": ("ops", "凭证管理", "凭证管理规则：凭证不得进入记忆"),
+    "ocr_sop": ("ops", "图片文字提取", "图片里的文字提取"),
+    "failure_escalation_sop": ("failure", "失败升级", "同一失败重复出现时的升级处理"),
+}
 
 
 async def ensure_builtin_sops() -> None:
@@ -82,25 +111,43 @@ async def ensure_builtin_sops() -> None:
     tools / new SOPs propagate without requiring a manual reset. Administrator
     edits live on catalog rows created via ``create_sop`` (file_ref under
     ``custom/...``), never under ``builtin/``, so this refresh is safe.
+
+    README.md is a navigation index, not a skill — skipped.
+
+    源文件已删除的内置行会被**停用**（不删行——绑定历史保留，用户可在管理端看到
+    它为什么消失）。停用后 ``list_catalog(include_disabled=False)`` 不再返回它，
+    能力面板也就不会出现一个点开没有正文的死项。
     """
     _SOP_SOURCE_ROOT.mkdir(parents=True, exist_ok=True)
     if not _BUILTIN_ROOT.is_dir():
         return
+    seeded: set[str] = set()
     for source in sorted(_BUILTIN_ROOT.glob("*.md")):
-        destination = _source_path(f"builtin/{source.name}")
+        if source.stem.lower() == "readme":
+            continue
+        file_ref = f"builtin/{source.name}"
+        seeded.add(file_ref)
+        destination = _source_path(file_ref)
         _atomic_write(destination, source.read_text(encoding="utf-8"))
-        name = source.stem.replace("_", " ").strip().title()
+        meta = _BUILTIN_META.get(source.stem, ("", source.stem.replace("_", " ").title(), "内置技能"))
         await AgentSop.update_or_create(
             defaults={
-                "name": name,
-                "description": "Built-in GenericAgent SOP",
+                "name": meta[1],
+                "description": meta[2],
+                "category": meta[0],
                 "scope_type": "global",
                 "scope_id": "global",
                 "enabled": True,
                 "is_builtin": True,
             },
-            file_ref=f"builtin/{source.name}",
+            file_ref=file_ref,
         )
+    # 源文件已不存在的内置行 → 停用（幂等；自定义技能行从不在此处理）。
+    stale = await AgentSop.filter(is_builtin=True, enabled=True)
+    stale = [row for row in stale if row.file_ref not in seeded]
+    for row in stale:
+        row.enabled = False
+        await row.save()
 
 
 async def list_catalog(*, include_disabled: bool = True) -> list[dict[str, Any]]:
@@ -166,25 +213,20 @@ async def get_content(sop_id: str) -> str:
 async def list_for_agent(agent_id: int) -> dict[str, Any]:
     """Read-only view of the SOPs in effect for one Agent.
 
-    Effective SOPs = every built-in catalog SOP (unconditional runtime default)
-    + custom catalog SOPs explicitly bound to this Agent via ``AgentSopBinding``
-    + Agent-private distilled SOPs under ``memory/sop/`` that are not in the
-    catalog (written by ``start_long_term_update`` or seeded on first MCP use).
-    Unbound custom SOPs are NOT effective for this Agent.
+    Effective SOPs = catalog SOPs explicitly bound to this Agent via
+    ``AgentSopBinding``（内置与自定义同一条绑定链路，用户在能力面板勾选）
+    + Agent-private distilled SOPs under ``memory/sop/`` (written on first MCP
+    use, never stored in the catalog). Unbound skills are NOT effective.
     """
     from agent import file_memory as fm
 
-    builtin_rows = await AgentSop.filter(is_builtin=True)
     bindings = await AgentSopBinding.filter(agent_id=agent_id, enabled=True).values("sop_id")
     bound_ids = [binding["sop_id"] for binding in bindings]
     bound_rows = (
-        await AgentSop.filter(id__in=bound_ids, is_builtin=False, enabled=True)
-        if bound_ids
-        else []
+        await AgentSop.filter(id__in=bound_ids, enabled=True) if bound_ids else []
     )
-    catalog = list(builtin_rows) + list(bound_rows)
     effective: list[dict[str, Any]] = [
-        _present(row) for row in catalog if _source_path(row.file_ref).is_file()
+        _present(row) for row in bound_rows if _source_path(row.file_ref).is_file()
     ]
 
     # Discover private distilled SOPs: files in memory/sop/ whose name is not a
@@ -204,6 +246,7 @@ async def list_for_agent(agent_id: int) -> dict[str, Any]:
                 "name": path.stem.replace("_", " "),
                 "description": "Agent 私有蒸馏 SOP",
                 "filename": f"private/{path.name}",
+                "category": "",
                 "enabled": True,
                 "is_builtin": False,
                 "revision": 1,
@@ -220,24 +263,22 @@ async def list_bound_sop_ids(agent_id: int) -> list[str]:
 
 
 async def bind_sop(agent_id: int, sop_id: str) -> None:
-    """Bind one custom SOP to an Agent (backend capability for future install UI).
+    """Bind one skill (catalog SOP) to an Agent.
 
-    Built-in SOPs are auto-effective and reject explicit binding. This helper is
-    not yet wired to a resource-page action — the install interaction design is
-    pending unified planning.
+    内置与自定义同一条绑定链路：内置技能不再是「全员自动生效」，用户在能力面板
+    勾选才生效（默认勾上全部内置保持原体验）。新建 Agent 时由 create_agent 预绑
+    全部内置；这里只做单条增/启用。
     """
     row = await AgentSop.get_or_none(id=uuid.UUID(str(sop_id)))
     if row is None:
         raise FileNotFoundError("SOP not found")
-    if row.is_builtin:
-        raise ValueError("Built-in SOPs are auto-effective; binding is not needed")
     await AgentSopBinding.update_or_create(
         agent_id=agent_id, sop_id=row.id, defaults={"enabled": True}
     )
 
 
 async def unbind_sop(agent_id: int, sop_id: str) -> bool:
-    """Remove an Agent ↔ custom SOP binding. Returns False if no binding existed."""
+    """Remove an Agent ↔ skill binding. Returns False if no binding existed."""
     binding = await AgentSopBinding.filter(
         agent_id=agent_id, sop_id=uuid.UUID(str(sop_id))
     ).first()
@@ -248,33 +289,25 @@ async def unbind_sop(agent_id: int, sop_id: str) -> bool:
 
 
 async def sync_agent_sops(agent_id: int) -> None:
-    """Copy the effective SOP set into the Agent-private L3 directory and refresh L1.
+    """Copy the effective skill set into the Agent-private L3 directory and refresh L1.
 
-    GA-style incremental upsert (not a full rebuild). Effective SOPs are:
+    GA-style incremental upsert (not a full rebuild). Effective skills = catalog
+    SOPs explicitly bound to this Agent via ``AgentSopBinding``（内置与自定义同一条
+    链路；``enabled`` catalog flag must also be true）.
 
-    - every built-in catalog SOP — unconditionally synced to every Agent (runtime
-      default capability; no user install needed);
-    - custom catalog SOPs explicitly bound to this Agent via ``AgentSopBinding``
-      (``enabled`` catalog flag must also be true).
-
-    Agent-private distilled SOPs (written by ``start_long_term_update`` or seeded
-    on first MCP use, e.g. ``mcp.<service>`` keys) are preserved. Only catalog
-    SOP files that are no longer effective (built-in removed from catalog, or
-    custom unbound / disabled) are removed.
+    Agent-private distilled SOPs under ``memory/sop/mcp/`` (seeded on first MCP
+    use) are preserved. Only catalog SOP files that are no longer effective
+    (unbound / disabled / removed from catalog) are removed.
     """
     from agent import file_memory as fm
 
-    fm.ensure_agent_memory(agent_id)
-    builtin_rows = await AgentSop.filter(is_builtin=True)
     bindings = await AgentSopBinding.filter(agent_id=agent_id, enabled=True).values("sop_id")
     bound_ids = [binding["sop_id"] for binding in bindings]
     bound_rows = (
-        await AgentSop.filter(id__in=bound_ids, is_builtin=False, enabled=True)
-        if bound_ids
-        else []
+        await AgentSop.filter(id__in=bound_ids, enabled=True) if bound_ids else []
     )
     desired: set[str] = set()
-    for row in [*builtin_rows, *bound_rows]:
+    for row in bound_rows:
         source = _source_path(row.file_ref)
         if not source.is_file():
             continue
@@ -285,8 +318,8 @@ async def sync_agent_sops(agent_id: int) -> None:
         # file body (L1 only stores existence + path).
         fm.upsert_l1_pointer(agent_id, row.name, f"memory/sop/{name}")
     # Remove catalog SOP files that are no longer effective. Leave private
-    # distilled SOPs (under mcp/ or written by start_long_term_update) and any
-    # file whose name is not a catalog basename untouched.
+    # distilled SOPs (under mcp/) and any file whose name is not a catalog
+    # basename untouched.
     try:
         sop_root = fm.agent_sop_root(agent_id)
     except Exception:  # noqa: BLE001
@@ -297,6 +330,22 @@ async def sync_agent_sops(agent_id: int) -> None:
         for path in sop_root.glob("*.md"):
             if path.name in catalog_basenames and path.name not in desired:
                 path.unlink()
+    # 文件集定稿后重建 L1（路由表从 memory/sop/ 现状生成）——开头那次 ensure 之前
+    # 目录还是旧状态。
+    fm.ensure_agent_memory(agent_id)
+
+
+async def bind_default_skills_for_new_agent(agent_id: int) -> None:
+    """新建 Agent 时预绑全部内置技能（保持默认体验：不勾也能用全部内置）。
+
+    用户随后可在能力面板取消任意内置技能——取消后 sync_agent_sops 会把对应文件
+    从 L3 目录移除。内置与自定义同一条绑定链路，没有特殊分支。
+    """
+    builtin_rows = await AgentSop.filter(is_builtin=True, enabled=True)
+    for row in builtin_rows:
+        await AgentSopBinding.update_or_create(
+            agent_id=agent_id, sop_id=row.id, defaults={"enabled": True}
+        )
 
 
 __all__ = [

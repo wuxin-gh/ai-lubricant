@@ -191,6 +191,10 @@ class UserPlatformSettings:
     # xcodereleases.com) or an explicit "16.0". Resolved server-side into the
     # .xip URL/size the node downloads.
     xcode_target_version: str
+    # 设备自动认领总闸：节点上插着的 Android/iOS 设备被 30s 循环自动扫描接入
+    # （device_auto_claim.py）。默认开启；AI_LUBRICANT_DEVICE_AUTO_CLAIM=0 一键关
+    # （只想关某一侧可在 device_auto_claim.py 的常量处置 False）。
+    device_auto_claim_enabled: bool
     # In-process NodeService server (the Python reimplementation of the
     # agent-compose daemon's node control plane). Enabled by default when the
     # compatibility layer is enabled; the env switch remains an emergency
@@ -226,11 +230,11 @@ class UserPlatformSettings:
     # is built from, so it must point at the gateway that serves ``/v1/*``.
     #
     # This is deliberately NOT ``node_server_public_url``: that one is the node
-    # CONTROL plane (a separate process, default :8003) which serves no ``/v1``
-    # LLM API at all. Reusing it made every task's runtime POST to
-    # ``http://…:8003/v1/messages`` and take a 404 on every turn — the agent then
-    # produced nothing and the task page spun forever with no request ever
-    # reaching the gateway. Keep the two origins separate.
+    # CONTROL plane (now in-process on the main port, default :8001) which
+    # serves no ``/v1`` LLM API at all. Reusing it made every task's runtime
+    # POST to ``http://…:8001/v1/messages`` and take a 404 on every turn — the
+    # agent then produced nothing and the task page spun forever with no
+    # request ever reaching the gateway. Keep the two origins separate.
     #
     # Empty → derived at call time from SERVER_HOST/SERVER_PORT (see
     # ``gateway_origin``), so a single-host deploy needs no extra config.
@@ -249,6 +253,26 @@ class UserPlatformSettings:
     # does not stall on python:3.11-slim / postgres / redis / npmjs.org.
     # Resolved into concrete addresses by ``mirror_settings()``.
     mirror_mode: str
+    # 环境会话后台同步的间隔（秒）。0 = 禁用——纯网关部署不开这个 worker。
+    # 固定间隔（非 cron）：会话副本只要追上节点即可，精度不需要 cron 语义。
+    env_session_sync_interval: int
+    # 内置运行时（lubricant 服务）部署到节点用的 Python 发行版分支与镜像：
+    # 镜像是 python-build-standalone 的 GitHub releases 基址，服务端拉其
+    # latest release 的 sha256sums 清单按节点 os/arch 解析 install_only 归档
+    # 直链 + sha256（归档由节点经出口代理下载，与 Node.js 宿主工具同路线）。
+    # 版本写分支号（"3.12"）即可，解析时取该分支下最新的 point release。
+    ai_lubricant_python_version: str
+    ai_lubricant_python_mirror: str
+    # 部署时注入 venv pip install 的 PyPI 镜像（-i 参数）。默认随 MIRROR_MODE：
+    # cn = 清华源（pip 直连 PyPI 在国内节点上频繁「Connection interrupted」，实测
+    # 装不满依赖）；非 cn = pip 默认源。显式设 AI_LUBRICANT_PIP_MIRROR 始终优先
+    # （自建 devpi/内网源时用）。
+    ai_lubricant_pip_mirror: str
+    # 节点审批通过后自动部署内置运行时（默认开）：内置（lubricant）按「默认
+    # 安装」设计——不需要谁手动点安装，审批通过节点在线即后台部署（装托管
+    # Python → 传服务文件 → venv → pip → 启动 → healthz）。失败只落日志，
+    # 不影响审批结果；仍可在节点页手动重试。
+    ai_lubricant_auto_deploy: bool
 
     def mirror_settings(self) -> dict[str, str]:
         """Concrete domestic mirror addresses when ``MIRROR_MODE=cn``, else ``{}``.
@@ -289,6 +313,11 @@ def _normalize_registry_prefix(value: str) -> str:
     return value if value.endswith("/") else value + "/"
 
 
+# MIRROR_MODE=cn 时 pip 依赖的默认 PyPI 镜像（清华源）。与 docker/npm/apk 三个
+# 国内源同属 mirror_mode 管控；显式 AI_LUBRICANT_PIP_MIRROR 可单独覆盖。
+_CN_PIP_MIRROR = "https://pypi.tuna.tsinghua.edu.cn/simple"
+
+
 def _resolve_float(env_name: str, default: float) -> float:
     raw = _resolve(env_name, "")
     if not raw:
@@ -310,20 +339,23 @@ def _derive_main_database_url() -> str:
 
     The Tortoise/asyncpg pool defaults to ``maxsize=5`` when the DSN carries no
     ``maxsize`` query param — a silent cap independent of
-    ``POSTGRES_POOL_MAX_SIZE``. The main service's asyncpg pool reads that env
-    via ``get_postgres_pool_limits()``; without forwarding it here, every
-    ``mc_*`` query routed through Tortoise contends for 5 connections while the
-    raw ``PostgresClient`` pool sits at 20–100. Forward the same limits onto the
-    DSN so both pools share one configured ceiling (caveat: Tortoise parses these
+    ``POSTGRES_POOL_MAX_SIZE``. The main service's raw ``PostgresClient`` pool
+    reads that env via ``get_postgres_pool_limits()``. This compat layer gets its
+    OWN limits (``get_compat_pool_limits``) instead of forwarding the main pool
+    verbatim: the historical behaviour (``?maxsize=<main>``) meant one env knob
+    silently opened two same-ceiling pools per process and doubled the PG
+    footprint. The compat layer only serves low-frequency ``mc_*`` reads/writes,
+    so its floor defaults to 1 and its ceiling follows the main pool unless
+    ``COMPAT_POOL_MAX_SIZE`` is set. (Caveat: Tortoise parses these query params
     only when ``AI_LUBRICANT_DATABASE_URL`` is not explicitly set — an explicit
-    URL still wins and must carry its own ``?maxsize=`` if a larger pool is
-    intended).
+    URL still wins and must carry its own ``?maxsize=`` if a different pool is
+    intended.)
     """
     try:
-        from bootstrap_config import get_postgres_config, get_postgres_pool_limits
+        from bootstrap_config import get_compat_pool_limits, get_postgres_config
 
         pg = get_postgres_config()
-        limits = get_postgres_pool_limits()
+        limits = get_compat_pool_limits()
     except Exception:
         return ""
     user = quote(str(pg["user"]), safe="")
@@ -334,6 +366,8 @@ def _derive_main_database_url() -> str:
     base = f"asyncpg://{user}:{password}@{host}:{port}/{database}"
     # Tortoise reads ?maxsize=/?minsize= (see AsyncpgDBClient.__init__); without
     # these it falls back to maxsize=5/minsize=1 regardless of the main pool.
+    # minsize may be 0 here (compat layer connects lazily); asyncpg accepts that,
+    # but keep the query param well-formed either way.
     return f"{base}?maxsize={limits['max_size']}&minsize={limits['min_size']}"
 
 
@@ -343,6 +377,7 @@ def load_settings() -> UserPlatformSettings:
         # No dedicated URL configured: reuse the main service's PostgreSQL
         # database (additive mc_* tables only).
         database_url = _derive_main_database_url()
+    mirror_mode = _resolve("MIRROR_MODE", "")
     return UserPlatformSettings(
         # 默认启用：用户门户/console、节点页、团队等 C 端功能是主部署形态；
         # 纯网关部署显式设 AI_LUBRICANT_COMPAT_ENABLED=false 关闭（此前默认 false
@@ -353,9 +388,11 @@ def load_settings() -> UserPlatformSettings:
         system_user_id=_resolve("AI_LUBRICANT_SYSTEM_USER_ID", "00000000-0000-0000-0000-000000000001", legacy_name="MONKEYCODE_SYSTEM_USER_ID"),
         system_user_name=_resolve("AI_LUBRICANT_SYSTEM_USER_NAME", "system", legacy_name="MONKEYCODE_SYSTEM_USER_NAME"),
         system_user_email=_resolve("AI_LUBRICANT_SYSTEM_USER_EMAIL", "system@ai-lubricant.local", legacy_name="MONKEYCODE_SYSTEM_USER_EMAIL"),
-        # 单机兜底默认指向本机 node_server（:8003）；compose 部署由容器环境变量
-        # 硬编码 http://node-server:8003 覆盖。空值曾让节点页报「未配置控制面」。
-        agent_compose_base_url=_resolve("AGENT_COMPOSE_BASE_URL", "http://127.0.0.1:8003"),
+        # D1 后节点控制面已并入主进程（uvicorn 承载 /ws/node + NodeService unary），
+        # 数据面→控制面的回环就是主服务自身端口（SERVER_PORT，默认 8001），不再是
+        # 退役的独立 node_server（:8003）。compose 部署由容器环境变量覆盖为
+        # http://127.0.0.1:8001（本容器）或 http://ai-lubricant:8001（tunnel 容器）。
+        agent_compose_base_url=_resolve("AGENT_COMPOSE_BASE_URL", f"http://127.0.0.1:{_resolve_int('SERVER_PORT', 8001)}"),
         node_control_token=_resolve_first(("NODE_CONTROL_TOKEN", "AGENT_COMPOSE_NODE_API_TOKEN"), ""),
         agent_compose_timeout=_resolve_int("AGENT_COMPOSE_TIMEOUT", 30),
         agent_compose_node_bin_dir=_resolve("AGENT_COMPOSE_NODE_BIN_DIR", ""),
@@ -364,6 +401,7 @@ def load_settings() -> UserPlatformSettings:
         agent_compose_nodejs_mirror=_resolve("AGENT_COMPOSE_NODEJS_MIRROR", "https://nodejs.org/dist"),
         xcode_target_version=_resolve("XCODE_TARGET_VERSION", "latest"),
         node_review_image=_resolve("AI_LUBRICANT_NODE_REVIEW_IMAGE", "ai-lubricant-node-review:local", legacy_name="MONKEYCODE_NODE_REVIEW_IMAGE"),
+        device_auto_claim_enabled=_resolve_bool("AI_LUBRICANT_DEVICE_AUTO_CLAIM", default=True),
         node_server_enabled=_resolve_bool("AGENT_COMPOSE_NODE_SERVER_ENABLED", default=True),
         node_credential_encryption_key=_resolve_first(("NODE_CREDENTIAL_ENCRYPTION_KEY",), ""),
         node_server_public_url=_resolve("AGENT_COMPOSE_NODE_SERVER_PUBLIC_URL", ""),
@@ -378,7 +416,27 @@ def load_settings() -> UserPlatformSettings:
         session_cookie_secure=_resolve_bool("AI_LUBRICANT_SESSION_SECURE", False, legacy_name="MONKEYCODE_SESSION_SECURE"),
         webhook_public_origin=_resolve("AI_LUBRICANT_WEBHOOK_PUBLIC_ORIGIN", "", legacy_name="MONKEYCODE_WEBHOOK_PUBLIC_ORIGIN"),
         review_project_max_concurrency=max(1, _resolve_int("AI_LUBRICANT_REVIEW_PROJECT_MAX_CONCURRENCY", 2, legacy_name="MONKEYCODE_REVIEW_PROJECT_MAX_CONCURRENCY")),
-        mirror_mode=_resolve("MIRROR_MODE", ""),
+        mirror_mode=mirror_mode,
+        env_session_sync_interval=max(0, _resolve_int("AI_LUBRICANT_ENV_SESSION_SYNC_INTERVAL", 300, legacy_name="MONKEYCODE_ENV_SESSION_SYNC_INTERVAL")),
+        ai_lubricant_python_version=_resolve("AI_LUBRICANT_PYTHON_VERSION", "3.12"),
+        # Python 解释器归档的镜像：默认直接写死 GitHub 加速前缀（gh-proxy.com，
+        # 2026-11-09 从服务端与国内节点两侧实测 ~6s 拉通清单）——解释器本体
+        # 只在 python-build-standalone 的 GitHub Releases 上，不在 PyPI；
+        # 「国内那几个源」对 pip 依赖成立（见 ai_lubricant_pip_mirror），对
+        # 解释器本体只有 GitHub 加速这一种形态。节点绑定了代理时仍优先生效
+        # （resolve_python_asset 的 url_prefix 会叠加改写）。
+        ai_lubricant_python_mirror=_resolve(
+            "AI_LUBRICANT_PYTHON_MIRROR",
+            "https://gh-proxy.com/https://github.com/astral-sh/python-build-standalone",
+        ),
+        # pip 依赖镜像与 MIRROR_MODE 同口径（cn 默认清华源）：pip 直连 PyPI 在
+        # 国内节点上常见「Connection interrupted」下载中断，依赖装不满就报
+        # 「安装服务依赖失败」。显式 AI_LUBRICANT_PIP_MIRROR 始终优先。
+        ai_lubricant_pip_mirror=_resolve(
+            "AI_LUBRICANT_PIP_MIRROR",
+            _CN_PIP_MIRROR if mirror_mode.strip().lower() == "cn" else "",
+        ),
+        ai_lubricant_auto_deploy=_resolve_bool("AI_LUBRICANT_AUTO_DEPLOY", True),
     )
 
 

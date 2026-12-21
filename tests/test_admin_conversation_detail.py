@@ -28,14 +28,16 @@ def patched_admin(monkeypatch):
 
 
 def _patch_store(monkeypatch, conv, messages):
-    from agent import conversation_store
+    from agent_service_v2 import conversation_store
 
     monkeypatch.setattr(conversation_store, "is_ready", lambda: True)
 
     async def _get_conversation(conv_id):
         return conv
 
-    async def _get_messages(conv_id):
+    async def _get_messages(conv_id, *, timeline=False):
+        # 管理端对话详情是显示路径 → 必须折叠时间线（timeline=True）。
+        assert timeline is True
         return messages
 
     monkeypatch.setattr(conversation_store, "get_conversation", _get_conversation)

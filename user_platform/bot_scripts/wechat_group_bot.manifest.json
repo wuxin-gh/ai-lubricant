@@ -1,0 +1,11 @@
+{
+  "id": "wechat_group_bot",
+  "name": "微信群 Bot 主脚本",
+  "version": "1",
+  "entry": "wechat_group_bot.js",
+  "timeout_ms": 0,
+  "memory_limit_bytes": 33554432,
+  "heartbeat_ms": 15000,
+  "autostart": true,
+  "permissions": ["screen", "action", "app", "events", "net", "log"]
+}

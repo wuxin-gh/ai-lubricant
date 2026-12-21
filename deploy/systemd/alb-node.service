@@ -1,26 +1,21 @@
-# alb-node.service —— 节点控制面（先于主服务启动，切换铁律）
+# alb-node.service —— 已退役（2026-10-27）
 #
-# WorkingDirectory=current 软链；ExecStart 用 current/venv/bin/python，每次
-# 重启都从当前 release 跑。EnvironmentFile=shared/alb.env 注入 APP_VERSION +
-# 运行时数据目录覆盖（GENERIC_AGENT_* / ATTACHMENTS_ROOT / LOG_DIR / 等）。
+# 节点控制面不再作为独立 systemd 单元启动：main（alb-main.service）在自身生命
+# 周期内把 `python -m node_server` 作为子进程拉起并监管（见仓库根
+# node_server_supervisor.py，NODE_SERVER_SUPERVISE=false 可关）。重启 alb-main
+# 即等价于重启控制面。
 #
-# PG/Redis 不在本 unit 的依赖里——部署形态各异（远端/本机 docker/systemd），
-# 应用层自带连接重试（db.py / redis 客户端）。如需顺序约束，本地改 After=/Wants=。
+# 本单元保留为**空操作**：bootstrap/升级脚本仍会复制并 enable 它（历史安装的
+# 机器上旧版单元也不会再抢 8003 端口），ExecStart=/bin/true 不起任何进程。
+# 若确定部署机上没有旧的 alb-node 残留，可手动 `systemctl disable --now
+# alb-node` 后删除本文件。
 [Unit]
-Description=Ai Lubricant 节点控制面
-After=network.target
-# 切换铁律：主服务依赖控制面先行，alb-main 的 After=alb-node.service 保证顺序
+Description=灵枢 节点控制面（已退役：由 alb-main 子进程监管）
 
 [Service]
-Type=simple
-WorkingDirectory=/opt/ai-lubricant/current
-EnvironmentFile=/opt/ai-lubricant/shared/alb.env
-ExecStart=/opt/ai-lubricant/current/venv/bin/python -m node_server
-Restart=on-failure
-RestartSec=5
-# 健康检查：control plane :8003/health。$${VAR:-default} 里的 $$ 是 systemd 转义
-# ——不写成 $$，systemd 会先按变量名 "NODE_CONTROL_PORT:-8003" 展开成空串。
-ExecStartPost=/opt/ai-lubricant/shared/wait-health.sh 8003 /health 120
+Type=oneshot
+ExecStart=/bin/true
+RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target

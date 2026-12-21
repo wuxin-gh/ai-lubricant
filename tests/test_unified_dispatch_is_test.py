@@ -98,7 +98,7 @@ def _patch_pool(monkeypatch, clients, *, channel=None, provider="p1"):
     monkeypatch.setattr(ModelClientPool, "has_model_route", classmethod(lambda cls, m: m in routes))
     monkeypatch.setattr(ModelClientPool, "all_model_ids", classmethod(lambda cls: set(routes)))
     # _model_tpm_available / _route_supports_operation 是 async
-    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, m: _async_true()))
+    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, p, m: _async_true()))
     monkeypatch.setattr(ModelClientPool, "_route_supports_operation", classmethod(lambda cls, route, model, op, snapshot=None: _async_true()))
     # 这两个是同步
     monkeypatch.setattr(ModelClientPool, "_model_provider_quota_available", classmethod(lambda cls, m, p: True))

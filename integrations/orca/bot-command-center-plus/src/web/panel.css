@@ -1,0 +1,1978 @@
+/* Native Orca theme-adaptive stylesheet for Bot Command Center */
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+:root {
+  --bcc-bg: var(--orca-background, #111318);
+  --bcc-surface: var(--orca-card, #171a21);
+  --bcc-surface-2: var(--orca-muted, #1e222b);
+  --bcc-hover: var(--orca-accent, #252a36);
+  --bcc-border: var(--orca-border, rgba(255, 255, 255, 0.1));
+  --bcc-input-border: var(--orca-input, rgba(255, 255, 255, 0.14));
+  --bcc-text: var(--orca-foreground, #e7eaf0);
+  --bcc-muted: var(--orca-muted-foreground, #8b93a3);
+  --bcc-primary: var(--orca-primary, #5b8cff);
+  --bcc-primary-fg: var(--orca-primary-foreground, #ffffff);
+  --bcc-ring: var(--orca-ring, #5b8cff);
+  --bcc-radius: var(--orca-radius, 8px);
+  --bcc-font: var(--orca-font-sans, -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Text", sans-serif);
+  --bcc-mono: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+
+  --bcc-green: #22c55e;
+  --bcc-amber: #f59e0b;
+  --bcc-gray: #64748b;
+  --bcc-paused: #64748b;
+  --bcc-remote-bg: rgba(56, 189, 248, 0.16);
+  --bcc-remote-fg: #38bdf8;
+  --bcc-waiting-bg: rgba(245, 158, 11, 0.16);
+  --bcc-waiting-fg: #f59e0b;
+  --bcc-working-bg: rgba(34, 197, 94, 0.15);
+  --bcc-working-fg: #22c55e;
+  --bcc-selected-bg: rgba(91, 140, 255, 0.14);
+  --bcc-group-accent: #6366f1;
+  --bcc-group-accent-soft: rgba(99, 102, 241, 0.16);
+  --bcc-group-accent-hover: rgba(99, 102, 241, 0.1);
+  --bcc-group-accent-border: rgba(99, 102, 241, 0.38);
+  --bcc-group-tag-fg: #a5b4fc;
+}
+
+html.light,
+html[data-theme="light"] {
+  --bcc-remote-bg: rgba(2, 132, 199, 0.12);
+  --bcc-remote-fg: #0369a1;
+  --bcc-waiting-bg: rgba(217, 119, 6, 0.12);
+  --bcc-waiting-fg: #b45309;
+  --bcc-working-bg: rgba(22, 163, 74, 0.12);
+  --bcc-working-fg: #15803d;
+  --bcc-selected-bg: rgba(37, 99, 235, 0.1);
+  --bcc-group-accent: #4f46e5;
+  --bcc-group-accent-soft: rgba(79, 70, 229, 0.12);
+  --bcc-group-accent-hover: rgba(79, 70, 229, 0.08);
+  --bcc-group-accent-border: rgba(79, 70, 229, 0.32);
+  --bcc-group-tag-fg: #4338ca;
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bcc-surface);
+  color: var(--bcc-text);
+  font-family: var(--bcc-font);
+  font-size: 12.5px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+}
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  width: 100%;
+  background: var(--bcc-surface);
+}
+
+/* Header */
+.panel-header {
+  padding: 10px 10px 8px;
+  border-bottom: 1px solid var(--bcc-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.panel-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.panel-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.panel-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--bcc-text);
+  white-space: nowrap;
+}
+
+.panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.view-switch {
+  display: inline-flex;
+  background: var(--bcc-bg);
+  border: 1px solid var(--bcc-border);
+  border-radius: 6px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.view-btn {
+  border: none;
+  background: transparent;
+  color: var(--bcc-muted);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.view-btn:hover {
+  color: var(--bcc-text);
+}
+
+.view-btn.active {
+  background: var(--bcc-surface-2);
+  color: var(--bcc-text);
+  font-weight: 500;
+}
+
+.icon-btn {
+  border: 1px solid var(--bcc-border);
+  background: var(--bcc-bg);
+  color: var(--bcc-muted);
+  font-size: 11px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.icon-btn:hover {
+  background: var(--bcc-hover);
+  color: var(--bcc-text);
+}
+
+.icon-btn.active {
+  border-color: var(--bcc-primary);
+  color: var(--bcc-primary);
+  background: var(--bcc-selected-bg);
+}
+
+.icon-btn.spinning .spin-icon {
+  display: inline-block;
+  animation: bcc-spin 0.8s linear infinite;
+}
+
+@keyframes bcc-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+/* Search & Host Filter */
+.search-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.search-input {
+  flex: 1;
+  min-width: 0;
+  background: var(--bcc-bg);
+  border: 1px solid var(--bcc-input-border);
+  border-radius: 6px;
+  color: var(--bcc-text);
+  font-size: 12px;
+  padding: 5px 8px;
+  outline: none;
+}
+
+.search-input:focus {
+  border-color: var(--bcc-ring);
+}
+
+.search-input::placeholder {
+  color: var(--bcc-muted);
+  opacity: 0.75;
+}
+
+.host-select {
+  background: var(--bcc-bg);
+  border: 1px solid var(--bcc-input-border);
+  border-radius: 6px;
+  color: var(--bcc-text);
+  font-size: 11px;
+  padding: 5px 6px;
+  outline: none;
+  cursor: pointer;
+  max-width: 118px;
+}
+
+/* Status Pills */
+.status-pills {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.pill {
+  border: 1px solid var(--bcc-border);
+  background: transparent;
+  color: var(--bcc-muted);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.pill:hover {
+  background: var(--bcc-hover);
+  color: var(--bcc-text);
+}
+
+.pill.active {
+  background: var(--bcc-selected-bg);
+  border-color: var(--bcc-primary);
+  color: var(--bcc-text);
+  font-weight: 500;
+}
+
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.dot.working {
+  background: var(--bcc-green);
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.55);
+}
+
+.dot.waiting {
+  background: var(--bcc-amber);
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.55);
+}
+
+.dot.idle {
+  background: var(--bcc-gray);
+}
+
+.dot.paused {
+  background: transparent;
+  border: 1.5px dashed var(--bcc-paused);
+}
+
+/* Group Manager Drawer */
+.manager-drawer {
+  border-bottom: 1px solid var(--bcc-border);
+  background: var(--bcc-bg);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 55vh;
+  overflow-y: auto;
+  flex-shrink: 0;
+}
+
+.manager-drawer.hidden {
+  display: none;
+}
+
+.manager-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.manager-title {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.manager-create {
+  display: flex;
+  gap: 5px;
+}
+
+.manager-icon-input {
+  width: 38px;
+  text-align: center;
+  background: var(--bcc-surface);
+  border: 1px solid var(--bcc-input-border);
+  border-radius: 6px;
+  color: var(--bcc-text);
+  font-size: 13px;
+  padding: 4px;
+}
+
+.manager-name-input {
+  flex: 1;
+  min-width: 0;
+  background: var(--bcc-surface);
+  border: 1px solid var(--bcc-input-border);
+  border-radius: 6px;
+  color: var(--bcc-text);
+  font-size: 12px;
+  padding: 4px 8px;
+}
+
+.primary-btn {
+  border: none;
+  background: var(--bcc-primary);
+  color: var(--bcc-primary-fg);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.primary-btn:hover {
+  opacity: 0.92;
+}
+
+.manager-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.manager-card {
+  background: var(--bcc-surface);
+  border: 1px solid var(--bcc-border);
+  border-radius: 8px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.manager-card-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.danger-btn {
+  border: 1px solid var(--bcc-border);
+  background: transparent;
+  color: var(--bcc-muted);
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.danger-btn:hover {
+  color: #ef4444;
+  border-color: rgba(239, 68, 68, 0.45);
+}
+
+.member-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.member-chip {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--bcc-border);
+  background: transparent;
+  color: var(--bcc-muted);
+  cursor: pointer;
+  user-select: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.manager-section-label {
+  font-size: 10.5px;
+  color: var(--bcc-muted);
+  font-weight: 500;
+  margin-top: 2px;
+}
+
+.manager-readonly-card {
+  background: var(--bcc-surface);
+  border: 1px dashed var(--bcc-border);
+  border-radius: 8px;
+  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.manager-readonly-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.manager-source-tag {
+  flex-shrink: 0;
+  font-size: 9.5px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--bcc-surface-2);
+  color: var(--bcc-muted);
+}
+
+.manager-readonly-head .enter-chat-tag {
+  cursor: pointer;
+}
+
+.manager-hint, .manager-readonly-members {
+  font-size: 10.5px;
+  color: var(--bcc-muted);
+  line-height: 1.5;
+}
+
+.member-chip.assigned {
+  background: var(--bcc-selected-bg);
+  border-color: var(--bcc-primary);
+  color: var(--bcc-text);
+}
+
+.manager-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* Scrollable Content */
+.panel-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 10px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.panel-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+
+.panel-scroll::-webkit-scrollbar-thumb {
+  background: var(--bcc-border);
+  border-radius: 4px;
+}
+
+/* Group Section */
+.group-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 7px;
+  border-radius: 7px;
+  background: var(--bcc-surface-2);
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.12s;
+}
+
+.group-header:hover {
+  background: var(--bcc-hover);
+}
+
+.group-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.chev {
+  font-size: 10px;
+  color: var(--bcc-muted);
+  width: 12px;
+  text-align: center;
+  transition: transform 0.15s;
+}
+
+.group-block.collapsed .chev {
+  transform: rotate(-90deg);
+}
+
+.group-icon {
+  font-size: 13px;
+}
+
+.group-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--bcc-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.group-count {
+  font-size: 10.5px;
+  color: var(--bcc-muted);
+}
+
+.group-badges {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.mini-badge {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-weight: 500;
+}
+
+.mini-badge.waiting {
+  background: var(--bcc-waiting-bg);
+  color: var(--bcc-waiting-fg);
+}
+
+.mini-badge.working {
+  background: var(--bcc-working-bg);
+  color: var(--bcc-working-fg);
+}
+
+.group-block.collapsed .bot-container {
+  display: none;
+}
+
+/* Plan A: Clickable Group Header + Independent Collapse Button */
+.group-header-a {
+  display: flex;
+  align-items: stretch;
+  background: var(--bcc-surface-2);
+  border: 1px solid var(--bcc-border);
+  border-radius: 9px;
+  overflow: hidden;
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+
+.group-header-a:hover {
+  border-color: var(--bcc-group-accent);
+}
+
+.group-header-a.selected {
+  background: var(--bcc-group-accent-soft);
+  border-color: var(--bcc-group-accent);
+  box-shadow: 0 0 0 1px var(--bcc-group-accent-border);
+}
+
+.group-collapse-btn {
+  width: 28px;
+  border: none;
+  border-right: 1px solid var(--bcc-border);
+  background: transparent;
+  color: var(--bcc-muted);
+  cursor: pointer;
+  font-size: 11px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background 0.12s, color 0.12s;
+}
+
+.group-collapse-btn:hover {
+  background: var(--bcc-hover);
+  color: var(--bcc-text);
+}
+
+.group-open-area {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  padding: 6px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  color: inherit;
+  font-family: inherit;
+  transition: background 0.12s;
+}
+
+.group-open-area:hover {
+  background: var(--bcc-group-accent-hover);
+}
+
+.group-open-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.group-stack-av {
+  position: relative;
+  width: 26px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
+.group-stack-av .mini-av {
+  position: absolute;
+  width: 17px;
+  height: 17px;
+  border-radius: 5px;
+  border: 1.5px solid var(--bcc-surface-2);
+  top: 1px;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+}
+
+.group-stack-av .mini-av:first-child {
+  left: 0;
+  z-index: 2;
+}
+
+.group-stack-av .mini-av:last-child {
+  left: 9px;
+  z-index: 1;
+}
+
+.group-stack-av .mini-av:only-child {
+  left: 4px;
+}
+
+.group-text-col {
+  min-width: 0;
+  flex: 1;
+}
+
+.group-name-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.group-preview {
+  font-size: 10.5px;
+  color: var(--bcc-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 1px;
+}
+
+.enter-chat-tag {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--bcc-group-tag-fg);
+  background: var(--bcc-group-accent-soft);
+  border: 1px solid var(--bcc-group-accent-border);
+  padding: 2px 6px;
+  border-radius: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.group-header-a.selected .enter-chat-tag,
+.manager-readonly-head .enter-chat-tag:hover,
+.group-open-area:hover .enter-chat-tag {
+  background: var(--bcc-group-accent);
+  color: #ffffff;
+  border-color: var(--bcc-group-accent);
+}
+
+.enter-chat-tag.sidebar-hint-tag,
+.group-open-area:hover .enter-chat-tag.sidebar-hint-tag {
+  color: var(--bcc-muted);
+  background: var(--bcc-surface);
+  border-color: var(--bcc-border);
+  font-weight: 500;
+}
+
+/* Grid View (2-3 columns adaptive) */
+.bot-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
+  gap: 6px;
+}
+
+.bot-card {
+  position: relative;
+  background: var(--bcc-surface-2);
+  border: 1px solid var(--bcc-border);
+  border-radius: 9px;
+  padding: 10px 6px 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  transition: transform 0.12s, border-color 0.12s, background 0.12s;
+  text-align: center;
+}
+
+.bot-card:hover {
+  background: var(--bcc-hover);
+  border-color: var(--bcc-input-border);
+  transform: translateY(-1px);
+}
+
+.bot-card.selected {
+  border-color: var(--bcc-primary);
+  background: var(--bcc-selected-bg);
+}
+
+.bot-card.paused-card {
+  opacity: 0.58;
+}
+
+.avatar-wrap {
+  position: relative;
+  width: 34px;
+  height: 34px;
+}
+
+.avatar-box {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 17px;
+  overflow: hidden;
+}
+
+.avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  user-select: none;
+  pointer-events: none;
+}
+
+.mini-avatar-img {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  object-fit: cover;
+  vertical-align: -2px;
+  margin-right: 2px;
+  flex-shrink: 0;
+}
+
+.status-badge-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid var(--bcc-surface-2);
+}
+
+.status-badge-dot.working { background: var(--bcc-green); }
+.status-badge-dot.waiting { background: var(--bcc-amber); }
+.status-badge-dot.idle { background: var(--bcc-gray); }
+.status-badge-dot.paused {
+  background: var(--bcc-surface-2);
+  border: 1.5px dashed var(--bcc-paused);
+}
+
+.card-name {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--bcc-text);
+  width: 100%;
+  line-height: 1.28;
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.card-name span {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.card-meta {
+  font-size: 9.5px;
+  color: var(--bcc-muted);
+}
+
+.bot-memberships {
+  color: var(--bcc-muted);
+  font-size: 10px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.remote-tag {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  font-size: 9px;
+  color: var(--bcc-remote-fg);
+  background: var(--bcc-remote-bg);
+  padding: 0 4px;
+  border-radius: 3px;
+  max-width: 44px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-count-btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  border: none;
+  font-size: 9.5px;
+  color: var(--bcc-muted);
+  background: var(--bcc-bg);
+  padding: 0 5px;
+  height: 16px;
+  border-radius: 999px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.chat-count-btn:hover {
+  color: var(--bcc-text);
+  background: var(--bcc-hover);
+}
+
+/* Compact List View */
+.bot-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bot-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--bcc-surface-2);
+  border: 1px solid var(--bcc-border);
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.bot-row:hover {
+  background: var(--bcc-hover);
+  border-color: var(--bcc-input-border);
+}
+
+.bot-row.selected {
+  border-color: var(--bcc-primary);
+  background: var(--bcc-selected-bg);
+}
+
+.bot-row.paused-card {
+  opacity: 0.58;
+}
+
+.row-avatar {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.row-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.row-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.row-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--bcc-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.row-remote {
+  font-size: 9.5px;
+  color: var(--bcc-remote-fg);
+  background: var(--bcc-remote-bg);
+  padding: 0 4px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.row-desc {
+  font-size: 10.5px;
+  color: var(--bcc-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.row-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.row-status-text {
+  font-size: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--bcc-muted);
+}
+
+.row-chats-btn {
+  border: none;
+  background: transparent;
+  font-size: 10px;
+  color: var(--bcc-muted);
+  cursor: pointer;
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+.row-chats-btn:hover {
+  background: var(--bcc-bg);
+  color: var(--bcc-text);
+}
+
+/* Expanded Sessions Drawer */
+.chats-drawer {
+  border-top: 1px solid var(--bcc-border);
+  background: var(--bcc-bg);
+  padding: 8px 10px;
+  max-height: 210px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.chats-drawer.hidden {
+  display: none;
+}
+
+.chats-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.chat-item {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--bcc-border);
+  background: var(--bcc-surface);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.chat-item:hover {
+  background: var(--bcc-hover);
+  border-color: var(--bcc-primary);
+}
+
+.chat-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.chat-item-title {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--bcc-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chat-home-tag {
+  font-size: 9.5px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bcc-selected-bg);
+  color: var(--bcc-primary);
+  flex-shrink: 0;
+}
+
+.chat-item-preview {
+  font-size: 10.5px;
+  color: var(--bcc-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Empty & Toast */
+.empty-state {
+  text-align: center;
+  color: var(--bcc-muted);
+  padding: 28px 12px;
+  font-size: 12px;
+}
+
+.toast {
+  position: fixed;
+  left: 10px;
+  right: 10px;
+  bottom: 10px;
+  background: var(--bcc-bg);
+  border: 1px solid var(--bcc-border);
+  color: var(--bcc-text);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 11.5px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+  z-index: 20;
+}
+
+.toast.hidden {
+  display: none;
+}
+
+.toast.error {
+  border-color: rgba(239, 68, 68, 0.55);
+}
+
+/* ============================================================================
+   Bot 指挥台+ additions.
+   Every rule below is NEW: original selectors above are untouched, so the
+   Bot 指挥台 look (avatars, stacked group avatars, caret, 进群聊 tag, preview,
+   badges, drawers, toast) is exactly the same. New pieces reuse the same
+   variables, radii and type sizes so the narrow sidebar stays compact.
+   ========================================================================== */
+
+/* Header:「所有待审」count chip inside the existing .icon-btn. */
+.count-chip {
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--bcc-surface-2);
+  color: var(--bcc-muted);
+  font-size: 9.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+
+.count-chip.has-items {
+  background: var(--bcc-waiting-bg);
+  color: var(--bcc-waiting-fg);
+}
+
+#reviewsBtn.active,
+#reviewsBtn:hover {
+  border-color: var(--bcc-primary);
+}
+
+/* Card corner「跳转」— same small rounded pill as the original .chat-count-btn. */
+.jump-btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  border: none;
+  font-size: 9.5px;
+  line-height: 1;
+  color: var(--bcc-muted);
+  background: var(--bcc-bg);
+  padding: 0 5px;
+  height: 16px;
+  border-radius: 999px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  transition: color 0.12s, background 0.12s;
+}
+
+.jump-btn:hover {
+  color: var(--bcc-primary-fg);
+  background: var(--bcc-primary);
+}
+
+/* Two clickable numbers under the card: 待审查 / 会话. */
+.card-numbers {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  flex-wrap: wrap;
+  margin-top: 1px;
+}
+
+.review-count-btn,
+.session-count-btn {
+  border: 1px solid var(--bcc-border);
+  background: var(--bcc-bg);
+  color: var(--bcc-muted);
+  font-size: 9.5px;
+  line-height: 1;
+  padding: 0 5px;
+  height: 15px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  transition: color 0.12s, background 0.12s, border-color 0.12s;
+}
+
+.review-count-btn:hover,
+.session-count-btn:hover {
+  color: var(--bcc-text);
+  background: var(--bcc-hover);
+}
+
+.review-count-btn.has-items {
+  border-color: var(--bcc-waiting-bg);
+  background: var(--bcc-waiting-bg);
+  color: var(--bcc-waiting-fg);
+  font-weight: 600;
+}
+
+/* Project cards: same card, only the project accent replaces the bot accent. */
+.bot-card.project-card .avatar-box {
+  font-size: 16px;
+}
+
+.bot-row .card-numbers {
+  margin-top: 2px;
+  justify-content: flex-end;
+}
+
+/* Popups (待审查 / 会话 / 详情 / 所有待审). In-panel sheets, not separate windows. */
+.modal-scrim {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.35);
+  z-index: 12;
+}
+
+.modal-scrim.hidden {
+  display: none;
+}
+
+.modal {
+  position: fixed;
+  left: 6px;
+  right: 6px;
+  top: 34px;
+  bottom: 6px;
+  z-index: 13;
+  background: var(--bcc-surface);
+  border: 1px solid var(--bcc-border);
+  border-radius: 10px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+}
+
+.modal.hidden {
+  display: none;
+}
+
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--bcc-border);
+  position: sticky;
+  top: -8px;
+  background: var(--bcc-surface);
+  z-index: 1;
+}
+
+.modal-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.review-item,
+.session-item {
+  border: 1px solid var(--bcc-border);
+  background: var(--bcc-surface-2);
+  border-radius: 8px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.session-item {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.session-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.review-owner {
+  font-size: 10px;
+  color: var(--bcc-muted);
+}
+
+.review-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.mini-btn {
+  border: 1px solid var(--bcc-border);
+  background: transparent;
+  color: var(--bcc-muted);
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.12s, background 0.12s, border-color 0.12s;
+}
+
+.mini-btn:hover {
+  color: var(--bcc-text);
+  background: var(--bcc-hover);
+}
+
+/* Right-side「查看」on each session row. */
+.mini-btn.view-btn {
+  flex-shrink: 0;
+  color: var(--bcc-primary);
+  border-color: var(--bcc-group-accent-border);
+}
+
+.mini-btn.view-btn:hover {
+  color: var(--bcc-primary-fg);
+  background: var(--bcc-primary);
+  border-color: var(--bcc-primary);
+}
+
+.detail-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.detail-workspace {
+  font-size: 10px;
+  color: var(--bcc-muted);
+}
+
+.detail-body {
+  flex: 1;
+  min-height: 60px;
+  overflow-y: auto;
+  border: 1px solid var(--bcc-border);
+  border-radius: 8px;
+  background: var(--bcc-surface-2);
+  padding: 6px 8px;
+}
+
+.detail-text {
+  font-family: var(--bcc-mono);
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: var(--bcc-text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 0;
+}
+
+.detail-reply {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.reply-input {
+  width: 100%;
+  resize: vertical;
+  background: var(--bcc-bg);
+  border: 1px solid var(--bcc-input-border);
+  border-radius: 6px;
+  color: var(--bcc-text);
+  font-family: var(--bcc-font);
+  font-size: 11.5px;
+  padding: 5px 8px;
+  outline: none;
+}
+
+.reply-input:focus {
+  border-color: var(--bcc-ring);
+}
+
+.detail-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.mini-badge.idle {
+  background: var(--bcc-surface-2);
+  color: var(--bcc-muted);
+}
+
+/* ============================================================================
+   Bot 指挥台+ v2 refinements.
+   (1) 审查数量 badge on group headers, (2) readable type scale (the sidebar
+   was too small), (3) 审查看板-style review cards & popups.
+   Original selectors above are untouched; these either add new classes or
+   raise the size of the original ones so nothing looks like a different app.
+   ========================================================================== */
+
+/* ── 群组头「审查 N」: a distinct colour from the amber 等你 / green 运行 badges. ── */
+.group-review-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  background: rgba(139, 92, 246, 0.16);
+  color: #a78bfa;
+  border: 1px solid rgba(139, 92, 246, 0.38);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+html.light .group-review-tag,
+html[data-theme='light'] .group-review-tag {
+  background: rgba(124, 58, 237, 0.1);
+  color: #6d28d9;
+  border-color: rgba(124, 58, 237, 0.3);
+}
+
+/* The group header is now a plain block; only「进群聊」is a button. */
+.group-open-area {
+  user-select: none;
+}
+
+.group-header-a .enter-chat-tag {
+  cursor: pointer;
+  margin: 0 8px 0 0;
+  align-self: center;
+  flex-shrink: 0;
+}
+
+/* ── Type scale: raise the smallest labels so the sidebar is readable. ── */
+html,
+body {
+  font-size: 13.5px;
+}
+
+.panel-title { font-size: 14px; }
+.icon-btn { font-size: 12px; height: 26px; }
+.count-chip { font-size: 10.5px; height: 16px; }
+.group-name { font-size: 13px; }
+.group-count { font-size: 11.5px; }
+.group-preview { font-size: 11.5px; }
+.mini-badge { font-size: 10.5px; }
+.card-name { font-size: 11.5px; }
+.card-meta { font-size: 10.5px; }
+.bot-memberships { font-size: 10.5px; }
+.remote-tag { font-size: 10px; }
+.jump-btn { font-size: 10px; height: 17px; padding: 0 6px; }
+.review-count-btn,
+.session-count-btn { font-size: 10.5px; height: 17px; padding: 0 6px; }
+.enter-chat-tag { font-size: 10.5px; padding: 3px 7px; }
+.row-name { font-size: 13px; }
+.row-desc { font-size: 11.5px; }
+.row-status-text { font-size: 10.5px; }
+.chat-item-title { font-size: 12.5px; }
+.chat-item-preview { font-size: 11.5px; }
+.toast { font-size: 12.5px; }
+.empty-state { font-size: 12.5px; }
+
+/* ── Popup shell: taller header, readable titles. ── */
+.modal { padding: 10px; gap: 8px; }
+.modal-head {
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-bottom: 7px;
+  top: -10px;
+}
+.modal-head-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.modal-head-scope {
+  font-size: 11px;
+  color: var(--bcc-muted);
+  margin-left: auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 45%;
+}
+.modal-title { font-size: 13.5px; }
+.modal-count-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+}
+.modal-count-badge.warning { background: var(--bcc-waiting-bg); color: var(--bcc-waiting-fg); }
+.modal-count-badge.success { background: var(--bcc-working-bg); color: var(--bcc-working-fg); }
+.modal-count-badge.neutral { background: var(--bcc-surface-2); color: var(--bcc-muted); }
+
+/* ── 审查看板-style review card (ReviewCardView equivalent). ── */
+.review-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.review-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: var(--bcc-surface-2);
+  border: 1px solid var(--bcc-border);
+  border-left-width: 3px;
+}
+
+.review-card.pending { border-left-color: var(--bcc-amber); }
+.review-card.decision { border-left-color: #ef4444; border-color: rgba(239, 68, 68, 0.4); }
+
+.review-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.review-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--bcc-text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.review-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.review-badge.warning { background: var(--bcc-waiting-bg); color: var(--bcc-waiting-fg); }
+.review-badge.danger { background: rgba(239, 68, 68, 0.16); color: #f87171; }
+.review-badge.accent { background: var(--bcc-working-bg); color: var(--bcc-working-fg); }
+.review-badge.neutral { background: var(--bcc-surface); color: var(--bcc-muted); }
+
+.review-card-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--bcc-muted);
+}
+.review-ws { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.review-time { flex-shrink: 0; }
+.review-owner { font-size: 11px; color: var(--bcc-group-tag-fg); font-weight: 500; }
+
+.review-preview {
+  font-size: 11.5px;
+  color: var(--bcc-muted);
+  line-height: 1.55;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.review-detail {
+  max-height: 320px;
+  overflow-y: auto;
+  background: var(--bcc-bg);
+  border: 1px solid var(--bcc-border);
+  border-radius: 7px;
+  padding: 8px 9px;
+}
+.review-detail-text {
+  font-family: var(--bcc-mono);
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--bcc-text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 0;
+}
+.review-detail-loading {
+  font-size: 11.5px;
+  color: var(--bcc-muted);
+  padding: 4px 0;
+}
+
+.review-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+/* Compact buttons that read like the 审查看板 Button size="xs". */
+.rb-btn {
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--bcc-border);
+  background: transparent;
+  color: var(--bcc-text);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  transition: background 0.12s, border-color 0.12s, color 0.12s, opacity 0.12s;
+}
+.rb-btn:hover { background: var(--bcc-hover); }
+.rb-btn:disabled { opacity: 0.5; cursor: default; }
+.rb-ic { font-size: 10px; line-height: 1; }
+
+.rb-btn.success {
+  background: rgba(34, 197, 94, 0.16);
+  color: #22c55e;
+  border-color: rgba(34, 197, 94, 0.4);
+}
+.rb-btn.success:hover { background: rgba(34, 197, 94, 0.26); }
+
+.rb-btn.danger {
+  background: #ef4444;
+  color: #fff;
+  border-color: #ef4444;
+}
+.rb-btn.danger:hover { background: #dc2626; }
+
+.rb-btn.accent {
+  background: var(--bcc-primary);
+  color: var(--bcc-primary-fg);
+  border-color: var(--bcc-primary);
+}
+.rb-btn.accent:hover { opacity: 0.92; }
+
+.rb-btn.outline { color: var(--bcc-text); }
+.rb-btn.ghost { color: var(--bcc-muted); border-color: transparent; }
+.rb-btn.ghost:hover { color: var(--bcc-text); }
+
+html.light .rb-btn.success,
+html[data-theme='light'] .rb-btn.success { color: #15803d; }
+
+.review-reply-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+.review-reply-row .reply-input { flex: 1; }
+
+/* Empty state inside popups (mirrors EmptyState with a ✓ icon). */
+.review-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 26px 12px;
+  text-align: center;
+}
+.review-empty-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  color: #22c55e;
+  background: rgba(34, 197, 94, 0.16);
+}
+.review-empty-title { font-size: 13px; font-weight: 600; color: var(--bcc-text); }
+.review-empty-desc { font-size: 11.5px; color: var(--bcc-muted); line-height: 1.5; max-width: 260px; }
+
+/* ── 会话 popup: richer rows showing more of each message. ── */
+.session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.session-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: var(--bcc-surface-2);
+  border: 1px solid var(--bcc-border);
+}
+.session-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.session-preview {
+  font-size: 11.5px;
+  color: var(--bcc-muted);
+  line-height: 1.55;
+  white-space: normal;
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 5;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.session-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.mini-btn.view-btn { font-size: 11.5px; padding: 3px 10px; }
+
+/* Detail popup title line. */
+.detail-title-line {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--bcc-text);
+  word-break: break-word;
+}
+.detail-body { max-height: 46vh; }
+.detail-text { font-size: 11.5px; }
+.reply-input { font-size: 12.5px; }
+
+/* 会话 popup: 问/答 lines from a Bot's own chat history (shows more of each conversation). */
+.session-card.history { border-left: 3px solid var(--bcc-group-accent-border); }
+.session-msg {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+.session-msg-tag {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 600;
+  margin-top: 1px;
+}
+.session-msg-tag.q { background: var(--bcc-surface); color: var(--bcc-primary); border: 1px solid var(--bcc-group-accent-border); }
+.session-msg-tag.a { background: var(--bcc-working-bg); color: var(--bcc-working-fg); }
+.session-msg-text {
+  min-width: 0;
+  color: var(--bcc-muted);
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.session-card.history .session-msg-text { color: var(--bcc-text); }
+
+/* ============================================================================
+   Bot 指挥台+ v3 refinements.
+   (1) 跳转 becomes a larger icon button in the card corner,
+   (2) the card status line holds the status text + both clickable numbers on
+       one non-wrapping line,
+   (3) 未关联 section uses the Bot-group header + card look.
+   Nothing above this block is changed; these rules only override the v2 sizes
+   and add the few new classes.
+   ========================================================================== */
+
+/* ── 跳转: enlarged icon button (22×22 tap target, ↗ glyph). ── */
+.jump-btn {
+  width: 22px;
+  height: 22px;
+  top: 3px;
+  right: 3px;
+  padding: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1;
+  border-radius: 999px;
+  justify-content: center;
+}
+
+.jump-btn:hover {
+  color: var(--bcc-primary-fg);
+  background: var(--bcc-primary);
+}
+
+/* ── Card status line: status text + 待审查/会话 buttons on ONE line, no wrap/overflow. ── */
+.card-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.card-status-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.card-status-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+/* 待审查/会话 buttons inside the status row: same pill look, tight enough to fit a 3-column
+   narrow grid without wrapping (the status text yields first via ellipsis). */
+.card-status-row .review-count-btn,
+.card-status-row .session-count-btn {
+  height: 15px;
+  padding: 0 2.5px;
+  font-size: 9.5px;
+  border-radius: 999px;
+}
+
+/* 待审查 0 (no pending) is de-emphasised in grey. */
+.review-count-btn.is-empty {
+  color: var(--bcc-muted);
+  border-color: var(--bcc-border);
+  background: transparent;
+  opacity: 0.7;
+}
+
+/* The old standalone bottom numbers row is no longer rendered (kept for safety). */
+.card-numbers {
+  display: none;
+}
+
+/* ============================================================================
+   v4: the card status line was getting cramped in a 3-column grid.
+   Numbers become icon + count (words move to the tooltip / aria-label), the
+   status text shrinks to a colour-coded label, and the card gets a touch more
+   breathing room. Nothing above this block changes.
+   ========================================================================== */
+
+/* Slightly tighter type in the status line so icon+count fits without squeezing. */
+.card-status-row {
+  gap: 3px;
+  margin-top: 1px;
+}
+
+.card-status-text {
+  font-size: 9.5px;
+  letter-spacing: 0.2px;
+  opacity: 0.85;
+}
+
+/* Colour-code the status word so the dot and the text agree at a glance. */
+.card-status-text.status-working { color: var(--bcc-green); }
+.card-status-text.status-waiting { color: var(--bcc-amber); font-weight: 600; }
+
+/* Icon + count pills: compact and legible instead of three words each. */
+.card-status-row .review-count-btn,
+.card-status-row .session-count-btn {
+  height: 16px;
+  padding: 0 4px 0 3px;
+  font-size: 9.5px;
+  font-weight: 600;
+  gap: 2px;
+}
+
+.snum-ic {
+  font-size: 9px;
+  line-height: 1;
+  opacity: 0.75;
+}
+
+.review-count-btn.has-items .snum-ic {
+  opacity: 1;
+}
+
+/* Give the card a hair more room so the two pills and the word never touch the edges. */
+.bot-grid {
+  grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  gap: 7px;
+}
+
+.bot-card {
+  padding: 10px 7px 9px;
+  gap: 5px;
+}
+
+/* ============================================================================
+   v5: 已阅 state + 所有待审 filter + project card session subtitle.
+   Appended only; nothing above changes.
+   ========================================================================== */
+
+/* 所有待审 filter chips (待审 / 已阅). */
+.review-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 2px 6px;
+  flex-wrap: wrap;
+}
+
+.review-filter-chip {
+  border: 1px solid var(--bcc-border);
+  background: var(--bcc-bg);
+  color: var(--bcc-muted);
+  font-size: 11.5px;
+  line-height: 1;
+  padding: 4px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: color 0.12s, background 0.12s, border-color 0.12s;
+}
+
+.review-filter-chip:hover {
+  color: var(--bcc-text);
+  background: var(--bcc-hover);
+}
+
+.review-filter-chip.active {
+  color: var(--bcc-primary-fg);
+  background: var(--bcc-primary);
+  border-color: var(--bcc-primary);
+  font-weight: 600;
+}
+
+/* 已阅 card: acknowledged, quieter than 待审 but still clickable. */
+.review-card.read {
+  opacity: 0.82;
+  border-left: 3px solid var(--bcc-border);
+}
+
+.review-card.read .review-card-title {
+  color: var(--bcc-muted);
+}
+
+/* Project / 未关联 card subtitle: the newest conversation title. */
+.card-sub-line {
+  width: 100%;
+  font-size: 9.5px;
+  line-height: 1.3;
+  color: var(--bcc-muted);
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 2px;
+}

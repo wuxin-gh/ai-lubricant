@@ -26,7 +26,7 @@ _proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _proj not in sys.path:
     sys.path.insert(0, _proj)
 
-from agent import sop_service, file_memory as fm
+from agent_service_v2 import sop_service, file_memory as fm
 
 
 # ---------------------------------------------------------------------------
@@ -152,6 +152,9 @@ def sop_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(sop_service, "_SOP_SOURCE_ROOT", source_root)
     monkeypatch.setattr(fm, "_MEMORY_ROOT", agents_root)
+    # 历史遗留目录也隔离：本机 data/generic-agent-memory/1/sop 有真实数据，
+    # _migrate_legacy_memory 会把它们搬进测试树，污染「未绑定就没有文件」断言。
+    monkeypatch.setattr(fm, "_LEGACY_MEMORY_ROOT", tmp_path / "legacy-absent")
 
     fake_sops = _FakeModel()
     fake_bindings = _FakeModel()
@@ -202,16 +205,21 @@ def sop_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.mark.asyncio
-async def test_builtin_sop_unconditionally_synced(sop_env) -> None:
-    """Built-in SOP enters every Agent even with zero bindings."""
+async def test_builtin_sop_synced_only_when_bound(sop_env) -> None:
+    """技能（含内置）走同一条绑定链路：绑了才同步，不绑就没有文件也没有 L1 路由。"""
     await sop_service.sync_agent_sops(1)
+    sop_root = sop_env.agents_root / "1" / "memory" / "sop"
+    assert not (sop_root / "memory_management_sop.md").is_file()
+    l1 = (sop_env.agents_root / "1" / "memory" / "global_mem_insight.txt").read_text(encoding="utf-8")
+    assert "memory_management_sop" not in l1.split("[RULES]")[0]
+    assert "L0(META-SOP):" not in l1
 
-    sop_file = sop_env.agents_root / "1" / "memory" / "sop" / "memory_management_sop.md"
+    # 绑定内置技能后，文件与 L1 路由同时出现。
+    sop_env.bindings.add(id=uuid4(), agent_id=1, sop_id=sop_env.builtin_id, enabled=True)
+    await sop_service.sync_agent_sops(1)
+    sop_file = sop_root / "memory_management_sop.md"
     assert sop_file.is_file()
     assert sop_file.read_text(encoding="utf-8") == BUILTIN_SOP_BODY
-    # Built-in SOPs are routable from L1. The index is a GA-style routing table
-    # (``<stem>(trigger words)`` grouped on the L3 line), not one full-path line
-    # per SOP, so assert on the stem plus the L0/L3 scaffolding.
     l1 = (sop_env.agents_root / "1" / "memory" / "global_mem_insight.txt").read_text(encoding="utf-8")
     assert "memory_management_sop" in l1
     assert "L0(META-SOP):" in l1
@@ -302,18 +310,19 @@ async def test_unbinding_removes_catalog_sop_file(sop_env) -> None:
 
 
 @pytest.mark.asyncio
-async def test_list_for_agent_builtin_always_effective(sop_env) -> None:
-    """Built-in SOP is effective for an Agent with no bindings."""
+async def test_list_for_agent_unbound_builtin_not_effective(sop_env) -> None:
+    """内置技能不绑就不生效（不再是全员默认）。"""
     result = await sop_service.list_for_agent(1)
     names = {row["name"] for row in result["available"]}
-    assert "Memory Management" in names
-    # Unbound custom SOP is not effective.
+    assert "Memory Management" not in names
     assert "Deploy Procedure" not in names
 
 
 @pytest.mark.asyncio
-async def test_list_for_agent_bound_custom_effective(sop_env) -> None:
+async def test_list_for_agent_bound_skills_effective(sop_env) -> None:
+    """内置与自定义走同一条绑定链路，绑了都生效。"""
     sop_env.bindings.add(id=uuid4(), agent_id=1, sop_id=sop_env.custom_id, enabled=True)
+    sop_env.bindings.add(id=uuid4(), agent_id=1, sop_id=sop_env.builtin_id, enabled=True)
     result = await sop_service.list_for_agent(1)
     names = {row["name"] for row in result["available"]}
     assert {"Memory Management", "Deploy Procedure"}.issubset(names)
@@ -342,9 +351,19 @@ async def test_bind_sop_creates_binding(sop_env) -> None:
 
 
 @pytest.mark.asyncio
-async def test_bind_sop_rejects_builtin(sop_env) -> None:
-    with pytest.raises(ValueError, match="auto-effective"):
-        await sop_service.bind_sop(1, str(sop_env.builtin_id))
+async def test_bind_sop_accepts_builtin(sop_env) -> None:
+    """内置技能可显式绑定（不再是「自动生效、拒绑」）。"""
+    await sop_service.bind_sop(1, str(sop_env.builtin_id))
+    assert str(sop_env.builtin_id) in await sop_service.list_bound_sop_ids(1)
+
+
+@pytest.mark.asyncio
+async def test_bind_default_skills_binds_all_builtin(sop_env) -> None:
+    """新建 Agent 预绑全部内置技能（默认体验）。"""
+    await sop_service.bind_default_skills_for_new_agent(1)
+    bound = set(await sop_service.list_bound_sop_ids(1))
+    assert str(sop_env.builtin_id) in bound
+    assert str(sop_env.custom_id) not in bound
 
 
 @pytest.mark.asyncio

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from loguru import logger
+
 from mcp_builtin.mail.client import MailClient, MailClientError
 from mcp_runtime.plugin_loader import PluginContext, PluginRegistrar
 
@@ -206,7 +208,11 @@ async def _resolve_instance_key(token: str) -> str | None:
         import builtin_tool_store
         resolved = await builtin_tool_store.resolve_token(token)
     except Exception:
-        return None
+        # 解析失败 ≠ 「无 token」：外部 token 本该按资源收窄，瞬时故障把它当
+        # 「不限制」会把账户隔离瞬间放大到全部邮箱账户（fail-open）。fail closed：
+        # 让异常冒到网关，按 internal_error 返回，调用方重试即可。
+        logger.exception("[mail] resolve_token failed; fail closed for instance scope")
+        raise
     if not resolved or resolved.get("kind") != "resource":
         return None
     target = resolved.get("target") or {}
@@ -214,6 +220,26 @@ async def _resolve_instance_key(token: str) -> str | None:
         return None
     rid = target.get("id")
     return str(rid) if rid is not None else None
+
+
+def _mail_session(ctx: PluginContext, config: dict):
+    """出站会话：账户绑了代理池条目（proxy_id）就经共享 ProxyManager 路由
+    （network/url_prefix/direct/node/browser 五模式，配置热更新即时生效）；
+    未绑回落 ctx.http_session() 直连——保持无代理时的原行为与测试桩兼容。
+
+    mail 上游登录有 JWT 会话态，按账户 id 隔离出站实例（与有登录态渠道同口径），
+    避免多账户共用一条出网连接被上游当同源。
+    """
+    proxy_id = str(config.get("proxy_id") or "").strip()
+    if not proxy_id:
+        return ctx.http_session()
+    import aiohttp
+    from providers.proxy_manager import get_proxy_manager
+    return get_proxy_manager().session(
+        account_id=f"mail:{config.get('id') or ''}",
+        proxy_config_id=proxy_id,
+        default_timeout=aiohttp.ClientTimeout(total=120),
+    )
 
 
 async def _query_messages(
@@ -264,8 +290,15 @@ async def _query_messages(
         config.get("username") or "", config.get("password") or "",
         config.get("base_url") or "", config.get("secret_key") or "",
     )
+    # 绑了代理池条目时，出站前先回源刷新共享 ProxyManager 的代理池配置：否则本进程
+    # 内存里的 _proxy_configs 还停在旧副本（EVENT_PROXY 未达 / 60s 对账未到），改了
+    # 代理地址仍走旧代理。这里每次查询都从权威主配置重读，把「内存缓存」换成「按需
+    # 查询」，改地址后下一次查询立即生效。
+    if str(config.get("proxy_id") or "").strip():
+        from proxy_utils import ensure_proxy_pool_fresh
+        await ensure_proxy_pool_fresh()
     try:
-        async with ctx.http_session() as session:
+        async with _mail_session(ctx, config) as session:
             messages = await client.list_mail(
                 session, limit=limit, offset=offset,
                 address=source_address or None, keyword=keyword,

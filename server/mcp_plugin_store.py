@@ -8,9 +8,12 @@ runtime.
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 import uuid
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 _VERSION_KEYS = ("created_at", "security_checked_at")
@@ -1156,6 +1159,30 @@ async def get_owned_mcp_principal(principal_id: int, owner_user_id: str) -> dict
     return _principal_row_to_dict(row) if row else None
 
 
+async def get_principal_connection_token(principal_id: int, owner_user_id: str) -> str | None:
+    """读取某 principal 的明文 token（连接信息用），带归属校验。
+
+    明文来源只有 token 列（旧数据/管理端旧链路写入）；新链路 token 列为 NULL、
+    只存 hash——此时返回 None，前端降级为提示轮换。agent/task 永不返回明文。
+    归属口径与 get_manageable_mcp_principal 一致：自有 + 平台级 agent/task 可管理。
+    """
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return None
+    async with PostgresClient.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT token, usage_type FROM mcp_users "
+            "WHERE id=$1 AND (owner_user_id=$2 OR owner_user_id IS NULL)",
+            int(principal_id), str(owner_user_id),
+        )
+    if row is None:
+        return None
+    if (row.get("usage_type") or "external") in ("agent", "task"):
+        return None
+    return row.get("token") or None
+
+
 async def get_manageable_mcp_principal(principal_id: int, owner_user_id: str) -> dict | None:
     """读取可被某用户管理的 principal 脱敏 DTO。
 
@@ -1198,10 +1225,14 @@ async def create_owned_mcp_principal(
             INSERT INTO mcp_users(
                 name, token, token_hash, token_hint, token_status,
                 owner_user_id, description, enabled, chat_enabled, usage_type
-            ) VALUES($1, NULL, $2, $3, 'active', $4, $5, $6, FALSE, $7)
+            ) VALUES($1, $2, $3, $4, 'active', $5, $6, $7, FALSE, $8)
             RETURNING {_select_columns()}
             """,
-            name.strip(), hash_runtime_token(token), runtime_token_hint(token),
+            # 2026-11-21：明文落库（agent/task/external 全部）——派发链路直接读
+            # 明文拼 wire spec，废除「每次现签/rotate 取明文」的自设约束。这是
+            # 平台自管的服务间凭据（与节点下发的 LLM key 同安全等级），前端
+            # DTO 永远只回 hint（_select_columns 不含 token 列），不外泄。
+            name.strip(), token, hash_runtime_token(token), runtime_token_hint(token),
             str(owner_user_id), description or "", bool(enabled), usage_type,
         )
     result = _principal_row_to_dict(row)
@@ -1480,18 +1511,13 @@ async def get_mcp_principal_usage_type(principal_id: int) -> str | None:
 # 三条任一成立即放行：自己的个人服务 / 所在分组被授权 / 显式 principal grant。
 
 async def _user_group_ids(user_id: str | None) -> list[str]:
-    """调用者所在分组 id（字符串列表）。复用 TeamGroupMember 的标准查询口径。"""
-    if not user_id:
-        return []
-    try:
-        from user_platform.models import TeamGroupMember
-    except Exception:  # noqa: BLE001 — compat 层未启用时无分组概念
-        return []
-    try:
-        ids = await TeamGroupMember.filter(user_id=str(user_id)).values_list("group_id", flat=True)
-    except Exception:  # noqa: BLE001
-        return []
-    return [str(g) for g in ids]
+    """调用者所在分组 id —— **已退役**（2026-11 权限收敛）。
+
+    分组概念删除后恒返回空列表：MCP 服务可用性只剩「自己的个人服务」与
+    「显式 principal grant」两条路（见 :func:`can_use_service`）。函数保留是
+    为了让既有调用点与测试注入点不改形状。
+    """
+    return []
 
 
 async def can_use_service(*, user_id: str | None, service_id: int, groups: list[str] | None = None) -> bool:
@@ -1792,10 +1818,14 @@ async def set_principal_params(
 
 
 async def list_owned_resource_principal_params(owner_user_id: str) -> dict[int, list[dict]]:
-    """资源页只读概览：当前 owner 的工具资源分别配给了哪些 principals（按 param）。
+    """资源页只读概览：当前 owner 的工具资源分别配给了哪些使用方。
 
-    返回 {resource_id: [{principal_id, name, param_key, param_value}]}。
-    读 mcp_grants 的 param 行（grant_key != 'service'）。
+    两个数据源合并返回（同形，前端按 resource_id 分组显示）：
+    - mcp_grants 的 param 行：mail_account / device 实例绑定，以及 task principal
+      的派发期实例收窄（含 cdp_client_id，任务链路仍走 grants）。
+    - agent_cdp_client_bindings 直绑表：浏览器 → 智能体的绑定关系，借该 agent 的
+      principal 身份回同形状（principal_id=agent.mcp_user_id、name=agent-<id>）。
+      浏览器绑定不再写在 principal param 上，不合并这里就会漏掉「谁能驱动这个浏览器」。
     """
     from db import PostgresClient
 
@@ -1809,20 +1839,33 @@ async def list_owned_resource_principal_params(owner_user_id: str) -> dict[int, 
             FROM mcp_grants g
             JOIN mcp_users u ON u.id=g.principal_id
             JOIN builtin_tool_resources r ON r.id=g.grant_value::bigint
-            WHERE g.grant_key IN ('cdp_client_id', 'mail_account_id')
+            WHERE g.grant_key IN ('cdp_client_id', 'mail_account_id', 'device_id')
               AND g.grant_key <> $1
               AND u.enabled=TRUE AND u.owner_user_id=$2
               AND r.owner_user_id=$2
-            ORDER BY u.name, u.id
+            UNION ALL
+            SELECT 'cdp_client_id', b.resource_id::text,
+                   a.mcp_user_id, 'agent-' || a.id::text, r.id
+            FROM agent_cdp_client_bindings b
+            JOIN agents a ON a.id=b.agent_id
+            JOIN builtin_tool_resources r ON r.id=b.resource_id
+            WHERE b.enabled=TRUE AND a.enabled=TRUE AND r.owner_user_id=$2
+            ORDER BY name, principal_id
             """,
             GRANT_SERVICE_KEY, str(owner_user_id),
         )
     result: dict[int, list[dict]] = {}
     for row in rows:
-        result.setdefault(int(row["resource_id"]), []).append({
+        if row["principal_id"] is None:
+            continue
+        key = int(row["resource_id"])
+        entry = {
             "principal_id": int(row["principal_id"]), "name": row["name"],
             "param_key": row["param_key"], "param_value": row["param_value"],
-        })
+        }
+        # agent 与 external principal 可能同绑一个资源，去重避免概览出现两条。
+        if entry not in result.setdefault(key, []):
+            result[key].append(entry)
     return result
 
 
@@ -1834,6 +1877,45 @@ async def list_owned_resource_principal_params(owner_user_id: str) -> dict[int, 
 # 表是纯存储：绑定几个、默认全量与否是插件侧校验语义，这里只读写行。
 
 GRANT_SERVICE_KEY = "service"
+
+# ── 方法级读写授权（mcp_grants 的两段新键，复用同一键值表，不改 DDL）──
+# grant_key='tool'      grant_value='<service_name>:<tool_name>' → 单个方法授权
+# grant_key='tool_kind' grant_value='<service_name>:write|execute' → 整类快捷授权
+# 语义：read 随 service 行放行；write/execute 需 tool 或 tool_kind 命中的行。
+# service_name 而非 service_id：外部客户端连 /mcp/{service}/sse 时手上只有服务名，
+# 网关判权不需再查一次 id；工具名同理按服务名命名空间。
+GRANT_TOOL_KEY = "tool"
+GRANT_TOOL_KIND_KEY = "tool_kind"
+#: tool_kind 允许的类别（read 随服务放行，不需单独授权行）。
+TOOL_GRANT_KINDS = ("write", "execute")
+
+
+def _parse_tool_grant_value(value: str) -> tuple[str, str]:
+    """'<service>:<tool>' → (service, tool)；无冒号则 (value, '') 交由校验报错。"""
+    if ":" not in value:
+        return value, ""
+    service, _, tool = value.partition(":")
+    return service.strip(), tool.strip()
+
+
+async def _validate_tool_grant(conn, key: str, value: str) -> None:
+    """校验一条 tool / tool_kind 授权行（service 必须存在）。
+
+    - ``tool``：<service>:<tool_name>，service 必须是已启用的 mcp_services 行
+      （工具名是否存在于该服务不在此处查——服务工具由插件运行期提供，DB 无目录）。
+    - ``tool_kind``：<service>:<write|execute>，类别必须是 TOOL_GRANT_KINDS。
+    """
+    service, target = _parse_tool_grant_value(value)
+    if not service or not target:
+        raise ValueError(f"非法的方法授权: grant_key={key} grant_value={value!r}（应形如 <service>:<tool>）")
+    row = await conn.fetchrow(
+        "SELECT 1 FROM mcp_services WHERE name=$1 AND enabled=TRUE",
+        service,
+    )
+    if not row:
+        raise ValueError(f"方法授权 {value} 指向的服务不存在或未启用")
+    if key == GRANT_TOOL_KIND_KEY and target not in TOOL_GRANT_KINDS:
+        raise ValueError(f"tool_kind 只接受 {TOOL_GRANT_KINDS}，得到 {target!r}")
 
 
 def _grant_row_to_dict(row) -> dict:
@@ -1876,6 +1958,9 @@ async def resolve_identity_to_principal(token: str) -> int | None:
         try:
             task_row = await Task.filter(id=str(target_id)).first()
         except Exception:
+            # DB 故障被吞会把 identity 解析成「无 principal」→ 授权谓词按无主体
+            # 收紧（偏安全）但要留痕，否则「agent 明明绑了 principal 却被拒」无法分诊。
+            logger.exception("[mcp-plugin] task identity → principal lookup failed")
             return None
         if task_row is None:
             return None
@@ -1971,6 +2056,30 @@ async def principal_has_service_grant(principal_id: int, service_id: int) -> boo
         ) is not None
 
 
+async def get_principal_tool_grants(principal_id: int) -> dict[str, set[str]]:
+    """返回 principal 的方法级授权：{"tool": {..}, "tool_kind": {..}}（grant_value 集合）。
+
+    网关判权用（一次取齐，避免每工具一次点查）。service_name:tool / service_name:kind
+    原样收进集合，调用方按 '<service>:<tool>' 或 '<service>:<kind>' 命中。
+    """
+    from db import PostgresClient
+
+    out = {GRANT_TOOL_KEY: set(), GRANT_TOOL_KIND_KEY: set()}
+    if not PostgresClient.pool:
+        return out
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT grant_key, grant_value FROM mcp_grants "
+            "WHERE principal_id=$1 AND grant_key = ANY($2)",
+            int(principal_id), [GRANT_TOOL_KEY, GRANT_TOOL_KIND_KEY],
+        )
+    for r in rows:
+        bucket = out.get(r["grant_key"])
+        if bucket is not None:
+            bucket.add(r["grant_value"])
+    return out
+
+
 async def set_principal_grants(
     principal_id: int,
     grants: list[dict],
@@ -2028,6 +2137,11 @@ async def set_principal_grants(
                     continue
                 detail_type = _PARAM_DETAIL_TYPE.get(key)
                 if detail_type is None:
+                    # 方法级授权（tool / tool_kind）：不指向 builtin_tool_resources，
+                    # 单独校验形态——见 _validate_tool_grant。未通过抛 ValueError。
+                    if key in (GRANT_TOOL_KEY, GRANT_TOOL_KIND_KEY):
+                        await _validate_tool_grant(conn, key, value)
+                        continue
                     # 未知 param key：mcp_services.required_param 声明了它就放行
                     # （builtin 服务行的 required_param 是合法 key 的目录源），
                     # 否则拒绝，防手插任意 key。
@@ -2261,20 +2375,33 @@ async def list_agents_by_ids(agent_ids: list[int]) -> list[dict]:
         return []
     async with PostgresClient.pool.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT id, name, display_name, description FROM agents "
-            "WHERE id=ANY($1::int[]) AND enabled=TRUE ORDER BY id",
+            "SELECT id, name, display_name, description "
+            "FROM agents WHERE id=ANY($1::int[]) AND enabled=TRUE ORDER BY id",
             ids,
         )
-    return [dict(r) for r in rows]
+    out = [dict(r) for r in rows]
+    # 压缩配置回传给面板/token 卡的形状保持不动（前端按这两个键渲染阈值提醒）：
+    # auto_compact / compact_threshold 列已随「统一智能体」迁移 DROP，压缩配置改由
+    # 运行时/环境推导，这里一律回默认值，缺列不再进 SELECT（否则 UndefinedColumn）。
+    for r in out:
+        r["auto_compact"] = True
+        r["compact_threshold"] = 0.8
+    return out
 
 
 async def list_agent_ids(agent_ids: list[int]) -> list[int]:
-    """返回 agent_ids 里存在且 enabled 的 id 子集（供配置层校验）。"""
+    """返回 agent_ids 里存在且 enabled 的 id 子集（供配置层校验）。
+
+    已无调用方（cdp_client 的 agent_ids 校验已随单轨化删除），保留以兼容外部引用。
+    """
     return [row["id"] for row in await list_agents_by_ids(agent_ids)]
 
 
 async def list_all_agents_brief() -> list[dict]:
-    """全部 enabled agent 概要，供配置契约 reference_options.agents 使用。"""
+    """全部 enabled agent 概要，供配置契约 reference_options.agents 使用。
+
+    已无调用方（cdp_client schema 不再声明 x-reference=agents），保留以兼容外部引用。
+    """
     from db import PostgresClient
 
     if not PostgresClient.pool:
@@ -2301,62 +2428,100 @@ async def get_agent_mcp_principal_id(agent_id: int) -> int | None:
     return int(value) if value is not None else None
 
 
-async def list_agent_ids_authorized_for_cdp_client(client_id: str) -> set[int]:
-    """反查：绑定的 principal 有 ``cdp_client_id`` grant 指向该客户端的 enabled agent id 集。
+async def get_agent_principal_plaintext_token(agent_id: int) -> str | None:
+    """读 agent principal 的**明文 MCP token**（服务端内部专用，2026-11-21）。
 
-    这是「谁真正能操作这个浏览器」的口径——agent 的 browser_* 工具在运行时按其
-    principal 的 cdp_client_id grant 定位会话池（见 cdp_bridge_plugin._principal_cdp_client_id），
-    没有该 grant 的 agent 即便被客户端勾选也调不动。client_id = cdp_client 明细行 id
-    的字符串（mcp_grants.grant_value 存的就是字符串）。
+    明文落在 mcp_users.token 列（创建时写入，永不返回给任何 DTO/前端）。派发
+    链路直接取它拼 wire spec——废除「builtin_tool_tokens 现签/rotate」那套
+    动态凭据。明文缺失（历史行 NULL）返回 None，调用方走一次签发并回填。
     """
     from db import PostgresClient
 
-    cid = (client_id or "").strip()
-    if not cid or not PostgresClient.pool:
-        return set()
-    async with PostgresClient.pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT a.id FROM agents a "
-            "JOIN mcp_grants p ON p.principal_id = a.mcp_user_id "
-            "WHERE a.enabled = TRUE "
-            "AND p.grant_key = 'cdp_client_id' AND p.grant_value = $1",
-            cid,
-        )
-    return {int(r["id"]) for r in rows}
-
-
-async def get_cdp_client_agent_ids(client_id: str) -> list[int] | None:
-    """按 client_id 取其可操作 agent_ids。client_id = cdp_client 资源行 id。
-
-    用户侧 CDP 客户端存在 ``builtin_tool_resources``（resource_type='cdp_client'，
-    client_id = 资源行 id，见 ``builtin_tool_store.cdp_client_present``）。旧
-    ``mcp_runtime_configs`` 的 cdp_client 已随迁移废弃，故这里直接读资源表——否则
-    用户页存的 agent_ids 网页对话网关读不到（表错位）。
-
-    返回 None 表示该 client 不存在或已停用；返回列表（可能为空）表示存在。
-    空列表 ⇒ 该客户端不允许操作任何 agent（网页对话面板不列出任何 agent）。
-    """
-    from db import PostgresClient
-
-    cid = (client_id or "").strip()
-    if not cid or not PostgresClient.pool:
-        return None
-    try:
-        resource_id = int(cid)
-    except (TypeError, ValueError):
+    if not PostgresClient.pool:
         return None
     async with PostgresClient.pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT data FROM builtin_tool_resources "
-            "WHERE resource_type='cdp_client' AND id=$1 LIMIT 1",
-            resource_id,
+            "SELECT u.token, u.token_status, u.enabled "
+            "FROM mcp_users u JOIN agents a ON a.mcp_user_id = u.id "
+            "WHERE a.id=$1 AND a.enabled=TRUE LIMIT 1",
+            int(agent_id),
         )
-    if not row:
+    if row is None:
         return None
-    data = _json_value(row.get("data"), {})
-    if not data.get("enabled", True):
+    if not row["enabled"] or (row["token_status"] or "").lower() != "active":
+        return None
+    return (row.get("token") or "").strip() or None
+
+
+async def set_agent_principal_plaintext_token(principal_id: int, token: str) -> bool:
+    """把明文 token 回填进 mcp_users.token 列（历史行 NULL 时补一次签发用）。
+
+    同步更新 token_hash/hint/status，行内原子一致。仅供派发链路的回填分支。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool or not (token or "").strip():
+        return False
+    async with PostgresClient.pool.acquire() as conn:
+        result = await conn.execute(
+            "UPDATE mcp_users SET token=$2, token_hash=$3, token_hint=$4, "
+            "token_status='active', updated_at=now() WHERE id=$1",
+            int(principal_id), token, hash_runtime_token(token), runtime_token_hint(token),
+        )
+    return result.endswith(" 1")
+
+
+async def _cdp_client_resource_id(client_id: str) -> str:
+    """把 cdp_client 的任一形态标识归一成**资源行 id 字符串**（授权的存储键）。
+
+    mcp_grants.grant_value 存的是资源行 id（与 device/mail 的 param 行同口径，
+    前端实例选择器也用资源 id 勾选）。传入随机 client_id 或资源行 id 都解析成
+    同一条资源行 id；定位不到时原样返回（交由调用方按「不存在」处理）。
+    """
+    import builtin_tool_store
+
+    cid = (client_id or "").strip()
+    if not cid:
+        return ""
+    resource = await builtin_tool_store.find_cdp_client(cid)
+    return str(resource["id"]) if resource else cid
+
+
+async def cdp_client_session_key(client_id: str) -> str:
+    """把 cdp_client 的任一形态标识解析成**驱动会话池隔离键**（对外身份）。
+
+    新客户端是随机 client_id（cc_ 前缀），存量行回落资源行 id。授权侧存的是
+    资源行 id，插件在驱动边界经此翻译成会话键，二者才对齐。
+    """
+    import builtin_tool_store
+
+    cid = (client_id or "").strip()
+    if not cid:
+        return ""
+    resource = await builtin_tool_store.find_cdp_client(cid)
+    return builtin_tool_store.cdp_client_id_of(resource) if resource else cid
+
+
+async def get_cdp_client_agent_ids(client_id: str) -> list[int] | None:
+    """CDP 客户端资源的存在性读取（client_id = 对外身份：随机串或旧数字 id）。
+
+    ``agent_ids`` 已随权限单轨化废弃（授权只存 agent 侧 mcp_grants），返回的列表
+    不再参与任何判权——调用方只应把它当「这个客户端存在吗」用：None = 不存在，
+    [] / 非空 = 存在（enabled 时为旧数据里残留的 agent_ids，已无人消费）。
+
+    保留本函数是因为「客户端不存在」与「客户端存在但没授权任何 agent」在网页对话
+    链路上要给出不同错误（401 vs 403），需要一个独立的资源存在性探针。
+    """
+    import builtin_tool_store
+
+    cid = (client_id or "").strip()
+    if not cid:
+        return None
+    resource = await builtin_tool_store.find_cdp_client(cid)
+    if not resource:
+        return None
+    if not resource.get("enabled", True):
         return []
-    return _coerce_id_list(data.get("agent_ids"))
+    return _coerce_id_list(resource.get("agent_ids"))
 
 
 async def get_cdp_client_owner_user_id(client_id: str) -> str | None:
@@ -2364,44 +2529,473 @@ async def get_cdp_client_owner_user_id(client_id: str) -> str | None:
 
     网页对话没有 C 端 session cookie，只有 X-Cdp-Client-Id，所以「谁在用」这条身份
     要从客户端资源反查 owner——AI 在网页对话里建的定时任务等副作用产物要归到这个
-    人名下，否则用户态列表看不到。
+    人名下，否则用户态列表看不到。凭据域（TOTP/密码/代理）继续归人：浏览器资源
+    行仍挂 owner，绑定关系改挂智能体不改这里。
+    """
+    import builtin_tool_store
+
+    cid = (client_id or "").strip()
+    if not cid:
+        return None
+    resource = await builtin_tool_store.find_cdp_client(cid)
+    owner = resource.get("owner_user_id") if resource else None
+    return str(owner) if owner else None
+
+
+# ── 智能体 × 浏览器直绑（agent_cdp_client_bindings）──
+#
+# 绑定关系唯一真相源：agent 直接绑 cdp_client 资源行（多对多），不再经
+# agents.mcp_user_id → mcp_grants(grant_key='cdp_client_id') 的 principal param
+# 中转。旧 grant 行由启动迁移一次性搬进直绑表后冻结（agent 侧不再读写）；
+# task principal 的 param 行语义不变（派发期实例收窄，见 task_service）。
+
+async def list_agent_ids_authorized_for_cdp_client(client_id: str) -> set[int]:
+    """反查：直绑表里绑定了该浏览器的 enabled agent id 集。
+
+    唯一口径——网页对话面板 agent 列表、浏览器详情弹框、运行时授权边界都从这里走。
+    grant_value 旧口径存资源行 id，直绑表同样存资源行 id（与 device/mail 的实例
+    选择器同键）。传入随机 client_id 或资源行 id 都先归一成资源行 id，两代 id 对得上。
+    """
+    from db import PostgresClient
+
+    cid = await _cdp_client_resource_id(client_id)
+    if not cid or not PostgresClient.pool:
+        return set()
+    try:
+        rid = int(cid)
+    except (TypeError, ValueError):
+        return set()
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT agent_id FROM agent_cdp_client_bindings "
+            "WHERE resource_id=$1 AND enabled=TRUE",
+            rid,
+        )
+    return {int(r["agent_id"]) for r in rows}
+
+
+async def set_cdp_client_agent_binds(
+    resource_id: int, agent_ids: list[int], *, agent_enabled_ids: set[int] | None = None,
+) -> None:
+    """全量替换某浏览器的 agent 直绑集（浏览器详情弹框的写入口）。
+
+    agent_enabled_ids 是候选集（可见且 enabled 的 agent），只收它里面的 id——
+    不可见/不存在/停用的直接忽略。绑定时补 cdp-bridge 的 service grant（缺了
+    param 行写了也调不动服务）；解绑**不**回收 service 行——直绑语义下 service
+    行只表达「这个 agent 能用 cdp-bridge 服务」，agent 可能还从别的浏览器/任务
+    入口用着它，删了会误伤。唯一真相在直绑表，service 行不再是授权判定的一部分。
+
+    变更后广播 chat_agents_changed：面板 agent 列表是拉取式的，不推就一直旧列表。
+    """
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        raise RuntimeError("Database not available")
+    wanted = {int(a) for a in (agent_ids or [])}
+    if agent_enabled_ids is not None:
+        wanted &= {int(a) for a in agent_enabled_ids}
+    service = await get_service_by_name("cdp-bridge")
+    service_id = str(int(service["id"])) if service and service.get("id") is not None else None
+
+    async with PostgresClient.pool.acquire() as conn:
+        async with conn.transaction():
+            rows = await conn.fetch(
+                "SELECT agent_id FROM agent_cdp_client_bindings WHERE resource_id=$1",
+                int(resource_id),
+            )
+            current = {int(r["agent_id"]) for r in rows}
+            to_add = wanted - current
+            to_del = current - wanted
+            if to_del:
+                await conn.execute(
+                    "DELETE FROM agent_cdp_client_bindings WHERE resource_id=$1 "
+                    "AND agent_id = ANY($2::bigint[])",
+                    int(resource_id), list(to_del),
+                )
+            if to_add:
+                await conn.executemany(
+                    "INSERT INTO agent_cdp_client_bindings(agent_id, resource_id) "
+                    "VALUES($1, $2) ON CONFLICT (agent_id, resource_id) DO NOTHING",
+                    [(aid, int(resource_id)) for aid in sorted(to_add)],
+                )
+                if service_id:
+                    # 补 cdp-bridge service 行（幂等）。principal 不存在就跳过——
+                    # 该 agent 没绑 principal 时启动对账会补建，授权服务行等下一轮。
+                    principals = await conn.fetch(
+                        "SELECT id FROM mcp_users "
+                        "WHERE id IN (SELECT mcp_user_id FROM agents WHERE id = ANY($1::bigint[]) "
+                        "AND mcp_user_id IS NOT NULL)",
+                        list(sorted(to_add)),
+                    )
+                    for prow in principals:
+                        await conn.execute(
+                            "INSERT INTO mcp_grants(principal_id, grant_key, grant_value) "
+                            "VALUES($1, $2, $3) ON CONFLICT DO NOTHING",
+                            int(prow["id"]), GRANT_SERVICE_KEY, service_id,
+                        )
+    if to_add or to_del:
+        try:
+            from mcp_runtime.configuration import notify_cdp_agents_changed
+            notify_cdp_agents_changed()
+        except Exception:
+            pass
+
+
+async def list_cdp_client_binds_for_agent(agent_id: int) -> list[int]:
+    """agent 侧读取：该智能体绑定的 cdp_client 资源行 id 列表（enabled 行）。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT resource_id FROM agent_cdp_client_bindings "
+            "WHERE agent_id=$1 AND enabled=TRUE ORDER BY resource_id",
+            int(agent_id),
+        )
+    return [int(r["resource_id"]) for r in rows]
+
+
+async def set_agent_cdp_binds(agent_id: int, resource_ids: list[int]) -> list[int]:
+    """全量替换某智能体的浏览器直绑集（能力面板的 agent 视角写入口；资源页浏览器
+    视角走 set_cdp_client_agent_binds，两路写同一张直绑表）。
+
+    只收该 agent owner 名下 enabled 的 cdp_client 资源行（其余 id 静默丢弃，与
+    set_cdp_client_agent_binds 的候选集收窄同口径）。绑定时补 cdp-bridge 的
+    service grant（缺了实例行也调不动服务）；解绑**不**回收 service 行——直绑
+    语义下 service 行只表达「这个 agent 能用 cdp-bridge 服务」。返回最新绑定集。
+    """
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        raise RuntimeError("Database not available")
+    service = await get_service_by_name("cdp-bridge")
+    service_id = str(int(service["id"])) if service and service.get("id") is not None else None
+    wanted = {int(r) for r in (resource_ids or [])}
+
+    async with PostgresClient.pool.acquire() as conn:
+        async with conn.transaction():
+            arow = await conn.fetchrow(
+                "SELECT user_id, mcp_user_id FROM agents WHERE id=$1", int(agent_id),
+            )
+            if arow is None:
+                raise LookupError(f"agent {agent_id} not found")
+            owner = str(arow["user_id"]) if arow["user_id"] is not None else None
+            if owner:
+                valid = {
+                    int(r["id"]) for r in await conn.fetch(
+                        "SELECT id FROM builtin_tool_resources "
+                        "WHERE resource_type='cdp_client' AND owner_user_id=$1 "
+                        "AND COALESCE((data->>'enabled')::boolean, TRUE)=TRUE",
+                        owner,
+                    )
+                }
+                wanted &= valid
+            current = {
+                int(r["resource_id"]) for r in await conn.fetch(
+                    "SELECT resource_id FROM agent_cdp_client_bindings WHERE agent_id=$1",
+                    int(agent_id),
+                )
+            }
+            to_add = wanted - current
+            to_del = current - wanted
+            if to_del:
+                await conn.execute(
+                    "DELETE FROM agent_cdp_client_bindings "
+                    "WHERE agent_id=$1 AND resource_id = ANY($2::bigint[])",
+                    int(agent_id), list(to_del),
+                )
+            if to_add:
+                await conn.executemany(
+                    "INSERT INTO agent_cdp_client_bindings(agent_id, resource_id) "
+                    "VALUES($1, $2) ON CONFLICT (agent_id, resource_id) DO NOTHING",
+                    [(int(agent_id), rid) for rid in sorted(to_add)],
+                )
+                if service_id and arow["mcp_user_id"]:
+                    await conn.execute(
+                        "INSERT INTO mcp_grants(principal_id, grant_key, grant_value) "
+                        "VALUES($1, $2, $3) ON CONFLICT DO NOTHING",
+                        int(arow["mcp_user_id"]), GRANT_SERVICE_KEY, service_id,
+                    )
+    if to_add or to_del:
+        try:
+            from mcp_runtime.configuration import notify_cdp_agents_changed
+
+            notify_cdp_agents_changed()
+        except Exception:
+            pass
+    return await list_cdp_client_binds_for_agent(int(agent_id))
+
+
+# ── 智能体 × 设备直绑（agent_device_bindings）──
+# 与浏览器直绑同构：agent 直接绑 device 资源行（多对多），空 = 默认全部（owner 名下）。
+# 与 device_id param grant 的分工：param 行是 principal/task 的派发期实例收窄
+# （任务链路），直绑表是智能体级的常驻授权域（能力面板/资源页两个视角写同一张）。
+
+async def list_device_binds_for_agent(agent_id: int) -> list[int]:
+    """agent 侧读取：该智能体绑定的 device 资源行 id 列表（enabled 行）。"""
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return []
+    async with PostgresClient.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT resource_id FROM agent_device_bindings "
+            "WHERE agent_id=$1 AND enabled=TRUE ORDER BY resource_id",
+            int(agent_id),
+        )
+    return [int(r["resource_id"]) for r in rows]
+
+
+async def set_agent_device_binds(agent_id: int, resource_ids: list[int]) -> list[int]:
+    """全量替换某智能体的设备直绑集（能力面板的 agent 视角写入口）。
+
+    只收该 agent owner 名下 enabled 的 device 资源行（其余 id 静默丢弃）。绑定时补
+    device-control 的 service grant；解绑不回收 service 行（agent 可能还从任务
+    入口用着它）。返回最新绑定集。
+    """
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        raise RuntimeError("Database not available")
+    service = await get_service_by_name("device-control")
+    service_id = str(int(service["id"])) if service and service.get("id") is not None else None
+    wanted = {int(r) for r in (resource_ids or [])}
+
+    async with PostgresClient.pool.acquire() as conn:
+        async with conn.transaction():
+            arow = await conn.fetchrow(
+                "SELECT user_id, mcp_user_id FROM agents WHERE id=$1", int(agent_id),
+            )
+            if arow is None:
+                raise LookupError(f"agent {agent_id} not found")
+            owner = str(arow["user_id"]) if arow["user_id"] is not None else None
+            if owner:
+                valid = {
+                    int(r["id"]) for r in await conn.fetch(
+                        "SELECT id FROM builtin_tool_resources "
+                        "WHERE resource_type='device' AND owner_user_id=$1 "
+                        "AND COALESCE((data->>'enabled')::boolean, TRUE)=TRUE",
+                        owner,
+                    )
+                }
+                wanted &= valid
+            current = {
+                int(r["resource_id"]) for r in await conn.fetch(
+                    "SELECT resource_id FROM agent_device_bindings WHERE agent_id=$1",
+                    int(agent_id),
+                )
+            }
+            to_add = wanted - current
+            to_del = current - wanted
+            if to_del:
+                await conn.execute(
+                    "DELETE FROM agent_device_bindings "
+                    "WHERE agent_id=$1 AND resource_id = ANY($2::bigint[])",
+                    int(agent_id), list(to_del),
+                )
+            if to_add:
+                await conn.executemany(
+                    "INSERT INTO agent_device_bindings(agent_id, resource_id) "
+                    "VALUES($1, $2) ON CONFLICT (agent_id, resource_id) DO NOTHING",
+                    [(int(agent_id), rid) for rid in sorted(to_add)],
+                )
+                if service_id and arow["mcp_user_id"]:
+                    await conn.execute(
+                        "INSERT INTO mcp_grants(principal_id, grant_key, grant_value) "
+                        "VALUES($1, $2, $3) ON CONFLICT DO NOTHING",
+                        int(arow["mcp_user_id"]), GRANT_SERVICE_KEY, service_id,
+                    )
+    return await list_device_binds_for_agent(int(agent_id))
+
+
+async def migrate_agent_cdp_binds_from_grants() -> dict[str, int]:
+    """启动迁移（幂等）：principal 的 cdp_client_id grants → 直绑表，并摘除旧行。
+
+    三件事，同一事务：
+
+    1. **显式绑定**：agent principal（agents.mcp_user_id 指过去的那批）的
+       ``cdp_client_id`` param 行 → 直绑表。task principal 的 param 行是派发期
+       实例收窄，不属于绑定关系，原样留在 grants。
+    2. **隐式全量物化**：迁移前「principal 有 cdp-bridge service 行、但没有
+       cdp_client_id param 行」的 agent，按旧行为（owner 名下全部 enabled 浏览器）
+       本来就能驱动全部浏览器。直绑化后空绑定 = 无权（不再回落 owner 全量），
+       所以这里把这份隐式授权一次性物化成显式直绑行——升级不静默断掉存量 agent，
+       之后「绑定 = 显式行」成为唯一语义。
+    3. **摘除旧行**：删除 agent principal 的 cdp_client_id param 行。不删的话，
+       agent 身份 token 签发失败时的 principal-token 兜底路径会读到冻结旧行，
+       解绑后仍能驱动旧浏览器（fail-open）。
+
+    flag 守卫只跑一次，再次执行秒回。
+    """
+    from db import PostgresClient
+
+    if not PostgresClient.pool:
+        return {"migrated": 0}
+    async with PostgresClient.pool.acquire() as conn:
+        flag = await conn.fetchval(
+            "SELECT key FROM _mcp_migration_flags WHERE key='agent_cdp_binds_v1'"
+        )
+        if flag:
+            return {"migrated": 0}
+        explicit = implicit = 0
+        async with conn.transaction():
+            # ① 显式 param 行 → 直绑行。JOIN 资源行：grant_value 可能指向已删除的
+            #    资源（资源删除不级联 grants），直绑表对 resource_id 有外键，悬空
+            #    值会让整个迁移事务失败、flag 永远落不下去。
+            result = await conn.execute(
+                "INSERT INTO agent_cdp_client_bindings(agent_id, resource_id) "
+                "SELECT a.id, r.id "
+                "FROM mcp_grants g "
+                "JOIN agents a ON a.mcp_user_id = g.principal_id "
+                "JOIN builtin_tool_resources r "
+                "     ON r.id = g.grant_value::bigint "
+                "    AND r.resource_type = 'cdp_client' "
+                "WHERE g.grant_key = 'cdp_client_id' "
+                "  AND g.grant_value ~ '^[0-9]+$' "
+                "ON CONFLICT (agent_id, resource_id) DO NOTHING"
+            )
+            explicit = int(result.split()[-1]) if result and result.split()[-1].isdigit() else 0
+            # ② 隐式 owner 全量 → 显式直绑行。只处理「有 cdp-bridge service 行、
+            #    但没有任何 cdp_client_id param 行、且直绑表仍为空」的 agent：
+            #    - 有 param 行的已由 ① 覆盖（部分收窄语义）；
+            #    - 直绑表非空说明已被 ① 或人工绑定覆盖，绝不覆盖用户的显式选择。
+            # 平台 agent（user_id IS NULL）origin 语义不同（owner 全量兜底本就
+            # 解析不出 owner），不物化。
+            result = await conn.execute(
+                "INSERT INTO agent_cdp_client_bindings(agent_id, resource_id) "
+                "SELECT a.id, r.id "
+                "FROM agents a "
+                "JOIN mcp_grants sg ON sg.principal_id = a.mcp_user_id "
+                "     AND sg.grant_key = $1 "
+                "     AND sg.grant_value = (SELECT id::text FROM mcp_services WHERE name='cdp-bridge') "
+                "JOIN builtin_tool_resources r "
+                "     ON r.resource_type = 'cdp_client' "
+                "    AND r.owner_user_id = a.user_id "
+                "    AND COALESCE((r.data->>'enabled')::boolean, TRUE) = TRUE "
+                "WHERE a.user_id IS NOT NULL "
+                "  AND NOT EXISTS (SELECT 1 FROM mcp_grants g "
+                "                  WHERE g.principal_id = a.mcp_user_id "
+                "                    AND g.grant_key = 'cdp_client_id') "
+                "  AND NOT EXISTS (SELECT 1 FROM agent_cdp_client_bindings b "
+                "                  WHERE b.agent_id = a.id) "
+                "ON CONFLICT (agent_id, resource_id) DO NOTHING",
+                GRANT_SERVICE_KEY,
+            )
+            implicit = int(result.split()[-1]) if result and result.split()[-1].isdigit() else 0
+            # ③ 摘除旧 param 行（只删 agent principal 的）。
+            await conn.execute(
+                "DELETE FROM mcp_grants g "
+                "USING agents a "
+                "WHERE a.mcp_user_id = g.principal_id AND g.grant_key = 'cdp_client_id'"
+            )
+            await conn.execute(
+                "INSERT INTO _mcp_migration_flags(key) VALUES('agent_cdp_binds_v1') "
+                "ON CONFLICT DO NOTHING"
+            )
+    return {"migrated": explicit + implicit}
+
+
+async def list_agents_for_cdp_client(client_id: str) -> list[dict]:
+    """网页对话面板可选 agent：直绑表里绑定了该 CDP 客户端的 enabled agent 概要。
+
+    单轨口径：绑定关系存 agent_cdp_client_bindings（直绑表）；principal 的
+    cdp_client_id grant 行已随直绑化退役，只作迁移数据源。资源行上的
+    agent_ids 字段早已废弃，不取交集。
+    """
+    authorized = await list_agent_ids_authorized_for_cdp_client(client_id)
+    if not authorized:
+        return []
+    return await list_agents_by_ids(sorted(authorized))
+
+
+async def list_agents_authorized_for_cdp_client(
+    client_id: str, *, caller: str | None = None, team_id: str | None = None,
+) -> list[dict]:
+    """某浏览器可授权给哪些 agent（用户端浏览器详情弹框的编辑候选）。
+
+    返回调用者可见的 enabled agent 概要，每行附带 ``authorized``（该 agent 是否
+    在直绑表里绑了该客户端）。caller=None=管理员看全部；否则=自己创建的 + 团队共享。
+    ``mcp_user_id`` 仍回传（兼容前端类型，但直绑后写回不再依赖它）。
     """
     from db import PostgresClient
 
     cid = (client_id or "").strip()
     if not cid or not PostgresClient.pool:
-        return None
-    try:
-        resource_id = int(cid)
-    except (TypeError, ValueError):
-        return None
+        return []
+    authorized = await list_agent_ids_authorized_for_cdp_client(cid)
     async with PostgresClient.pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT owner_user_id FROM builtin_tool_resources "
-            "WHERE resource_type='cdp_client' AND id=$1 LIMIT 1",
-            resource_id,
+        # 可见性口径与智能体列表一致（2026-11-03 定版，同团队隐式可见已废除）：
+        # caller=None（管理员）看全部；否则 = 本人创建 + access 授权（entire_workspace /
+        # specific_people / specific_squad）。agents 表 team_id/is_team_shared 两列
+        # 已被「统一智能体」迁移 DROP，不能再查。
+        rows = await conn.fetch(
+            "SELECT id, name, display_name, mcp_user_id, user_id, access, "
+            "       access_members, access_squad_id FROM agents "
+            "WHERE enabled=TRUE ORDER BY id",
         )
-    owner = row["owner_user_id"] if row else None
-    return str(owner) if owner else None
+    if caller is None:
+        visible = rows
+    else:
+        try:
+            from user_platform.agent_access import agent_can_use, resolve_caller_uid
+
+            caller_uid = await resolve_caller_uid(caller)
+            visible = []
+            for r in rows:
+                if await agent_can_use(dict(r), caller_uid):
+                    visible.append(r)
+        except Exception:  # noqa: BLE001 — 判定不可用（兼容层未就绪）：退到仅本人，宁紧不松
+            visible = [r for r in rows if str(r["user_id"] or "") == str(caller)]
+    return [
+        {
+            "id": int(r["id"]),
+            "name": r["name"],
+            "display_name": r["display_name"],
+            "mcp_user_id": int(r["mcp_user_id"]) if r["mcp_user_id"] is not None else None,
+            "authorized": int(r["id"]) in authorized,
+        }
+        for r in visible
+    ]
 
 
-async def list_agents_for_cdp_client(client_id: str) -> list[dict]:
-    """网页对话面板可选 agent：**客户端勾选的 agent_ids ∩ 拥有该 CDP 客户端资源授权**。
+async def set_cdp_client_agents(
+    client_id: str, agent_ids: list[int], *, caller: str | None = None,
+    team_id: str | None = None,
+) -> list[dict]:
+    """设置某浏览器可被哪些 agent 使用（用户端浏览器详情弹框的写回入口）。
 
-    勾选集来自 builtin_tool_resources 里的 agent_ids（管理员/用户在客户端设置里选）；
-    授权集来自绑定 principal 的 cdp_client_id param（真正能驱动这个浏览器）。取交集
-    避免列出「勾了但 browser_* 工具调不动」的 agent。任一为空 ⇒ 空列表。
+    直绑口径：候选 agent 集由调用者可见性筛出；命中的写入 agent_cdp_client_bindings，
+    未命中的删行。绑定关系只存直绑表，不再读写 principal 的 cdp_client_id grant
+    （那批 grant 已随启动迁移搬进直绑表并冻结）。绑定时仍补 cdp-bridge service
+    grant，让 agent 调用 cdp-bridge 服务通过网关判权（service 行是服务授权，与
+    实例绑定解耦）；解绑不回收 service 行，避免误伤 agent 从别的浏览器/任务入口
+    的使用。
+
+    client 不存在或已停用抛 LookupError。返回与 list_agents_authorized_for_cdp_client
+    同形的最新列表。
     """
-    selected = await get_cdp_client_agent_ids(client_id)
-    if not selected:
-        return []
-    authorized = await list_agent_ids_authorized_for_cdp_client(client_id)
-    if not authorized:
-        return []
-    eligible = [aid for aid in selected if aid in authorized]
-    if not eligible:
-        return []
-    return await list_agents_by_ids(eligible)
+    import builtin_tool_store
+
+    cid = await _cdp_client_resource_id(client_id)
+    if not cid:
+        raise LookupError("CDP 客户端不存在")
+    resource = await builtin_tool_store.find_cdp_client(cid)
+    if not resource:
+        raise LookupError("CDP 客户端不存在")
+    if not resource.get("enabled", True):
+        raise LookupError("CDP 客户端已停用")
+    try:
+        rid = int(cid)
+    except (TypeError, ValueError):
+        raise LookupError("CDP 客户端 id 无效") from None
+
+    candidates = await list_agents_authorized_for_cdp_client(cid, caller=caller, team_id=team_id)
+    visible = {int(c["id"]) for c in candidates}
+    wanted = {int(a) for a in (agent_ids or []) if int(a) in visible}
+
+    await set_cdp_client_agent_binds(rid, sorted(wanted), agent_enabled_ids=visible)
+    return await list_agents_authorized_for_cdp_client(cid, caller=caller, team_id=team_id)
 
 
 async def recompute_service_users_from_resources(service_id: int) -> list[int]:

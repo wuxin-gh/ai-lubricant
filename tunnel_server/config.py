@@ -94,7 +94,7 @@ def load_settings() -> TunnelRuntimeSettings:
         database_url=_database_url(),
         host=_value("TUNNEL_RUNTIME_HOST", "0.0.0.0"),
         port=_integer("TUNNEL_RUNTIME_PORT", 8004),
-        node_server_url=_value("AGENT_COMPOSE_BASE_URL", "http://127.0.0.1:8003"),
+        node_server_url=_value("AGENT_COMPOSE_BASE_URL", "http://127.0.0.1:8001"),
         node_control_token=_value("NODE_CONTROL_TOKEN"),
         notify_channel=_value("TUNNEL_RUNTIME_NOTIFY_CHANNEL", "tunnel_runtime_changed"),
         reconcile_poll_seconds=max(5.0, _floating("TUNNEL_RUNTIME_RECONCILE_POLL_SECONDS", 30.0)),

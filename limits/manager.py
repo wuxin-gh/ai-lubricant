@@ -230,13 +230,19 @@ def _seconds_until_day_end(now: float | None = None) -> int:
 
 
 def _freeze_account_local_and_broadcast(account_client, seconds: int, reason: str) -> None:
-    """Lua 已写 Redis 冻结 Key；这里只更新本机镜像并广播其它实例。"""
+    """Lua 已写 Redis 冻结 Key；这里只更新本机镜像并广播其它实例。
+
+    限额触线冻结（rpm/rph/rpd/tpm/tph/tpd）一律打 ``category="limit"``：它是**配额窗口**
+    而不是账号健康信号。成功路径 ``clear_runtime_freeze_on_success`` 会跳过 limit 类冻结，
+    否则「触线放行本次」的这条请求自己成功后就把冻结解掉，限额形同虚设（2026-11-23 实测
+    RPD 183/100 仍在放行）。
+    """
     if seconds <= 0:
         return
     provider = account_client.provider
     provider_name = getattr(provider, "PROVIDER_NAME", "")
     username = getattr(provider, "username", "")
-    account_client.freeze(kind="account", seconds=seconds, reason=reason)
+    account_client.freeze(kind="account", seconds=seconds, reason=reason, category="limit")
     try:
         import runtime_sync
         asyncio.create_task(runtime_sync.publish(
@@ -251,15 +257,22 @@ def _freeze_account_local_and_broadcast(account_client, seconds: int, reason: st
 
 
 def _apply_account_freeze(account_client, seconds: int, reason: str) -> None:
-    """触线冻结：写内存桶 + 异步写 Redis 兜底 + pubsub 广播。选账号只看内存布尔。"""
+    """触线冻结：写内存桶 + 异步写 Redis 兜底 + pubsub 广播。选账号只看内存布尔。
+
+    同 ``_freeze_account_local_and_broadcast``：限额触线冻结打 ``category="limit"``，
+    成功路径不清。已有更长冻结时 ``freeze`` 返回 False（只增不减），此时不写 Redis——
+    否则 ``SET EX`` 会把更长的冻结 TTL 冲短（[[freeze-overwrite-shorten-bug]] 同类）。
+    """
     if seconds <= 0:
         return
     provider = account_client.provider
     provider_name = getattr(provider, "PROVIDER_NAME", "")
     username = getattr(provider, "username", "")
-    account_client.freeze(kind="account", seconds=seconds, reason=reason)
+    changed = account_client.freeze(kind="account", seconds=seconds, reason=reason, category="limit")
     try:
-        asyncio.create_task(RedisLimitBackend.set_account_cooldown(provider_name, username, seconds, reason))
+        if changed:
+            asyncio.create_task(RedisLimitBackend.set_account_cooldown(
+                provider_name, username, seconds, reason, category="limit"))
     except RuntimeError:
         pass
     try:
@@ -368,8 +381,13 @@ class LimitManager:
         if not is_test:
             if account_client.disabled:
                 return LimitDecision(False, "account_disabled", details={"message": account_client.disable_reason or "account disabled"})
+            # 条件态（credential/quota）：无到期，等重新授权/签到，不带 retry_after。
+            condition = getattr(account_client, "condition_kind", "")
+            if condition:
+                return LimitDecision(False, "account_frozen",
+                                     details={"condition": condition, "message": getattr(account_client, "condition_reason", "") or condition})
             if account_client.is_frozen:
-                # 账号级冻结：临时冷却带 retry_after，永久冻结不带。
+                # 账号级时间冻结：临时冷却带 retry_after，无到期点（永久）不带。
                 remaining = account_client.cooldown_remaining(now)
                 if remaining > 0:
                     return LimitDecision(False, "account_cooldown", remaining)
@@ -404,8 +422,21 @@ class LimitManager:
                 if dim.is_exhausted():
                     return LimitDecision(False, "provider_quota_exhausted", details={"dimension": dim.name})
 
-        if model_id and not await provider.check_message(model_id, messages):
-            return LimitDecision(False, "provider_message_quota_exceeded")
+        if model_id:
+            # 带 reason 的渠道放行判定：渠道（spec）可在选路阶段复现出站请求体、判定
+            # 「这条请求发到我这儿装不下」并带出原因。reason 为空 → 回退旧
+            # provider_message_quota_exceeded（消息配额语义不变）；渠道带出
+            # context_window_exceeded → 复用现成映射（rate_limiter._REASON_TO_BUSINESS_CODE
+            # → context_too_large/400），客户端不再拿到误导性的 quota_exhausted(429)。
+            # 用 getattr 兜底：不继承 BaseProvider 的 provider（测试桩/第三方）没有新方法时
+            # 退回只认 bool 的 check_message，行为与旧版一致。
+            checker = getattr(provider, "check_message_with_reason", None)
+            if checker is not None:
+                allowed, reason = await checker(model_id, messages)
+            else:
+                allowed, reason = bool(await provider.check_message(model_id, messages)), ""
+            if not allowed:
+                return LimitDecision(False, reason or "provider_message_quota_exceeded")
 
         return LimitDecision(True)
 
@@ -421,9 +452,17 @@ class LimitManager:
         token_estimate: int = 0,
     ) -> LimitReservation:
         now = now or time.time()
-        decision = await cls.account_available_locked(account_client, model_id, messages, now, is_test=is_test)
-        if not decision.allowed:
-            return LimitReservation(None, decision)
+        # is_test 兜底读 account_client._is_test：_try_reserve 在预占期间于账号对象上打标
+        # （set→reserve→finally reset），部分渠道/兼容实现的 reserve_limits_with_decision
+        # 不透传 context 的 is_test 标志，这里统一兜住，避免测试丢失「只占并发」口径。
+        is_test = bool(is_test) or bool(getattr(account_client, "_is_test", False))
+        if not is_test:
+            # 正常请求：reserve 阶段复核硬状态（禁用/冻结/冷却/quota）。
+            # 测试/探测不查——候选收集已按 is_test/is_probe 语义过滤，且被测目标正是
+            # 冻结/异常账号；占位阶段对它们只对「并发」这一种资源负责。
+            decision = await cls.account_available_locked(account_client, model_id, messages, now)
+            if not decision.allowed:
+                return LimitReservation(None, decision)
 
         subject = cls.account_subject(account_client, model_id)
         lease = LimitLease(
@@ -432,14 +471,21 @@ class LimitManager:
             expires_at=now + cls.CONCURRENCY_LEASE_SECONDS,
         )
         lease.reservation_id = lease.lease_id
+        lease.test_probe = is_test
         rpm_limit = int(getattr(account_client, "rpm_limit", 0) or 0)
         rpd_limit = int(getattr(account_client, "rpd_limit", 0) or 0)
         rph_limit = int(getattr(account_client, "rph_limit", 0) or 0)
         tpm_limit = int(getattr(account_client, "tpm_limit", 0) or 0)
         tph_limit = int(getattr(account_client, "tph_limit", 0) or 0)
         tpd_limit = int(getattr(account_client, "tpd_limit", 0) or 0)
-        model_tpm_limit = cls._model_tpm_limit(model_id)
+        model_tpm_limit = cls._model_tpm_limit(subject.provider, model_id)
         token_amount = max(0, int(token_estimate or 0))
+        if is_test:
+            # 测试/探测只占并发槽位：不写 RPM/RPD/RPH/token 账本（测试不是真实流量，
+            # 计入会把账号额度打满），但并发预占照走同一 Lua 原子占用。
+            rpm_limit = rpd_limit = rph_limit = 0
+            tpm_limit = tph_limit = tpd_limit = model_tpm_limit = 0
+            token_amount = 0
         has_token_limits = tpm_limit > 0 or tph_limit > 0 or tpd_limit > 0 or model_tpm_limit > 0
         has_remote_limits = (
             account_client.concurrent_limit > 0
@@ -465,7 +511,7 @@ class LimitManager:
                     subject.account_key,
                     lease.lease_id,
                     freeze_key=f"limit:cooldown:{subject.provider}:{subject.account}",
-                    model_freeze_key=f"limit:model-tpm-freeze:{model_id}",
+                    model_freeze_key=f"limit:model-tpm-freeze:{subject.provider}:{model_id}",
                     account_model_freeze_key=f"limit:cooldown:{subject.provider}:{subject.account}:model:{model_id}",
                     concurrent_limit=account_client.concurrent_limit,
                     concurrency_ttl=cls.CONCURRENCY_LEASE_SECONDS,
@@ -476,6 +522,7 @@ class LimitManager:
                     rph_limit=rph_limit,
                     rph_ttl=cls.REQUEST_HOUR_SECONDS,
                     model_id=model_id,
+                    model_provider=subject.provider,
                     token_amount=token_amount,
                     tpm_limit=tpm_limit,
                     tpm_ttl=cls.TOKEN_WINDOW_SECONDS,
@@ -487,6 +534,7 @@ class LimitManager:
                     model_tpm_ttl=cls.TOKEN_WINDOW_SECONDS,
                     allow_token_overflow=allow_token_overflow,
                     window_ids=window_ids,
+                    skip_freeze_checks=is_test,
                 ),
                 stage="account_atomic_reserve",
                 timeout=ROUTING_RESERVE_REDIS_TIMEOUT_SECONDS,
@@ -505,11 +553,24 @@ class LimitManager:
                     }.get(backend_reason, backend_reason)
                     ttl = int(reserve_result.get("ttl") or 0)
                     if backend_reason == "frozen" and ttl > 0:
-                        account_client.freeze(kind="account", seconds=ttl, reason="account limit cooling down")
+                        # 同步 Redis 冻结到本机内存镜像。类别以 Redis 值为准：限额窗口冻结
+                        # （reservation:*/tpm → category=limit）成功路径不清；普通失败冻结/
+                        # 规则冻结仍按旧语义可被并发成功请求解除。
+                        freeze_category = "limit"
+                        try:
+                            info = await RedisLimitBackend.get_account_cooldown_info(
+                                subject.provider, subject.account)
+                            if info is not None and "category" in info:
+                                freeze_category = str(info.get("category") or "") or "limit"
+                        except Exception:
+                            pass
+                        account_client.freeze(kind="account", seconds=ttl,
+                                              reason="account limit cooling down",
+                                              category=freeze_category)
                     elif backend_reason == "model_frozen" and ttl > 0:
                         try:
                             from rate_limiter import ModelClientPool
-                            ModelClientPool.apply_model_tpm_cooldown_event(model_id, time.time() + ttl)
+                            ModelClientPool.apply_model_tpm_cooldown_event(subject.provider, model_id, time.time() + ttl)
                         except ImportError:
                             pass
                     elif backend_reason == "account_model_frozen" and ttl > 0:
@@ -552,11 +613,11 @@ class LimitManager:
                 freeze_ttl = int(reserve_result.get("ttl") or 0)
                 if freeze_reason and freeze_ttl > 0:
                     _freeze_account_local_and_broadcast(account_client, freeze_ttl, f"{freeze_reason} 触线")
-                # 模型 TPM 是跨账号共享窗口：Lua 已写 Redis 冻结，这里同步本机镜像 + 广播，
-                # 否则本进程选账号只读内存镜像会漏判，反复选中已触线的模型。
+                # 模型 TPM 是渠道级共享窗口（同渠道各账号共享）：Lua 已写 Redis 冻结，这里同步
+                # 本机镜像 + 广播，否则本进程选账号只读内存镜像会漏判，反复选中已触线的模型。
                 model_freeze_ttl = int(reserve_result.get("model_tpm_freeze_ttl") or 0)
                 if model_freeze_ttl > 0:
-                    cls._apply_model_tpm_freeze(model_id, model_freeze_ttl,
+                    cls._apply_model_tpm_freeze(subject.provider, model_id, model_freeze_ttl,
                                                 int(reserve_result.get("model_tpm") or 0))
             else:
                 if account_client.concurrent_limit > 0:
@@ -566,7 +627,8 @@ class LimitManager:
                         if isinstance(timing, dict):
                             timing["account_reservation_uncertain"] = True
                     cls._schedule_failed_reservation_cleanup(
-                        subject.account_key, lease.lease_id, model_id, window_ids
+                        subject.account_key, lease.lease_id, model_id, window_ids,
+                        model_provider=subject.provider,
                     )
                     cls._record_reservation_denial("redis_uncertain")
                     return LimitReservation(None, LimitDecision(
@@ -580,27 +642,33 @@ class LimitManager:
         return LimitReservation(lease, LimitDecision(True))
 
     @classmethod
-    def _apply_model_tpm_freeze(cls, model_id: str, ttl_seconds: int, used: int = 0) -> None:
+    def _apply_model_tpm_freeze(cls, provider_name: str, model_id: str, ttl_seconds: int, used: int = 0) -> None:
         """模型 TPM 触线：更新本机冷却镜像并广播（Redis 冻结键已由 Lua 写入）。
 
+        冷却按 (渠道, 模型) 隔离：只冻结该渠道对这个模型的后续供给，不影响其他渠道。
         与 ModelClientPool.record_token_usage 的模型冻结口径一致：选账号只读内存镜像，
         Redis 是跨重启/跨实例的真相源。
         """
-        if not model_id or ttl_seconds <= 0:
+        if not provider_name or not model_id or ttl_seconds <= 0:
             return
         until = time.time() + ttl_seconds
+        logger.warning(
+            f"[model-tpm] {provider_name}/{model_id} 每模型 TPM 触线冻结 {ttl_seconds}s"
+            f"（本窗口累计 {used}）"
+        )
         try:
             from rate_limiter import ModelClientPool
-            ModelClientPool.apply_model_tpm_cooldown_event(model_id, until)
+            ModelClientPool.apply_model_tpm_cooldown_event(provider_name, model_id, until)
         except ImportError:
             return
         try:
             import runtime_sync
             asyncio.create_task(runtime_sync.publish(
                 runtime_sync.EVENT_COOLDOWN,
-                f"model-tpm:{model_id}",
+                f"model-tpm:{provider_name}:{model_id}",
                 extra={
                     "scope": "model_tpm",
+                    "provider": provider_name,
                     "model_id": model_id,
                     "until": until,
                     "used": used,
@@ -619,13 +687,13 @@ class LimitManager:
             return True
 
     @classmethod
-    def _model_tpm_limit(cls, model_id: str) -> int:
+    def _model_tpm_limit(cls, provider_name: str, model_id: str) -> int:
         """模型级 TPM 限额（与选路侧同源）；取不到按 0（不限）。"""
-        if not model_id:
+        if not provider_name or not model_id:
             return 0
         try:
             from rate_limiter import ModelClientPool
-            return int(ModelClientPool._model_tpm_limit(model_id) or 0)
+            return int(ModelClientPool._model_tpm_limit(provider_name, model_id) or 0)
         except Exception:
             return 0
 
@@ -636,6 +704,11 @@ class LimitManager:
         请求数计数保持 1 不变（成功请求就该占 1 次）。幂等：同一 lease 重复结算 delta=0。
         """
         if lease is None or lease.settled or lease.rolled_back:
+            return None
+        if lease.test_probe:
+            # 测试/探测预占只占并发槽位：reserve 阶段没写任何 ledger，真实 usage 绝不回写
+            # （回写会让测试消耗账号 TPM/TPD 额度，量大时把被测账号触线冻结）。直接收口。
+            lease.settled = True
             return None
         reservation_id = lease.reservation_id or lease.lease_id
         if not reservation_id or lease.local_fallback:
@@ -654,6 +727,7 @@ class LimitManager:
                 model_for_reconcile,
                 reservation_id,
                 max(0, int(actual_tokens or 0)),
+                model_provider=subject.provider,
                 account_tpm_limit=int(amounts.get("tpm_limit") or 0),
                 account_tph_limit=int(amounts.get("tph_limit") or 0),
                 account_tpd_limit=int(amounts.get("tpd_limit") or 0),
@@ -664,7 +738,10 @@ class LimitManager:
                 model_tpm_ttl=cls.TOKEN_WINDOW_SECONDS,
                 window_ids=lease.window_ids or None,
                 account_freeze_key=f"limit:cooldown:{subject.provider}:{subject.account}",
-                model_freeze_key=f"limit:model-tpm-freeze:{model_for_reconcile}" if model_for_reconcile else None,
+                model_freeze_key=(
+                    f"limit:model-tpm-freeze:{subject.provider}:{model_for_reconcile}"
+                    if model_for_reconcile else None
+                ),
             ),
             stage="account_reservation_reconcile",
             timeout=ROUTING_AUX_REDIS_TIMEOUT_SECONDS,
@@ -680,7 +757,9 @@ class LimitManager:
             used_map = result.get("used") or {}
             if isinstance(used_map, dict):
                 model_used = int(used_map.get("model_tpm") or 0)
-            cls._apply_model_tpm_freeze(model_for_reconcile, int(result["model_freeze_ttl"]), model_used)
+            cls._apply_model_tpm_freeze(
+                subject.provider, model_for_reconcile, int(result["model_freeze_ttl"]), model_used
+            )
         return result
 
     @classmethod
@@ -692,6 +771,10 @@ class LimitManager:
         精确匹配、天然幂等，重试不会误删别人的预占。
         """
         if lease is None or lease.rolled_back or lease.settled:
+            return None
+        if lease.test_probe:
+            # 测试/探测预占没写账本、没登记可恢复索引，失败也无需回退。
+            lease.rolled_back = True
             return None
         reservation_id = lease.reservation_id or lease.lease_id
         lease.rolled_back = True
@@ -705,6 +788,7 @@ class LimitManager:
                 subject.account_key,
                 model_id,
                 reservation_id,
+                model_provider=subject.provider,
                 window_ids=window_ids,
             ),
             stage="account_reservation_rollback",
@@ -714,7 +798,8 @@ class LimitManager:
         )
         if result is None:
             cls._schedule_ledger_rollback_retry(
-                subject.account_key, model_id, reservation_id, window_ids
+                subject.account_key, model_id, reservation_id, window_ids,
+                model_provider=subject.provider,
             )
         return result
 
@@ -725,10 +810,15 @@ class LimitManager:
         model_id: str | None,
         reservation_id: str,
         window_ids: dict[str, str] | None,
+        *,
+        model_provider: str = "",
     ) -> None:
         try:
             task = asyncio.create_task(
-                cls._retry_ledger_rollback(account_key, model_id, reservation_id, window_ids)
+                cls._retry_ledger_rollback(
+                    account_key, model_id, reservation_id, window_ids,
+                    model_provider=model_provider,
+                )
             )
         except RuntimeError:
             return
@@ -743,13 +833,16 @@ class LimitManager:
         model_id: str | None,
         reservation_id: str,
         window_ids: dict[str, str] | None,
+        *,
+        model_provider: str = "",
     ) -> None:
         """Redis 抖动后重试回退；窗口过期后 Lua 自然 no-op，不会扣到新窗口。"""
         for delay in UNCERTAIN_RESERVATION_CLEANUP_DELAYS:
             await asyncio.sleep(delay)
             result = await routing_redis_call(
                 RedisLimitBackend.rollback_account_reservation(
-                    account_key, model_id, reservation_id, window_ids=window_ids
+                    account_key, model_id, reservation_id,
+                    model_provider=model_provider, window_ids=window_ids,
                 ),
                 stage="account_reservation_rollback_retry",
                 timeout=ROUTING_AUX_REDIS_TIMEOUT_SECONDS,
@@ -811,10 +904,14 @@ class LimitManager:
         lease_id: str,
         model_id: str | None = None,
         window_ids: dict[str, str] | None = None,
+        *,
+        model_provider: str = "",
     ) -> None:
         try:
             task = asyncio.create_task(
-                cls._cleanup_failed_reservation(account_key, lease_id, model_id, window_ids)
+                cls._cleanup_failed_reservation(
+                    account_key, lease_id, model_id, window_ids, model_provider=model_provider
+                )
             )
         except RuntimeError:
             return
@@ -829,12 +926,14 @@ class LimitManager:
         lease_id: str,
         model_id: str | None = None,
         window_ids: dict[str, str] | None = None,
+        *,
+        model_provider: str = "",
     ) -> None:
         # Redis 结果不确定：预占可能已经落库。先按 reservation_id 回退计量 ledger（幂等、
         # 只删本 id 的 member），再清并发 lease，避免这次不确定预占永久占着账号配额。
         await routing_redis_call(
             RedisLimitBackend.rollback_account_reservation(
-                account_key, model_id, lease_id, window_ids=window_ids
+                account_key, model_id, lease_id, model_provider=model_provider, window_ids=window_ids
             ),
             stage="account_failed_reservation_ledger_rollback",
             timeout=ROUTING_AUX_REDIS_TIMEOUT_SECONDS,
@@ -975,13 +1074,14 @@ class LimitManager:
         return await routing_redis_call(
             RedisLimitBackend.record_tpm_and_freeze(
                 account_key=subject.account_key,
+                model_provider=subject.provider,
                 model_id=model_id,
                 tokens=tokens,
                 ttl_seconds=cls.TOKEN_WINDOW_SECONDS,
                 account_limit=account_limit,
                 model_limit=model_limit,
                 account_freeze_key=f"limit:cooldown:{subject.provider}:{subject.account}",
-                model_freeze_key=f"limit:model-tpm-freeze:{model_id}",
+                model_freeze_key=f"limit:model-tpm-freeze:{subject.provider}:{model_id}",
             ),
             stage="tpm_record_and_freeze",
             timeout=ROUTING_AUX_REDIS_TIMEOUT_SECONDS,
@@ -990,12 +1090,12 @@ class LimitManager:
         )
 
     @classmethod
-    async def record_model_tokens(cls, model_id: str, tokens: int) -> tuple[int, int] | None:
-        """响应后写模型 TPM 固定窗口；选路阶段不读取这个 Redis key。"""
-        if tokens <= 0:
+    async def record_model_tokens(cls, provider_name: str, model_id: str, tokens: int) -> tuple[int, int] | None:
+        """响应后写（渠道隔离的）模型 TPM 固定窗口；选路阶段不读取这个 Redis key。"""
+        if tokens <= 0 or not provider_name:
             return None
         return await routing_redis_call(
-            RedisLimitBackend.record_model_tpm_window(model_id, tokens, cls.TOKEN_WINDOW_SECONDS),
+            RedisLimitBackend.record_model_tpm_window(provider_name, model_id, tokens, cls.TOKEN_WINDOW_SECONDS),
             stage="model_tpm_record",
             timeout=ROUTING_AUX_REDIS_TIMEOUT_SECONDS,
             default=None,

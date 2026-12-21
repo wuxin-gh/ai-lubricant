@@ -3,8 +3,8 @@ from pathlib import Path
 
 import pytest
 
-from agent import autonomous_worker as aw
-from agent.autonomous_worker import AutonomousWorker, parse_todo_line
+from agent_service_v2 import autonomous_worker as aw
+from agent_service_v2.autonomous_worker import AutonomousWorker, parse_todo_line
 
 
 def test_parse_todo_line_priority_and_plain():

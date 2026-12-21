@@ -174,7 +174,7 @@ def main() -> None:
 
     env_bootstrap.apply_env()
 
-    title = "Ai Lubricant"
+    title = "灵枢"
     main_port = int(os.environ.get("DESKTOP_MAIN_PORT", "8001"))
 
     # ── 1. dependency check ───────────────────────────────────────────────

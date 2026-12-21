@@ -4,6 +4,7 @@ import asyncio
 from types import MappingProxyType, SimpleNamespace
 
 import main
+from llm.gateway import endpoints as _gw
 import model_catalog
 from rate_limiter import ModelClientPool, NoAvailableAccountError
 
@@ -123,7 +124,7 @@ def test_nested_response_rewrite_keeps_original_group_identity(monkeypatch):
     monkeypatch.setattr(main.config.Config, "is_model_group", classmethod(lambda cls, model, snapshot=None: asyncio.sleep(0, result=False)))
     monkeypatch.setattr(ModelClientPool, "record_account_success", lambda *a, **k: None)
     monkeypatch.setattr(ModelClientPool, "resolve_upstream_id", lambda provider, model: model)
-    monkeypatch.setattr(main, "_stream_chunk_with_public_model", rewrite)
+    monkeypatch.setattr(_gw, "_stream_chunk_with_public_model", rewrite)
 
     async def collect():
         return [item async for item in main._chat_with_retry_for_model(
@@ -161,7 +162,7 @@ def test_internal_selection_reuses_snapshot_on_reserve_retry(monkeypatch):
     monkeypatch.setattr(ModelClientPool, "_candidate_models", classmethod(candidate_models))
     monkeypatch.setattr(ModelClientPool, "_collect_candidates", classmethod(collect))
     monkeypatch.setattr(ModelClientPool, "_select_and_reserve_candidates", classmethod(reserve))
-    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, model: asyncio.sleep(0, result=True)))
+    monkeypatch.setattr(ModelClientPool, "_model_tpm_available", classmethod(lambda cls, p, model: asyncio.sleep(0, result=True)))
     monkeypatch.setattr(main.config.Config, "is_model_group", classmethod(lambda cls, model, snapshot=None: asyncio.sleep(0, result=False)))
     monkeypatch.setattr(main.config.Config, "get_api_key_strategy", classmethod(lambda cls, key: asyncio.sleep(0, result="sequential")))
 
@@ -385,8 +386,13 @@ def test_public_model_group_members_pruned_by_key_filter(monkeypatch):
     assert "b" not in by_id
 
 
-def test_public_model_group_dropped_when_all_members_blocked_by_key(monkeypatch):
-    """组的全部成员都被 Key 名单挡掉时，整条组不返回。"""
+def test_public_model_group_kept_when_whitelist_names_only_the_group(monkeypatch):
+    """白名单只放行组主名时，组仍要返回（成员全部保留）。
+
+    用户口径最常见：Key 白名单只写组名（「这个 Key 只许用 opus」）。组主名过白
+    名单即整组放行，成员是组内路由目标、随组一同可请求，不应在成员层再套白名单
+    把整组裁空。回归：2026-11-05 创建自定义智能体第二步选了这种 Key 拉不到模型。
+    """
     groups = {"grp": {"name": "grp", "models": ("a", "b"), "aliases": (), "enabled": True}}
     snapshot = _snapshot(54, groups=groups, metadata={
         "a": MappingProxyType({"model_id": "a"}),
@@ -397,6 +403,25 @@ def test_public_model_group_dropped_when_all_members_blocked_by_key(monkeypatch)
     _reset_models_cache(54)
     # 白名单只放行组主名，成员 a/b 都不在白名单里。
     _patch_key_filter(monkeypatch, whitelist=("grp",))
+
+    data = asyncio.run(ModelClientPool.get_models_response(api_key="sk-x"))["data"]
+    by_id = {item["id"]: item for item in data}
+    assert set(by_id) == {"grp"}  # 只放行组主名时：组仍在，顶层真实模型 a/b 不放出
+    assert by_id["grp"]["models"] == ["a", "b"]
+
+
+def test_public_model_group_dropped_when_all_members_unavailable_or_blacklisted(monkeypatch):
+    """组的成员全不可用或全被拉黑时，整条组不返回（仅剩空成员数组）。"""
+    groups = {"grp": {"name": "grp", "models": ("a", "b"), "aliases": (), "enabled": True}}
+    snapshot = _snapshot(56, groups=groups, metadata={
+        "a": MappingProxyType({"model_id": "a"}),
+        "b": MappingProxyType({"model_id": "b"}),
+    })
+    monkeypatch.setattr(model_catalog, "current_snapshot", lambda: snapshot)
+    monkeypatch.setattr(ModelClientPool, "_provider_pools", {"a": _pool(["a"]), "b": _pool(["b"])})
+    _reset_models_cache(56)
+    # 黑名单拉掉 a、b：组名虽未拉黑，但成员数组被裁空 → 整条组丢弃。
+    _patch_key_filter(monkeypatch, blacklist=("a", "b"))
 
     data = asyncio.run(ModelClientPool.get_models_response(api_key="sk-x"))["data"]
     assert data == []
